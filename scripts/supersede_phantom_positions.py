@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Supersede pre-store phantom open positions through the audited ledger API (petrosa-data-manager#885).
+
+The MySQL ``positions`` history still reads hundreds of July–September rows as ``open``. They predate
+the Mongo trading-state store, so nothing ever closed them. A row is superseded only when both hold:
+
+- it was created before ``--cutoff`` (default 2026-10-01, before the trading-state store), and
+- the exchange holds **no** position on its symbol and side (``GET /api/v1/ledger/positions-tieout``
+  reports ``exchange_quantity == 0`` for that pair).
+
+Every other open row is kept and listed with the reason. Nothing is written without ``--apply``. With
+``--apply``, each superseded row gets a ``dry_run`` adjustment (``POST /api/v1/ledger/adjustments``)
+followed by ``POST /api/v1/ledger/positions/supersede`` referencing it, so the hash-chained
+``ledger_adjustments`` table holds an audit pair per row. No SQL, no P&L rewrite.
+
+Usage (from a host that reaches data-manager, e.g. a port-forward)::
+
+    python scripts/supersede_phantom_positions.py --dm-url http://127.0.0.1:18081 --out plan.json
+    python scripts/supersede_phantom_positions.py --dm-url ... --apply --approved-by <who>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+# The repository's own audit "before" fields (ledger_adjustments_repository.MONEY_COLUMNS).
+MONEY_COLUMNS = (
+    "pnl",
+    "pnl_pct",
+    "pnl_after_fees",
+    "commission_total",
+    "final_commission",
+    "entry_price",
+    "exit_price",
+    "quantity",
+)
+OPEN_STATUSES = ("open", "partially_closed")
+REASON_CODE = "phantom_superseded"
+DEFAULT_CUTOFF = "2026-10-01"
+
+
+@dataclass
+class Decision:
+    id: int
+    position_id: str
+    symbol: str
+    position_side: str
+    status: str
+    created_at: str
+    quantity: str
+    entry_order_id: str | None
+    action: str  # "supersede" or "keep"
+    reason: str
+    evidence: str
+
+
+def _decimal_text(value: Any) -> str:
+    """The repository's form of a stored decimal: ``format(Decimal, "f")``."""
+    try:
+        return format(Decimal(str(value)), "f")
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"not a decimal: {value!r}") from exc
+
+
+def _exchange_quantities(tieout: dict[str, Any]) -> dict[tuple[str, str], Decimal]:
+    """Exchange quantity per (symbol, side) for every pair the tie-out compared."""
+    quantities: dict[tuple[str, str], Decimal] = {}
+    for item in tieout.get("quantity_mismatches") or []:
+        quantities[(item["symbol"], item["position_side"])] = Decimal(
+            str(item["exchange_quantity"])
+        )
+    for item in tieout.get("phantom_rows") or []:
+        quantities.setdefault((item["symbol"], item["position_side"]), Decimal("0"))
+    return quantities
+
+
+def plan_supersessions(
+    open_rows: list[dict[str, Any]],
+    tieout: dict[str, Any],
+    cutoff: str = DEFAULT_CUTOFF,
+) -> list[Decision]:
+    """Decide every open ledger row: supersede only old rows on a pair the exchange holds nothing on."""
+    if tieout.get("incomplete") is not False:
+        raise ValueError("positions tie-out is incomplete; refusing to decide anything")
+    as_of = tieout.get("as_of_ms")
+    quantities = _exchange_quantities(tieout)
+    decisions: list[Decision] = []
+    for row in sorted(open_rows, key=lambda r: (str(r.get("created_at")), r["id"])):
+        if row.get("status") not in OPEN_STATUSES:
+            continue
+        key = (row["symbol"], row["position_side"])
+        created = str(row.get("created_at") or "")
+        exchange = quantities.get(key)
+        if exchange is None:
+            action, reason = "keep", "pair_not_in_tieout"
+            evidence = f"positions-tieout as_of_ms={as_of} has no entry for {key}"
+        elif exchange != 0:
+            action, reason = "keep", "exchange_holds_position"
+            evidence = f"positions-tieout as_of_ms={as_of} exchange_quantity={exchange}"
+        elif not created or created[:10] >= cutoff:
+            action, reason = "keep", "created_after_cutoff"
+            evidence = f"created_at={created or '<unknown>'} cutoff={cutoff}"
+        else:
+            action, reason = "supersede", REASON_CODE
+            evidence = (
+                f"positions-tieout as_of_ms={as_of} exchange_quantity=0 for "
+                f"{key[0]} {key[1]}; created_at={created} before the trading-state "
+                "store; PetroSa2/petrosa-data-manager#885"
+            )
+        decisions.append(
+            Decision(
+                id=int(row["id"]),
+                position_id=str(row.get("position_id") or ""),
+                symbol=row["symbol"],
+                position_side=row["position_side"],
+                status=row["status"],
+                created_at=created,
+                quantity=str(row.get("quantity")),
+                entry_order_id=row.get("entry_order_id"),
+                action=action,
+                reason=reason,
+                evidence=evidence,
+            )
+        )
+    return decisions
+
+
+def before_after(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The exact audit before/after ``supersede_position`` builds from the row."""
+    before: dict[str, Any] = {
+        "status": row.get("status"),
+        "close_reason": row.get("close_reason"),
+        "pnl_unknown": bool(row.get("pnl_unknown")),
+    }
+    for column in MONEY_COLUMNS:
+        if row.get(column) is not None:
+            before[column] = _decimal_text(row[column])
+    after = {
+        **before,
+        "status": "superseded",
+        "close_reason": REASON_CODE,
+        "pnl_unknown": True,
+    }
+    return before, after
+
+
+def _post(url: str, body: dict[str, Any], timeout: float = 60) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body, default=str).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        return json.load(response)
+
+
+def _get(url: str, timeout: float = 120) -> dict[str, Any]:
+    with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
+        return json.load(response)
+
+
+def read_open_rows(dm_url: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for status in OPEN_STATUSES:
+        offset = 0
+        while True:
+            page = _post(
+                f"{dm_url}/api/v1/data/query",
+                {
+                    "database": "mysql",
+                    "collection": "positions",
+                    "filter": {"status": status},
+                    "limit": 500,
+                    "offset": offset,
+                },
+            )
+            rows.extend(page.get("data") or [])
+            if not (page.get("pagination") or {}).get("has_next"):
+                break
+            offset += 500
+    return rows
+
+
+def apply_one(
+    dm_url: str,
+    row: dict[str, Any],
+    decision: Decision,
+    applied_by: str,
+    approved_by: str,
+) -> dict[str, Any]:
+    """Record the dry_run adjustment, then supersede the row with it as the reference."""
+    before, after = before_after(row)
+    dry_run = _post(
+        f"{dm_url}/api/v1/ledger/adjustments",
+        {
+            "adjustment_id": str(uuid.uuid4()),
+            # timezone.utc, not datetime.UTC: the ops box runs Python 3.9.
+            "applied_at": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
+            "applied_by": applied_by,
+            "approved_by": approved_by,
+            "target_table": "positions",
+            "target_key": str(decision.id),
+            "before": before,
+            "after": after,
+            "reason_code": REASON_CODE,
+            "evidence_ref": decision.evidence,
+            "run_mode": "dry_run",
+        },
+    )
+    return _post(
+        f"{dm_url}/api/v1/ledger/positions/supersede",
+        {
+            "id": decision.id,
+            "expected_before": {
+                "status": row["status"],
+                "position_id": row["position_id"],
+            },
+            "reason_code": REASON_CODE,
+            "evidence_ref": decision.evidence,
+            "applied_by": applied_by,
+            "approved_by": approved_by,
+            "dry_run_adjustment_id": dry_run["adjustment_id"],
+        },
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dm-url", required=True)
+    parser.add_argument("--cutoff", default=DEFAULT_CUTOFF)
+    parser.add_argument("--out", help="write the decision table as JSON")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--applied-by", default="operator:supervisor")
+    parser.add_argument("--approved-by")
+    args = parser.parse_args(argv)
+    if args.apply and not args.approved_by:
+        parser.error("--apply needs --approved-by")
+
+    tieout = _get(f"{args.dm_url}/api/v1/ledger/positions-tieout")
+    rows = read_open_rows(args.dm_url)
+    decisions = plan_supersessions(rows, tieout, args.cutoff)
+    by_id = {int(r["id"]): r for r in rows}
+    summary: dict[str, int] = {}
+    for decision in decisions:
+        summary[f"{decision.action}:{decision.reason}"] = (
+            summary.get(f"{decision.action}:{decision.reason}", 0) + 1
+        )
+    print(json.dumps({"as_of_ms": tieout.get("as_of_ms"), "summary": summary}))
+    if args.out:
+        with open(args.out, "w") as handle:
+            json.dump([asdict(d) for d in decisions], handle, indent=1)
+    if not args.apply:
+        return 0
+
+    failures = 0
+    for decision in decisions:
+        if decision.action != "supersede":
+            continue
+        try:
+            apply_one(
+                args.dm_url,
+                by_id[decision.id],
+                decision,
+                args.applied_by,
+                args.approved_by,
+            )
+        except Exception as exc:  # report and continue; each row is independent
+            failures += 1
+            print(f"FAILED id={decision.id}: {exc}", file=sys.stderr)
+    print(
+        json.dumps(
+            {
+                "applied": summary.get(f"supersede:{REASON_CODE}", 0) - failures,
+                "failed": failures,
+            }
+        )
+    )
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
