@@ -308,3 +308,43 @@ def test_the_gateway_identity_is_sent_only_as_a_pair(monkeypatch):
     headers = script._headers()
     assert headers["X-Petrosa-Service"] == "operator"
     assert headers["Authorization"] == "Bearer t"
+
+
+def test_old_rows_go_when_recent_rows_account_for_the_exchange_position_exactly():
+    """#885 follow-up: BTC SHORT holds 0.0684 on the exchange and the open rows since the
+    cutoff add up to exactly 0.0684, so no pre-cutoff row can still be open."""
+    recent = [
+        {
+            **_row(10, symbol="BTCUSDT", side="SHORT", created="2026-11-27T17:12:31"),
+            "quantity": "0.0342",
+        },
+        {
+            **_row(11, symbol="BTCUSDT", side="SHORT", created="2026-11-28T01:01:39"),
+            "quantity": "0.0342",
+        },
+    ]
+    old = _row(12, symbol="BTCUSDT", side="SHORT", created="2026-08-01T00:00:00")
+    decisions = {d.id: d for d in script.plan_supersessions([*recent, old], TIEOUT)}
+    assert (decisions[12].action, decisions[12].reason) == (
+        "supersede",
+        "phantom_superseded",
+    )
+    assert (
+        "equals the open rows created since 2026-10-01 (0.0684)"
+        in decisions[12].evidence
+    )
+    assert decisions[10].action == decisions[11].action == "keep"  # recent rows stay
+
+
+def test_a_held_pair_not_exactly_accounted_for_keeps_its_old_rows():
+    recent = {
+        **_row(10, symbol="BTCUSDT", side="SHORT", created="2026-11-27T17:12:31"),
+        "quantity": "0.0600",
+    }  # short of the exchange's 0.0684
+    old = _row(12, symbol="BTCUSDT", side="SHORT", created="2026-08-01T00:00:00")
+    decisions = {d.id: d for d in script.plan_supersessions([recent, old], TIEOUT)}
+    assert (decisions[12].action, decisions[12].reason) == (
+        "keep",
+        "exchange_holds_position",
+    )
+    assert "open rows since 2026-10-01: 0.0600" in decisions[12].evidence

@@ -92,11 +92,24 @@ def plan_supersessions(
     tieout: dict[str, Any],
     cutoff: str = DEFAULT_CUTOFF,
 ) -> list[Decision]:
-    """Decide every open ledger row: supersede only old rows on a pair the exchange holds nothing on."""
+    """Decide every open ledger row; supersede only pre-cutoff rows the exchange evidence rules out.
+
+    A pre-cutoff row is superseded when the exchange holds nothing on its pair, or when the pair's
+    post-cutoff open rows add up **exactly** to the exchange quantity, so the live position is
+    fully accounted for without it (#885 follow-up). Any other held pair keeps all its rows.
+    """
     if tieout.get("incomplete") is not False:
         raise ValueError("positions tie-out is incomplete; refusing to decide anything")
     as_of = tieout.get("as_of_ms")
     quantities = _exchange_quantities(tieout)
+    recent: dict[tuple[str, str], Decimal] = {}
+    for row in open_rows:
+        created = str(row.get("created_at") or "")
+        if row.get("status") in OPEN_STATUSES and created[:10] >= cutoff:
+            key = (row["symbol"], row["position_side"])
+            recent[key] = recent.get(key, Decimal("0")) + Decimal(
+                str(row.get("quantity"))
+            )
     decisions: list[Decision] = []
     for row in sorted(open_rows, key=lambda r: (str(r.get("created_at")), r["id"])):
         if row.get("status") not in OPEN_STATUSES:
@@ -107,12 +120,23 @@ def plan_supersessions(
         if exchange is None:
             action, reason = "keep", "pair_not_in_tieout"
             evidence = f"positions-tieout as_of_ms={as_of} has no entry for {key}"
-        elif exchange != 0:
-            action, reason = "keep", "exchange_holds_position"
-            evidence = f"positions-tieout as_of_ms={as_of} exchange_quantity={exchange}"
         elif not created or created[:10] >= cutoff:
             action, reason = "keep", "created_after_cutoff"
             evidence = f"created_at={created or '<unknown>'} cutoff={cutoff}"
+        elif exchange != 0 and recent.get(key) == abs(exchange):
+            action, reason = "supersede", REASON_CODE
+            evidence = (
+                f"positions-tieout as_of_ms={as_of} exchange_quantity={exchange} for "
+                f"{key[0]} {key[1]} equals the open rows created since {cutoff} "
+                f"({recent[key]}); created_at={created} before the trading-state store; "
+                "PetroSa2/petrosa-data-manager#885"
+            )
+        elif exchange != 0:
+            action, reason = "keep", "exchange_holds_position"
+            evidence = (
+                f"positions-tieout as_of_ms={as_of} exchange_quantity={exchange}; "
+                f"open rows since {cutoff}: {recent.get(key, Decimal('0'))}"
+            )
         else:
             action, reason = "supersede", REASON_CODE
             evidence = (
