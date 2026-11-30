@@ -117,3 +117,25 @@ async def test_a_timeout_keeps_that_symbols_last_timeline_and_refreshes_the_rest
     ]
     assert failing in record.getMessage() and "NetworkTimeout" in record.getMessage()
     assert record.exc_info is None  # one line, not a traceback
+
+
+@pytest.mark.asyncio
+async def test_a_code_error_keeps_its_traceback(monkeypatch, caplog):
+    """Review of #927: only Atlas errors are shortened to one line."""
+    db = Database(failing=set())
+    consumer = ExecutionEventsConsumer(
+        db_manager=SimpleNamespace(mongodb_adapter=SimpleNamespace(db=db))
+    )
+
+    def broken(name):
+        raise TypeError("bad collection name")
+
+    monkeypatch.setattr(db, "__getitem__", broken, raising=False)
+    monkeypatch.setattr(Database, "__getitem__", lambda self, name: broken(name))
+    with caplog.at_level(logging.WARNING):
+        await _refresh_once(consumer, monkeypatch)
+
+    records = [
+        r for r in caplog.records if "Could not refresh regime cache" in r.getMessage()
+    ]
+    assert records and all(r.exc_info is not None for r in records)

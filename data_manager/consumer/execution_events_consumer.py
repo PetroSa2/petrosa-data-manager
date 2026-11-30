@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from opentelemetry import trace
+from pymongo.errors import PyMongoError
 
 try:
     from petrosa_otel import (
@@ -594,12 +595,14 @@ class ExecutionEventsConsumer:
                         )
                         self._regime_cache[symbol.strip()] = (now, docs)
                     except Exception as exc:
-                        # The symbol keeps its last good timeline; one line, no traceback.
+                        # The symbol keeps its last good timeline. An Atlas error is one line;
+                        # anything else keeps its traceback (review of #927).
                         logger.warning(
                             "Could not refresh regime cache for %s: %s: %s",
                             symbol,
                             type(exc).__name__,
                             exc,
+                            exc_info=None if isinstance(exc, PyMongoError) else True,
                         )
             await asyncio.sleep(900)
 
