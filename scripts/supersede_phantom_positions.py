@@ -16,13 +16,17 @@ followed by ``POST /api/v1/ledger/positions/supersede`` referencing it, so the h
 Usage (from a host that reaches data-manager, e.g. a port-forward)::
 
     python scripts/supersede_phantom_positions.py --dm-url http://127.0.0.1:18081 --out plan.json
-    python scripts/supersede_phantom_positions.py --dm-url ... --apply --approved-by <who>
+    python scripts/supersede_phantom_positions.py --dm-url ... --apply --plan plan.json --approved-by <who>
+
+``--apply`` re-plans and applies only if the fresh plan supersedes exactly the rows of the reviewed
+``--plan``; it stops at the first failure. ``DM_SERVICE_TOKEN`` is sent as a bearer token when set.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.request
 import uuid
@@ -152,19 +156,54 @@ def before_after(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return before, after
 
 
+# A data-manager service token (DM_SERVICE_TOKEN), sent when set; required once DM_AUTH_MODE=enforce.
+TOKEN = os.environ.get("DM_SERVICE_TOKEN", "")
+# A snapshot younger than this may still be mid-write (its rows go in separate transactions).
+MIN_SNAPSHOT_AGE_MS = 60_000
+
+
+def _headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if TOKEN:
+        headers["Authorization"] = f"Bearer {TOKEN}"
+    return headers
+
+
 def _post(url: str, body: dict[str, Any], timeout: float = 60) -> dict[str, Any]:
     request = urllib.request.Request(
-        url,
-        data=json.dumps(body, default=str).encode(),
-        headers={"Content-Type": "application/json"},
+        url, data=json.dumps(body, default=str).encode(), headers=_headers()
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         return json.load(response)
 
 
 def _get(url: str, timeout: float = 120) -> dict[str, Any]:
-    with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
+    request = urllib.request.Request(url, headers=_headers())
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         return json.load(response)
+
+
+def stable_tieout(
+    first: dict[str, Any], second: dict[str, Any], cutoff: str, now_ms: int
+) -> dict[str, Any]:
+    """The tie-out, only if two reads agree on a settled snapshot taken after the cutoff."""
+    for read in (first, second):
+        if read.get("incomplete") is not False:
+            raise ValueError("positions tie-out is incomplete")
+    keys = ("as_of_ms", "exchange_positions")
+    if any(first.get(k) != second.get(k) for k in keys):
+        raise ValueError("exchange snapshot changed between two reads; retry later")
+    as_of = first.get("as_of_ms")
+    if not isinstance(as_of, int):
+        raise ValueError("positions tie-out has no snapshot time")
+    if now_ms - as_of < MIN_SNAPSHOT_AGE_MS:
+        raise ValueError("exchange snapshot is too recent; it may still be mid-write")
+    cutoff_ms = int(
+        datetime.fromisoformat(cutoff).replace(tzinfo=timezone.utc).timestamp() * 1000  # noqa: UP017
+    )
+    if as_of <= cutoff_ms:
+        raise ValueError("exchange snapshot is older than the cutoff")
+    return first
 
 
 def read_open_rows(dm_url: str) -> list[dict[str, Any]]:
@@ -178,6 +217,7 @@ def read_open_rows(dm_url: str) -> list[dict[str, Any]]:
                     "database": "mysql",
                     "collection": "positions",
                     "filter": {"status": status},
+                    "sort": {"id": 1},  # stable paging
                     "limit": 500,
                     "offset": offset,
                 },
@@ -232,27 +272,45 @@ def apply_one(
     )
 
 
+def approved_ids(reviewed: list[dict[str, Any]], fresh: list[Decision]) -> list[int]:
+    """The reviewed plan's supersede ids, only if a fresh plan supersedes exactly the same rows."""
+    reviewed_ids = sorted(int(d["id"]) for d in reviewed if d["action"] == "supersede")
+    fresh_ids = sorted(d.id for d in fresh if d.action == "supersede")
+    if reviewed_ids != fresh_ids:
+        added = sorted(set(fresh_ids) - set(reviewed_ids))
+        dropped = sorted(set(reviewed_ids) - set(fresh_ids))
+        raise ValueError(
+            f"fresh plan differs from the reviewed plan: +{added[:10]} -{dropped[:10]}"
+        )
+    return reviewed_ids
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dm-url", required=True)
     parser.add_argument("--cutoff", default=DEFAULT_CUTOFF)
     parser.add_argument("--out", help="write the decision table as JSON")
+    parser.add_argument(
+        "--plan", help="the reviewed plan (--out of the dry run) to apply"
+    )
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--applied-by", default="operator:supervisor")
     parser.add_argument("--approved-by")
     args = parser.parse_args(argv)
-    if args.apply and not args.approved_by:
-        parser.error("--apply needs --approved-by")
+    if args.apply and not (args.approved_by and args.plan):
+        parser.error("--apply needs --approved-by and --plan (the reviewed dry run)")
 
-    tieout = _get(f"{args.dm_url}/api/v1/ledger/positions-tieout")
+    first = _get(f"{args.dm_url}/api/v1/ledger/positions-tieout")
     rows = read_open_rows(args.dm_url)
+    second = _get(f"{args.dm_url}/api/v1/ledger/positions-tieout")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)  # noqa: UP017
+    tieout = stable_tieout(first, second, args.cutoff, now_ms)
     decisions = plan_supersessions(rows, tieout, args.cutoff)
     by_id = {int(r["id"]): r for r in rows}
     summary: dict[str, int] = {}
     for decision in decisions:
-        summary[f"{decision.action}:{decision.reason}"] = (
-            summary.get(f"{decision.action}:{decision.reason}", 0) + 1
-        )
+        key = f"{decision.action}:{decision.reason}"
+        summary[key] = summary.get(key, 0) + 1
     print(json.dumps({"as_of_ms": tieout.get("as_of_ms"), "summary": summary}))
     if args.out:
         with open(args.out, "w") as handle:
@@ -260,30 +318,31 @@ def main(argv: list[str] | None = None) -> int:
     if not args.apply:
         return 0
 
-    failures = 0
-    for decision in decisions:
-        if decision.action != "supersede":
-            continue
+    with open(args.plan) as handle:
+        ids = approved_ids(json.load(handle), decisions)
+    plan_by_id = {d.id: d for d in decisions}
+    applied = 0
+    for position_id in ids:
         try:
             apply_one(
                 args.dm_url,
-                by_id[decision.id],
-                decision,
+                by_id[position_id],
+                plan_by_id[position_id],
                 args.applied_by,
                 args.approved_by,
             )
-        except Exception as exc:  # report and continue; each row is independent
-            failures += 1
-            print(f"FAILED id={decision.id}: {exc}", file=sys.stderr)
-    print(
-        json.dumps(
-            {
-                "applied": summary.get(f"supersede:{REASON_CODE}", 0) - failures,
-                "failed": failures,
-            }
-        )
-    )
-    return 1 if failures else 0
+        except (
+            Exception
+        ) as exc:  # stop: a systematic error must not leave 200 dry runs behind
+            print(
+                f"FAILED id={position_id} after {applied} applied: {exc}",
+                file=sys.stderr,
+            )
+            print(json.dumps({"applied": applied, "failed": 1, "stopped": True}))
+            return 1
+        applied += 1
+    print(json.dumps({"applied": applied, "failed": 0}))
+    return 0
 
 
 if __name__ == "__main__":

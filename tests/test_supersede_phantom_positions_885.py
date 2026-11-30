@@ -197,3 +197,104 @@ def test_the_dry_run_pair_is_accepted_by_the_real_repository():
             text("SELECT status, pnl_unknown FROM positions")
         ).first()
     assert tuple(stored) == ("superseded", 1)
+
+
+def test_a_pair_listed_only_in_phantom_rows_reads_as_flat():
+    """Review of #929: flat pairs whose open quantity is within the tie-out's tolerance."""
+    tieout = {
+        **TIEOUT,
+        "phantom_rows": [{"symbol": "XLMUSDT", "position_side": "LONG"}],
+    }
+    (decision,) = script.plan_supersessions([_row(7, symbol="XLMUSDT")], tieout)
+    assert (decision.action, decision.reason) == ("supersede", "phantom_superseded")
+
+
+NOW_MS = 1796057244303 + 600_000
+
+
+def test_the_tieout_must_be_a_settled_snapshot_read_twice():
+    ok = script.stable_tieout(
+        {**TIEOUT, "exchange_positions": 4},
+        {**TIEOUT, "exchange_positions": 4},
+        "2026-10-01",
+        NOW_MS,
+    )
+    assert ok["as_of_ms"] == 1796057244303
+    cases = [
+        ({**TIEOUT, "as_of_ms": 1}, TIEOUT, "changed between two reads"),
+        (TIEOUT, {**TIEOUT, "exchange_positions": 3}, "changed between two reads"),
+        ({**TIEOUT, "incomplete": True}, TIEOUT, "incomplete"),
+    ]
+    for first, second, message in cases:
+        with pytest.raises(ValueError, match=message) as err:
+            script.stable_tieout(first, second, "2026-10-01", NOW_MS)
+        assert err.type is ValueError
+    with pytest.raises(ValueError, match="too recent") as err:
+        script.stable_tieout(TIEOUT, TIEOUT, "2026-10-01", TIEOUT["as_of_ms"] + 5_000)
+    assert err.type is ValueError
+    with pytest.raises(ValueError, match="older than the cutoff") as err:
+        script.stable_tieout(TIEOUT, TIEOUT, "2026-12-31", NOW_MS)
+    assert err.type is ValueError
+
+
+def test_apply_only_the_reviewed_rows():
+    fresh = script.plan_supersessions([_row(1), _row(2)], TIEOUT)
+    reviewed = [{"id": 1, "action": "supersede"}, {"id": 2, "action": "supersede"}]
+    assert script.approved_ids(reviewed, fresh) == [1, 2]
+    with pytest.raises(ValueError, match="differs from the reviewed plan") as err:
+        script.approved_ids([{"id": 1, "action": "supersede"}], fresh)
+    assert err.type is ValueError
+
+
+def test_apply_stops_at_the_first_failure(monkeypatch, tmp_path):
+    rows = [_row(1), _row(2), _row(3)]
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        '[{"id": 1, "action": "supersede"}, {"id": 2, "action": "supersede"},'
+        ' {"id": 3, "action": "supersede"}]'
+    )
+    calls = []
+
+    def fake_get(url, timeout=120):
+        return {**TIEOUT, "exchange_positions": 4}
+
+    def fake_post(url, body, timeout=60):
+        calls.append(
+            (url.rsplit("/api/v1/", 1)[1], body.get("id") or body.get("target_key"))
+        )
+        if url.endswith("/data/query"):
+            return {
+                "data": rows if body["filter"]["status"] == "open" else [],
+                "pagination": {},
+            }
+        if url.endswith("/supersede") and body["id"] == 2:
+            raise RuntimeError("409 position changed since dry_run")
+        return (
+            {"adjustment_id": "dry-1"}
+            if url.endswith("/adjustments")
+            else {"status": "superseded"}
+        )
+
+    monkeypatch.setattr(script, "_get", fake_get)
+    monkeypatch.setattr(script, "_post", fake_post)
+    monkeypatch.setattr(script, "MIN_SNAPSHOT_AGE_MS", 0)
+    code = script.main(
+        [
+            "--dm-url",
+            "http://dm",
+            "--apply",
+            "--plan",
+            str(plan),
+            "--approved-by",
+            "owner",
+        ]
+    )
+
+    assert code == 1
+    writes = [c for c in calls if not c[0].startswith("data/query")]
+    assert writes == [
+        ("ledger/adjustments", "1"),
+        ("ledger/positions/supersede", 1),
+        ("ledger/adjustments", "2"),
+        ("ledger/positions/supersede", 2),
+    ]  # row 3 never touched
