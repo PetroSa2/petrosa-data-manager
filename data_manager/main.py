@@ -5,6 +5,7 @@ Main application entry point for Petrosa Data Manager.
 import asyncio
 import logging
 import os
+import random
 import signal
 import sys
 import time
@@ -121,6 +122,10 @@ class DataManagerApp:
         self.running = False
         self._shutdown_event = asyncio.Event()
         self._db_retry_task: asyncio.Task | None = None
+        # petrosa-data-manager#926: a failed startup index/TTL pass is retried in the background.
+        self._ttl_coverage_retry_task: asyncio.Task | None = None
+        self._ttl_coverage_retry_base_seconds = 60.0
+        self._ttl_coverage_retry_max_seconds = 900.0
         self._summary_task: asyncio.Task | None = None
         self._db_retry_base_seconds = float(
             os.getenv("DM_DB_INIT_RETRY_BASE_SECONDS", "2")
@@ -327,11 +332,62 @@ class DataManagerApp:
         except Exception as exc:
             self._component_up("mongodb_ttl_coverage", False)
             logger.error(
-                "startup: MongoDB index/TTL coverage failed; the service continues: %s",
+                "startup: MongoDB index/TTL coverage failed; the service continues and "
+                "retries in the background: %s",
                 exc,
+                exc_info=True,
             )
+            self._start_ttl_coverage_retry()
         else:
             self._component_up("mongodb_ttl_coverage", True)
+
+    def _start_ttl_coverage_retry(self) -> None:
+        """One background retry of the index/TTL pass at a time (petrosa-data-manager#926)."""
+        task = self._ttl_coverage_retry_task
+        if task is not None and not task.done():
+            return
+        if self._shutdown_event.is_set():
+            return
+        self._ttl_coverage_retry_task = asyncio.create_task(self._retry_ttl_coverage())
+
+    async def _retry_ttl_coverage(self) -> None:
+        """Re-run the whole index/TTL pass with capped exponential backoff until it succeeds.
+
+        A single Atlas timeout used to skip the pass, and the TTL check, for the pod's lifetime.
+        """
+        delay = self._ttl_coverage_retry_base_seconds
+        attempt = 0
+        while not self._shutdown_event.is_set():
+            try:
+                # A little jitter so pods that hit the same Atlas blip don't retry in step.
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=delay * (1 + random.uniform(0, 0.1)),
+                )
+                return  # shutting down
+            except TimeoutError:
+                pass
+            manager = self.db_manager
+            if manager is None or getattr(manager, "mongodb_adapter", None) is None:
+                # No database right now (the DB retry dropped it): nothing ran, so
+                # nothing succeeded; the DB retry runs its own pass once it publishes one.
+                continue
+            attempt += 1
+            try:
+                await self._ensure_mongodb_indexes()
+            except Exception as exc:
+                logger.warning(
+                    "MongoDB index/TTL coverage retry %d failed; next in %.0fs: %s",
+                    attempt,
+                    min(delay * 2, self._ttl_coverage_retry_max_seconds),
+                    exc,
+                    exc_info=True,
+                )
+                delay = min(delay * 2, self._ttl_coverage_retry_max_seconds)
+                continue
+            self._component_up("mongodb_ttl_coverage", True)
+            logger.info("MongoDB index/TTL coverage succeeded on retry %d", attempt)
+            return
 
     async def _start_coordination(self) -> None:
         """Start leader election and report precompute once the database exists; idempotent."""
@@ -965,6 +1021,13 @@ class DataManagerApp:
         # Cancel the startup retry first: it may publish or leave behind a
         # manager, and the shutdown below must see the final one.
         await self._cancel_database_retry()
+        if self._ttl_coverage_retry_task:
+            self._ttl_coverage_retry_task.cancel()
+            try:
+                await self._ttl_coverage_retry_task
+            except asyncio.CancelledError:
+                pass
+            self._ttl_coverage_retry_task = None
         if self.mysql_server_status_task:
             self.mysql_server_status_task.cancel()
             try:
