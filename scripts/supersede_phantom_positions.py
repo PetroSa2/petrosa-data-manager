@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
@@ -176,13 +177,14 @@ def _post(url: str, body: dict[str, Any], timeout: float = 60) -> dict[str, Any]
     request = urllib.request.Request(
         url, data=json.dumps(body, default=str).encode(), headers=_headers()
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+    # The scheme is checked once in main (http/https only).
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310  # nosec B310
         return json.load(response)
 
 
 def _get(url: str, timeout: float = 120) -> dict[str, Any]:
     request = urllib.request.Request(url, headers=_headers())
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310  # nosec B310
         return json.load(response)
 
 
@@ -300,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--applied-by", default="operator:supervisor")
     parser.add_argument("--approved-by")
     args = parser.parse_args(argv)
+    if urllib.parse.urlparse(args.dm_url).scheme not in ("http", "https"):
+        parser.error("--dm-url must be an http(s) URL")
     if args.apply and not (args.approved_by and args.plan):
         parser.error("--apply needs --approved-by and --plan (the reviewed dry run)")
 
