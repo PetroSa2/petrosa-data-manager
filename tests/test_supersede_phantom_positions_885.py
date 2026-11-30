@@ -308,3 +308,104 @@ def test_the_gateway_identity_is_sent_only_as_a_pair(monkeypatch):
     headers = script._headers()
     assert headers["X-Petrosa-Service"] == "operator"
     assert headers["Authorization"] == "Bearer t"
+
+
+def test_old_rows_go_when_recent_rows_account_for_the_exchange_position_exactly():
+    """#885 follow-up: BTC SHORT holds 0.0684 on the exchange and the open rows since the
+    cutoff add up to exactly 0.0684, so no pre-cutoff row can still be open."""
+    recent = [
+        {
+            **_row(10, symbol="BTCUSDT", side="SHORT", created="2026-11-27T17:12:31"),
+            "quantity": "0.0342",
+        },
+        {
+            **_row(11, symbol="BTCUSDT", side="SHORT", created="2026-11-28T01:01:39"),
+            "quantity": "0.0342",
+        },
+    ]
+    old = _row(12, symbol="BTCUSDT", side="SHORT", created="2026-08-01T00:00:00")
+    decisions = {
+        d.id: d
+        for d in script.plan_supersessions(
+            [*recent, old], TIEOUT, live_ids={"p10", "p11"}
+        )
+    }
+    assert (decisions[12].action, decisions[12].reason) == (
+        "supersede",
+        "phantom_superseded",
+    )
+    assert (
+        "equals the open rows created since 2026-10-01 (0.0684, every one open"
+        in decisions[12].evidence
+    )
+    assert decisions[10].action == decisions[11].action == "keep"  # recent rows stay
+
+
+def test_a_held_pair_not_exactly_accounted_for_keeps_its_old_rows():
+    recent = {
+        **_row(10, symbol="BTCUSDT", side="SHORT", created="2026-11-27T17:12:31"),
+        "quantity": "0.0600",
+    }  # short of the exchange's 0.0684
+    old = _row(12, symbol="BTCUSDT", side="SHORT", created="2026-08-01T00:00:00")
+    decisions = {
+        d.id: d
+        for d in script.plan_supersessions([recent, old], TIEOUT, live_ids={"p10"})
+    }
+    assert (decisions[12].action, decisions[12].reason) == (
+        "keep",
+        "exchange_holds_position",
+    )
+    assert "open rows since 2026-10-01: 0.0600" in decisions[12].evidence
+
+
+def _held_pair(**recent_overrides):
+    recent = [
+        {
+            **_row(10, symbol="BTCUSDT", side="SHORT", created="2026-11-27T17:12:31"),
+            "quantity": "0.0342",
+        },
+        {
+            **_row(11, symbol="BTCUSDT", side="SHORT", created="2026-11-28T01:01:39"),
+            "quantity": "0.0342",
+            **recent_overrides,
+        },
+    ]
+    old = _row(12, symbol="BTCUSDT", side="SHORT", created="2026-08-01T00:00:00")
+    return [*recent, old]
+
+
+def _old_decision(rows, live_ids=frozenset({"p10", "p11"}), tieout=TIEOUT):
+    decisions = {
+        d.id: d for d in script.plan_supersessions(rows, tieout, live_ids=set(live_ids))
+    }
+    return decisions[12]
+
+
+def test_the_held_pair_rule_needs_every_recent_row_open_in_the_live_store():
+    """Review of #930: a stale-open recent row could stand in for a truly open old row."""
+    decision = _old_decision(_held_pair(), live_ids={"p10"})
+    assert (decision.action, decision.reason) == ("keep", "exchange_holds_position")
+    assert "not verifiable" in decision.evidence
+    assert _old_decision(_held_pair(), live_ids=set()).action == "keep"
+    without_store = script.plan_supersessions(_held_pair(), TIEOUT)  # live ids unknown
+    assert {d.id: d.action for d in without_store}[12] == "keep"
+
+
+def test_a_recent_row_created_after_the_snapshot_voids_the_held_pair_rule():
+    """Review of #930: the snapshot could not include a row opened after it."""
+    late = _held_pair(created_at="2026-12-01T00:00:00")
+    assert _old_decision(late).action == "keep"
+
+
+def test_a_partially_closed_recent_row_voids_the_held_pair_rule():
+    """Its quantity may be the original size, so the sum is not the open quantity."""
+    assert _old_decision(_held_pair(status="partially_closed")).action == "keep"
+
+
+def test_a_recent_sum_above_the_exchange_keeps_the_old_rows():
+    assert _old_decision(_held_pair(quantity="0.0400")).action == "keep"
+
+
+def test_a_recent_row_without_a_position_id_never_matches_the_live_store():
+    rows = _held_pair(position_id="")
+    assert _old_decision(rows, live_ids={"p10", "", "None"}).action == "keep"
