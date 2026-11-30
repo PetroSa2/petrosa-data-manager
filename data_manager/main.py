@@ -5,6 +5,7 @@ Main application entry point for Petrosa Data Manager.
 import asyncio
 import logging
 import os
+import random
 import signal
 import sys
 import time
@@ -358,10 +359,19 @@ class DataManagerApp:
         attempt = 0
         while not self._shutdown_event.is_set():
             try:
-                await asyncio.wait_for(self._shutdown_event.wait(), timeout=delay)
+                # A little jitter so pods that hit the same Atlas blip don't retry in step.
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=delay * (1 + random.uniform(0, 0.1)),
+                )
                 return  # shutting down
             except TimeoutError:
                 pass
+            manager = self.db_manager
+            if manager is None or getattr(manager, "mongodb_adapter", None) is None:
+                # No database right now (the DB retry dropped it): nothing ran, so
+                # nothing succeeded; the DB retry runs its own pass once it publishes one.
+                continue
             attempt += 1
             try:
                 await self._ensure_mongodb_indexes()

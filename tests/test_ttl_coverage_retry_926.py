@@ -100,3 +100,22 @@ async def test_stop_cancels_a_pending_retry(app):
 
     assert task.done()
     assert app._ttl_coverage_retry_task is None
+
+
+@pytest.mark.asyncio
+async def test_no_database_is_not_counted_as_success(app):
+    """Review of #928: with db_manager gone, the retry waits instead of reporting success."""
+    app._ensure_mongodb_indexes = AsyncMock(side_effect=TimeoutError("down"))
+    await app._ensure_mongodb_indexes_or_report()
+    task = app._ttl_coverage_retry_task
+    app.db_manager = None
+    await asyncio.sleep(0.1)  # several retry periods
+
+    assert not task.done()
+    assert app._ensure_mongodb_indexes.await_count == 1
+    assert app.gauge.last("mongodb_ttl_coverage") == 0
+
+    app.db_manager = MagicMock()
+    app._ensure_mongodb_indexes = AsyncMock()
+    await asyncio.wait_for(task, 2)
+    assert app.gauge.last("mongodb_ttl_coverage") == 1
