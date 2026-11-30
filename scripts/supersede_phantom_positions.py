@@ -6,7 +6,9 @@ the Mongo trading-state store, so nothing ever closed them. A row is superseded 
 
 - it was created before ``--cutoff`` (default 2026-10-01, before the trading-state store), and
 - the exchange holds **no** position on its symbol and side (``GET /api/v1/ledger/positions-tieout``
-  reports ``exchange_quantity == 0`` for that pair).
+  reports ``exchange_quantity == 0`` for that pair), **or** the pair's post-cutoff rows, every one
+  ``open``, created before the snapshot and open in the live trading-state store, add up exactly to
+  the exchange quantity.
 
 Every other open row is kept and listed with the reason. Nothing is written without ``--apply``. With
 ``--apply``, each superseded row gets a ``dry_run`` adjustment (``POST /api/v1/ledger/adjustments``)
@@ -87,10 +89,61 @@ def _exchange_quantities(tieout: dict[str, Any]) -> dict[tuple[str, str], Decima
     return quantities
 
 
+def _created_ms(row: dict[str, Any]) -> int | None:
+    created = str(row.get("created_at") or "")
+    try:
+        when = datetime.fromisoformat(created.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)  # noqa: UP017 (ops box runs Python 3.9)
+    return int(when.timestamp() * 1000)
+
+
+def _accounted_pairs(
+    open_rows: list[dict[str, Any]],
+    cutoff: str,
+    as_of: Any,
+    live_ids: set[str] | None,
+) -> dict[tuple[str, str], Decimal]:
+    """Per held pair, the quantity of its post-cutoff rows, only where that sum is trustworthy.
+
+    A pair is left out when any post-cutoff row was created after the snapshot (the snapshot
+    could not include it), is ``partially_closed`` (its ``quantity`` may be the original size),
+    or is not open in the live trading-state store (``live_ids``): a stale-open recent row could
+    stand in for a truly open old row of the same size (review of #930).
+    """
+    sums: dict[tuple[str, str], Decimal] = {}
+    refused: set[tuple[str, str]] = set()
+    for row in open_rows:
+        created = str(row.get("created_at") or "")
+        if (
+            row.get("status") not in OPEN_STATUSES
+            or not created
+            or created[:10] < cutoff
+        ):
+            continue
+        key = (row["symbol"], row["position_side"])
+        created_ms = _created_ms(row)
+        if (
+            row.get("status") != "open"
+            or created_ms is None
+            or not isinstance(as_of, int)
+            or created_ms > as_of
+            or live_ids is None
+            or str(row.get("position_id")) not in live_ids
+        ):
+            refused.add(key)
+            continue
+        sums[key] = sums.get(key, Decimal("0")) + Decimal(str(row.get("quantity")))
+    return {key: total for key, total in sums.items() if key not in refused}
+
+
 def plan_supersessions(
     open_rows: list[dict[str, Any]],
     tieout: dict[str, Any],
     cutoff: str = DEFAULT_CUTOFF,
+    live_ids: set[str] | None = None,
 ) -> list[Decision]:
     """Decide every open ledger row; supersede only pre-cutoff rows the exchange evidence rules out.
 
@@ -102,14 +155,7 @@ def plan_supersessions(
         raise ValueError("positions tie-out is incomplete; refusing to decide anything")
     as_of = tieout.get("as_of_ms")
     quantities = _exchange_quantities(tieout)
-    recent: dict[tuple[str, str], Decimal] = {}
-    for row in open_rows:
-        created = str(row.get("created_at") or "")
-        if row.get("status") in OPEN_STATUSES and created[:10] >= cutoff:
-            key = (row["symbol"], row["position_side"])
-            recent[key] = recent.get(key, Decimal("0")) + Decimal(
-                str(row.get("quantity"))
-            )
+    recent = _accounted_pairs(open_rows, cutoff, as_of, live_ids)
     decisions: list[Decision] = []
     for row in sorted(open_rows, key=lambda r: (str(r.get("created_at")), r["id"])):
         if row.get("status") not in OPEN_STATUSES:
@@ -123,19 +169,21 @@ def plan_supersessions(
         elif not created or created[:10] >= cutoff:
             action, reason = "keep", "created_after_cutoff"
             evidence = f"created_at={created or '<unknown>'} cutoff={cutoff}"
-        elif exchange != 0 and recent.get(key) == abs(exchange):
+        elif exchange != 0 and key in recent and recent[key] == abs(exchange):
             action, reason = "supersede", REASON_CODE
             evidence = (
                 f"positions-tieout as_of_ms={as_of} exchange_quantity={exchange} for "
                 f"{key[0]} {key[1]} equals the open rows created since {cutoff} "
-                f"({recent[key]}); created_at={created} before the trading-state store; "
+                f"({recent[key]}, every one open in the trading-state store and created before "
+                f"the snapshot); created_at={created} before the trading-state store; "
                 "PetroSa2/petrosa-data-manager#885"
             )
         elif exchange != 0:
             action, reason = "keep", "exchange_holds_position"
             evidence = (
                 f"positions-tieout as_of_ms={as_of} exchange_quantity={exchange}; "
-                f"open rows since {cutoff}: {recent.get(key, Decimal('0'))}"
+                f"open rows since {cutoff}: "
+                f"{recent[key] if key in recent else 'not verifiable'}"
             )
         else:
             action, reason = "supersede", REASON_CODE
@@ -258,6 +306,27 @@ def read_open_rows(dm_url: str) -> list[dict[str, Any]]:
     return rows
 
 
+def read_live_open_position_ids(dm_url: str) -> set[str]:
+    """Position ids open in the live trading-state store (Mongo ``positions``)."""
+    ids: set[str] = set()
+    offset = 0
+    while True:
+        page = _post(
+            f"{dm_url}/api/v1/data/query",
+            {
+                "database": "mongodb",
+                "collection": "positions",
+                "filter": {"status": "open"},
+                "limit": 500,
+                "offset": offset,
+            },
+        )
+        ids.update(str(d.get("position_id")) for d in page.get("data") or [])
+        if not (page.get("pagination") or {}).get("has_next"):
+            return ids
+        offset += 500
+
+
 def apply_one(
     dm_url: str,
     row: dict[str, Any],
@@ -333,10 +402,11 @@ def main(argv: list[str] | None = None) -> int:
 
     first = _get(f"{args.dm_url}/api/v1/ledger/positions-tieout")
     rows = read_open_rows(args.dm_url)
+    live_ids = read_live_open_position_ids(args.dm_url)
     second = _get(f"{args.dm_url}/api/v1/ledger/positions-tieout")
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)  # noqa: UP017
     tieout = stable_tieout(first, second, args.cutoff, now_ms)
-    decisions = plan_supersessions(rows, tieout, args.cutoff)
+    decisions = plan_supersessions(rows, tieout, args.cutoff, live_ids)
     by_id = {int(r["id"]): r for r in rows}
     summary: dict[str, int] = {}
     for decision in decisions:
