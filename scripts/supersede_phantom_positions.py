@@ -19,7 +19,7 @@ Usage (from a host that reaches data-manager, e.g. a port-forward)::
     python scripts/supersede_phantom_positions.py --dm-url ... --apply --plan plan.json --approved-by <who>
 
 ``--apply`` re-plans and applies only if the fresh plan supersedes exactly the rows of the reviewed
-``--plan``; it stops at the first failure. ``DM_SERVICE_TOKEN`` is sent as a bearer token when set.
+``--plan``; it stops at the first failure. ``DM_SERVICE_NAME``/``DM_SERVICE_TOKEN`` are sent as the gateway identity when both are set.
 """
 
 from __future__ import annotations
@@ -156,7 +156,9 @@ def before_after(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return before, after
 
 
-# A data-manager service token (DM_SERVICE_TOKEN), sent when set; required once DM_AUTH_MODE=enforce.
+# A data-manager service identity (DM_SERVICE_NAME + DM_SERVICE_TOKEN), sent when set; gateway_auth
+# looks the token up by the X-Petrosa-Service header, and requires it once DM_AUTH_MODE=enforce.
+SERVICE = os.environ.get("DM_SERVICE_NAME", "")
 TOKEN = os.environ.get("DM_SERVICE_TOKEN", "")
 # A snapshot younger than this may still be mid-write (its rows go in separate transactions).
 MIN_SNAPSHOT_AGE_MS = 60_000
@@ -164,7 +166,8 @@ MIN_SNAPSHOT_AGE_MS = 60_000
 
 def _headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    if TOKEN:
+    if SERVICE and TOKEN:
+        headers["X-Petrosa-Service"] = SERVICE
         headers["Authorization"] = f"Bearer {TOKEN}"
     return headers
 

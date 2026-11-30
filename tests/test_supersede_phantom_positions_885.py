@@ -298,3 +298,13 @@ def test_apply_stops_at_the_first_failure(monkeypatch, tmp_path):
         ("ledger/adjustments", "2"),
         ("ledger/positions/supersede", 2),
     ]  # row 3 never touched
+
+
+def test_the_gateway_identity_is_sent_only_as_a_pair(monkeypatch):
+    monkeypatch.setattr(script, "SERVICE", "")
+    monkeypatch.setattr(script, "TOKEN", "t")
+    assert "Authorization" not in script._headers()
+    monkeypatch.setattr(script, "SERVICE", "operator")
+    headers = script._headers()
+    assert headers["X-Petrosa-Service"] == "operator"
+    assert headers["Authorization"] == "Bearer t"
