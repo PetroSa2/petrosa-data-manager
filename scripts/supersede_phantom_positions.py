@@ -131,6 +131,7 @@ def _accounted_pairs(
             or not isinstance(as_of, int)
             or created_ms > as_of
             or live_ids is None
+            or not row.get("position_id")
             or str(row.get("position_id")) not in live_ids
         ):
             refused.add(key)
@@ -321,7 +322,11 @@ def read_live_open_position_ids(dm_url: str) -> set[str]:
                 "offset": offset,
             },
         )
-        ids.update(str(d.get("position_id")) for d in page.get("data") or [])
+        ids.update(
+            str(d["position_id"])
+            for d in page.get("data") or []
+            if d.get("position_id")
+        )
         if not (page.get("pagination") or {}).get("has_next"):
             return ids
         offset += 500

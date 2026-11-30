@@ -404,3 +404,8 @@ def test_a_partially_closed_recent_row_voids_the_held_pair_rule():
 
 def test_a_recent_sum_above_the_exchange_keeps_the_old_rows():
     assert _old_decision(_held_pair(quantity="0.0400")).action == "keep"
+
+
+def test_a_recent_row_without_a_position_id_never_matches_the_live_store():
+    rows = _held_pair(position_id="")
+    assert _old_decision(rows, live_ids={"p10", "", "None"}).action == "keep"
