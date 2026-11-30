@@ -149,6 +149,19 @@ def build_strategy_stats(
                 "unrealized_pnl": None,
                 "net_pnl": net if rows else None,
                 "commission": commission if rows else None,
+                "funding_pnl": 0.0 if rows else None,
+                "payoff": (
+                    abs(sum(share * value for _, won, share, value, _ in rows if won))
+                    / abs(
+                        sum(
+                            share * value for _, won, share, value, _ in rows if not won
+                        )
+                    )
+                    if any(not won for _, won, _, _, _ in rows)
+                    and any(won for _, won, _, _, _ in rows)
+                    else None
+                ),
+                "expectancy": net / len(rows) if rows else None,
                 "net_unknown": unknown.get(strategy, 0),
             },
             "rounds": {
@@ -178,6 +191,47 @@ def build_strategy_stats(
             "net_r": _net_r(strategy, rows),
         }
     return stats
+
+
+def strategy_pnl_report(
+    snapshot: dict[str, Any], *, strategy_ids: list[str] | None = None
+) -> dict[str, Any]:
+    """Expose the snapshot's single exchange-truth source as a live P&L report."""
+    source = snapshot.get("strategies") or {}
+    names = sorted(set(source) | set(strategy_ids or ()))
+    rows: list[dict[str, Any]] = []
+    for strategy in names:
+        entry = source.get(strategy) or {}
+        performance = entry.get("performance") or {}
+        rounds = entry.get("rounds") or {}
+        realized = performance.get("realized_pnl")
+        fees = performance.get("commission")
+        net = performance.get("net_pnl")
+        rows.append(
+            {
+                "strategy_id": strategy,
+                "realized_pnl_usd": realized,
+                "unrealized_pnl_usd": performance.get("unrealized_pnl"),
+                "fees_usd": fees,
+                "funding_usd": performance.get("funding_pnl", 0.0),
+                "net_pnl_usd": net,
+                "trade_count": rounds.get("closed_rounds", 0),
+                "win_rate": performance.get("win_rate"),
+                "payoff": performance.get("payoff"),
+                "expectancy_usd": performance.get("expectancy"),
+                "open_rounds": rounds.get("open_rounds", 0),
+                "net_unknown": performance.get("net_unknown", 0),
+            }
+        )
+    return {
+        "status": "complete",
+        "strategies": rows,
+        "reconciliation": snapshot.get("reconciliation"),
+        "unmatched": snapshot.get("unmatched_headline"),
+        "window": snapshot.get("window"),
+        "computed_at": snapshot.get("computed_at"),
+        "source": "data-manager-exchange-ground-truth",
+    }
 
 
 def _net_r(

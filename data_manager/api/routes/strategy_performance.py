@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,9 +12,16 @@ from fastapi import APIRouter, HTTPException, Query
 import constants
 import data_manager.api.app as api_module
 from data_manager.models.execution_event import KNOWN_EVENT_TYPES
+from data_manager.services import strategy_stats_source
 from data_manager.services.strategy_performance import build_strategy_performance
+from data_manager.services.strategy_stats_exchange import strategy_pnl_report
+from data_manager.services.strategy_stats_snapshot_store import (
+    StrategyStatsSnapshotStore,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_SNAPSHOT_READ_TIMEOUT_SECONDS = 1.0
 
 
 @router.get("/strategy/performance")
@@ -25,6 +33,25 @@ async def get_strategy_performance(
 ) -> dict[str, Any]:
     if from_ >= to:
         raise HTTPException(status_code=422, detail="from must be before to")
+    if (
+        await strategy_stats_source.get_source(api_module.db_manager)
+        == strategy_stats_source.GROUND_TRUTH
+    ):
+        adapter = getattr(api_module.db_manager, "mongodb_adapter", None)
+        snapshot = None
+        if adapter is not None:
+            try:
+                async with asyncio.timeout(_SNAPSHOT_READ_TIMEOUT_SECONDS):
+                    snapshot = await StrategyStatsSnapshotStore(adapter).latest()
+            except Exception as exc:
+                logger.warning(
+                    "strategy pnl snapshot read failed: %s", type(exc).__name__
+                )
+        if snapshot is None:
+            raise HTTPException(
+                status_code=503, detail="exchange-truth strategy snapshot unavailable"
+            )
+        return strategy_pnl_report(snapshot)
     if not api_module.db_manager:
         raise HTTPException(status_code=503, detail="Database not available")
     from data_manager.services.historic_analytics import get_mysql_adapter
