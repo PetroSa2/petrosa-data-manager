@@ -137,3 +137,5 @@ def test_strategy_performance_ground_truth_uses_snapshot(monkeypatch):
         api_module.db_manager = None
     assert result["source"] == "data-manager-exchange-ground-truth"
     assert result["strategies"][0]["fees_usd"] == 0.2
+    assert result["requested_window"]["from"].startswith("2026-10-01")
+    assert result["strategies"][0]["funding_usd"] is None

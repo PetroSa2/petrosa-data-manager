@@ -159,6 +159,12 @@ def test_strategy_pnl_report_uses_snapshot_contract_and_preserves_reconciliation
     assert report["strategies"][0]["unrealized_pnl_usd"] == 1.5
     assert report["reconciliation"] == {"gap": 0.01}
     assert report["unmatched"] == {"not_attributed": 2}
+    assert report["strategies"][0]["funding_usd"] is None
+
+
+def test_strategy_pnl_report_marks_partial_snapshot_incomplete():
+    report = strategy_pnl_report({"computed_at": "2026-11-30T00:00:00+00:00", "reconciliation": {"partial": True}})
+    assert report["status"] == "incomplete"
 
 
 # --- net R for CIO's keep/kill (strategy-net-r contract) --------------------------------------

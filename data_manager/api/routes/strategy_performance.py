@@ -51,7 +51,7 @@ async def get_strategy_performance(
             raise HTTPException(
                 status_code=503, detail="exchange-truth strategy snapshot unavailable"
             )
-        return strategy_pnl_report(snapshot)
+        return strategy_pnl_report(snapshot, requested_from=from_, requested_to=to)
     if not api_module.db_manager:
         raise HTTPException(status_code=503, detail="Database not available")
     from data_manager.services.historic_analytics import get_mysql_adapter
