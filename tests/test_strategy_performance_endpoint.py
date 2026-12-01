@@ -1,5 +1,6 @@
 """Tests for the historical strategy performance endpoint."""
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -8,6 +9,8 @@ from fastapi.testclient import TestClient
 
 import data_manager.api.app as api_module
 from data_manager.api.app import create_app
+from data_manager.api.routes import strategy_performance
+from data_manager.services import strategy_stats_source
 from data_manager.services.strategy_performance import build_strategy_performance
 
 
@@ -96,3 +99,43 @@ def test_strategy_performance_rejects_invalid_window():
         assert response.status_code == 422
     finally:
         api_module.db_manager = None
+
+
+def test_strategy_performance_ground_truth_uses_snapshot(monkeypatch):
+    snapshot = {
+        "computed_at": datetime(2026, 10, 1, tzinfo=UTC),
+        "strategies": {
+            "S1": {
+                "performance": {
+                    "realized_pnl": 4.0,
+                    "unrealized_pnl": 1.0,
+                    "commission": 0.2,
+                    "net_pnl": 4.8,
+                    "win_rate": 1.0,
+                },
+                "rounds": {"closed_rounds": 1, "open_rounds": 0},
+            }
+        },
+        "reconciliation": {"gap": 0.0},
+    }
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    try:
+        result = asyncio.run(
+            strategy_performance.get_strategy_performance(
+                datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC)
+            )
+        )
+    finally:
+        api_module.db_manager = None
+    assert result["source"] == "data-manager-exchange-ground-truth"
+    assert result["strategies"][0]["fees_usd"] == 0.2
+    assert result["requested_window"]["from"].startswith("2026-10-01")
+    assert result["strategies"][0]["funding_usd"] is None

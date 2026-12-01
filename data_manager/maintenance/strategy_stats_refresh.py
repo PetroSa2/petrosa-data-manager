@@ -27,6 +27,7 @@ from typing import Any
 from prometheus_client import Counter, Gauge
 
 import constants
+from data_manager.observability_metrics import STRATEGY_PNL
 from data_manager.services.strategy_stats_exchange import RULE, build_strategy_stats
 from data_manager.services.strategy_stats_snapshot_store import (
     REFRESH_INTERVAL_SECONDS,
@@ -168,6 +169,10 @@ class StrategyStatsRefresh:
             "duration_seconds": duration,
         }
         await store.save(snapshot)
+        for strategy, entry in strategies.items():
+            value = (entry.get("performance") or {}).get("net_pnl")
+            if value is not None:
+                STRATEGY_PNL.set(float(value), {"strategy_id": strategy})
         strategy_stats_refresh_seconds.set(duration)
         strategy_stats_refresh_last_success.set(time.time())
         logger.info(

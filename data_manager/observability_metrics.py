@@ -73,6 +73,10 @@ PERFORMANCE_SNAPSHOT_AGE = _meter.create_gauge(
     description="Age of each strategy's performance snapshot after a refresh pass",
     unit="s",
 )
+STRATEGY_PNL = _meter.create_gauge(
+    "strategy_pnl_usd",
+    description="Latest exchange-truth strategy P&L by strategy",
+)
 STARTUP_COMPONENT_UP = _meter.create_gauge(
     "startup_component_up",
     description="1 when a startup component is running, 0 when it failed or waits for the database",

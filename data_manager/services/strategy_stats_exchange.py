@@ -149,6 +149,19 @@ def build_strategy_stats(
                 "unrealized_pnl": None,
                 "net_pnl": net if rows else None,
                 "commission": commission if rows else None,
+                "funding_pnl": None,
+                "payoff": (
+                    abs(sum(share * value for _, won, share, value, _ in rows if won))
+                    / abs(
+                        sum(
+                            share * value for _, won, share, value, _ in rows if not won
+                        )
+                    )
+                    if any(not won for _, won, _, _, _ in rows)
+                    and any(won for _, won, _, _, _ in rows)
+                    else None
+                ),
+                "expectancy": net / len(rows) if rows else None,
                 "net_unknown": unknown.get(strategy, 0),
             },
             "rounds": {
@@ -178,6 +191,73 @@ def build_strategy_stats(
             "net_r": _net_r(strategy, rows),
         }
     return stats
+
+
+def strategy_pnl_report(
+    snapshot: dict[str, Any],
+    *,
+    strategy_ids: list[str] | None = None,
+    requested_from: Any = None,
+    requested_to: Any = None,
+) -> dict[str, Any]:
+    """Expose the snapshot's single exchange-truth source as a live P&L report."""
+    source = snapshot.get("strategies") or {}
+    names = sorted(set(source) | set(strategy_ids or ()))
+    rows: list[dict[str, Any]] = []
+    for strategy in names:
+        entry = source.get(strategy) or {}
+        performance = entry.get("performance") or {}
+        rounds = entry.get("rounds") or {}
+        realized = performance.get("realized_pnl")
+        fees = performance.get("commission")
+        net = performance.get("net_pnl")
+        rows.append(
+            {
+                "strategy_id": strategy,
+                "realized_pnl_usd": realized,
+                "unrealized_pnl_usd": performance.get("unrealized_pnl"),
+                "fees_usd": fees,
+                "funding_usd": performance.get("funding_pnl"),
+                "net_pnl_usd": net,
+                "trade_count": rounds.get("closed_rounds", 0),
+                "win_rate": performance.get("win_rate"),
+                "payoff": performance.get("payoff"),
+                "expectancy_usd": performance.get("expectancy"),
+                "open_rounds": rounds.get("open_rounds", 0),
+                "net_unknown": performance.get("net_unknown", 0),
+            }
+        )
+    return {
+        "status": _report_status(snapshot),
+        "strategies": rows,
+        "reconciliation": snapshot.get("reconciliation"),
+        "unmatched": snapshot.get("unmatched_headline"),
+        "window": snapshot.get("window"),
+        "requested_window": {
+            "from": requested_from.isoformat()
+            if hasattr(requested_from, "isoformat")
+            else requested_from,
+            "to": requested_to.isoformat()
+            if hasattr(requested_to, "isoformat")
+            else requested_to,
+        }
+        if requested_from is not None or requested_to is not None
+        else None,
+        "computed_at": snapshot.get("computed_at"),
+        "source": "data-manager-exchange-ground-truth",
+    }
+
+
+def _report_status(snapshot: dict[str, Any]) -> str:
+    from data_manager.services.strategy_stats_snapshot_store import is_stale
+
+    reconciliation = snapshot.get("reconciliation") or {}
+    complete = (
+        not is_stale(snapshot)
+        and reconciliation.get("complete", True) is True
+        and not reconciliation.get("partial", False)
+    )
+    return "complete" if complete else "incomplete"
 
 
 def _net_r(

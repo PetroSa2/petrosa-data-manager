@@ -67,6 +67,14 @@ async def test_run_once_stores_a_rule_a_snapshot():
     job._compute.assert_awaited_once_with(job.db_manager, 30.0)
 
 
+async def test_run_once_sets_strategy_pnl_gauge(monkeypatch):
+    job, _, _ = _refresh()
+    gauge = MagicMock()
+    monkeypatch.setattr(refresh_module, "STRATEGY_PNL", gauge)
+    await job.run_once()
+    gauge.set.assert_called_once_with(-5.0, {"strategy_id": "iceberg"})
+
+
 async def test_run_once_is_bounded_by_the_run_budget(monkeypatch):
     monkeypatch.setattr(refresh_module, "RUN_BUDGET_SECONDS", 0.05)
 

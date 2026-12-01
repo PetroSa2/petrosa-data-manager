@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from data_manager.services.strategy_stats_exchange import build_strategy_stats
+from data_manager.services.strategy_stats_exchange import (
+    build_strategy_stats,
+    strategy_pnl_report,
+)
 
 DAY_MS = 86_400_000
 T0 = 1_791_000_000_000
@@ -129,6 +132,44 @@ def test_no_closed_episode_means_unknown_not_zero():
 def test_empty_ground_truth_gives_no_strategies():
     assert build_strategy_stats({"episodes": []}, window_days=30) == {}
     assert build_strategy_stats({}, window_days=30) == {}
+
+
+def test_strategy_pnl_report_uses_snapshot_contract_and_preserves_reconciliation():
+    snapshot = {
+        "computed_at": "2026-11-30T00:00:00+00:00",
+        "window": {"start": "2026-10-31", "end": "2026-11-30"},
+        "reconciliation": {"gap": 0.01},
+        "unmatched_headline": {"not_attributed": 2},
+        "strategies": {
+            "s": {
+                "performance": {
+                    "realized_pnl": 12.0,
+                    "unrealized_pnl": 1.5,
+                    "commission": 0.4,
+                    "net_pnl": 13.1,
+                    "win_rate": 0.5,
+                },
+                "rounds": {"closed_rounds": 4, "open_rounds": 1},
+            }
+        },
+    }
+    report = strategy_pnl_report(snapshot)
+    assert report["source"] == "data-manager-exchange-ground-truth"
+    assert report["strategies"][0]["fees_usd"] == 0.4
+    assert report["strategies"][0]["unrealized_pnl_usd"] == 1.5
+    assert report["reconciliation"] == {"gap": 0.01}
+    assert report["unmatched"] == {"not_attributed": 2}
+    assert report["strategies"][0]["funding_usd"] is None
+
+
+def test_strategy_pnl_report_marks_partial_snapshot_incomplete():
+    report = strategy_pnl_report(
+        {
+            "computed_at": "2026-11-30T00:00:00+00:00",
+            "reconciliation": {"partial": True},
+        }
+    )
+    assert report["status"] == "incomplete"
 
 
 # --- net R for CIO's keep/kill (strategy-net-r contract) --------------------------------------
