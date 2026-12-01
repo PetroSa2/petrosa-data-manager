@@ -251,7 +251,7 @@ async def test_report_mode_global_read_uses_mysql(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rounds_request_does_not_read_live_closed_order_ids(monkeypatch):
+async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     collection = FakeCollection()
 
@@ -270,7 +270,7 @@ async def test_rounds_request_does_not_read_live_closed_order_ids(monkeypatch):
             return set()
 
         async def live_closed_entry_order_ids(self):
-            raise AssertionError("live Mongo closure reads must stay off the request path")
+            return {"live-closure"}
 
     monkeypatch.setattr(
         "data_manager.db.repositories.ledger_repository.LedgerRepository", NoLiveRead
@@ -278,4 +278,4 @@ async def test_rounds_request_does_not_read_live_closed_order_ids(monkeypatch):
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
     report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
 
-    assert report["orphan_overlay"] == "historic_only"
+    assert report["orphan_overlay"] == "enabled"

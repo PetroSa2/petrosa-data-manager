@@ -2026,6 +2026,7 @@ async def compute_closed_rounds(
         rows: list[dict[str, Any]] | None = None
         if mysql_history is not None:
             # petrosa-data-manager#823: the MySQL historic copy, plus the few Mongo documents not copied yet.
+            mysql_started = monotonic()
             try:
                 mysql_rows = await _run_heavy(
                     _read_round_fills_mysql,
@@ -2071,6 +2072,10 @@ async def compute_closed_rounds(
                     uncopied = []
                     fills_source["uncopied_read"] = "failed"
                 rows = _merge_round_fills(mysql_rows, uncopied, _ROUND_MAX_FILLS)
+            finally:
+                record_report_stage(
+                    "rounds", "mysql_fills_read", monotonic() - mysql_started, source=source
+                )
         if rows is None:
             cursor = collection.find(query, projection=ROUND_BOOK_PROJECTION).sort(
                 "timestamp", 1
@@ -2121,6 +2126,7 @@ async def compute_closed_rounds(
     exchange = None
     closed_entry_orders: set[str] | None = None
     exchange_history: dict[str, Any] | None = None
+    overlay_inputs_partial = False
     mysql = getattr(db_manager, "mysql_adapter", None)
     global_read = not (own_query and mode == "off") and not overlay_cut
     if mysql is not None:
@@ -2128,23 +2134,45 @@ async def compute_closed_rounds(
 
         repo = LedgerRepository(mysql, mongodb)
         if global_read and not truncated:
+            history_started = monotonic()
             try:
                 # Synthetic exits: the exchange snapshot series after the cut-over (petrosa-data-manager#603).
                 exchange_history = await _run_heavy(repo.round_exchange_history)
             except Exception as exc:
                 logger.warning("rounds: exchange history unavailable: %s", exc)
                 exchange_history = None
+            finally:
+                record_report_stage(
+                    "rounds", "round_exchange_history", monotonic() - history_started, source=source
+                )
         if overlay_possible:
+            overlay_started = monotonic()
             try:
                 # The overlay is diagnostic metadata and must not make the endpoint wait on live Mongo reads.
-                # Use the bounded historic inputs on the request path; live closures are reconciled by refresh.
-                exchange, closed_entry_orders = await asyncio.gather(
+                exchange, historic_closed_entry_orders = await asyncio.gather(
                     _run_heavy(repo.round_overlay_snapshot),
                     _run_heavy(repo.closed_entry_order_ids),
                 )
+                union_started = monotonic()
+                live_read = repo.live_closed_entry_order_ids()
+                if not asyncio.iscoroutine(live_read):
+                    live_closed_entry_orders = live_read
+                else:
+                    live_closed_entry_orders = await asyncio.wait_for(
+                        live_read, timeout=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS
+                    )
+                record_report_stage(
+                    "rounds", "live_closed_entry_order_ids", monotonic() - union_started, source=source
+                )
+                closed_entry_orders = historic_closed_entry_orders | live_closed_entry_orders
             except Exception as exc:
-                logger.warning("rounds: orphan overlay inputs unavailable: %s", exc)
+                logger.warning("rounds: orphan overlay inputs partially unavailable: %s", exc)
                 exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
+                overlay_inputs_partial = True
+            finally:
+                record_report_stage(
+                    "rounds", "round_overlay_snapshot", monotonic() - overlay_started, source=source
+                )
     if overlay_possible and exchange is None:
         exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
     compute_started = monotonic()
@@ -2158,14 +2186,18 @@ async def compute_closed_rounds(
         exchange_history=exchange_history,
     )
     record_report_stage(
-        "rounds", "compute", monotonic() - compute_started, source=source
+        "rounds", "fifo_round_build", monotonic() - compute_started, source=source
     )
+    if overlay_inputs_partial:
+        report["status"] = "partial"
     if mode == "off":
         report["orphan_overlay"] = "off"
     elif overlay_cut or truncated:
         report["orphan_overlay"] = "disabled_truncated"
+    elif overlay_inputs_partial:
+        report["orphan_overlay"] = "partial"
     elif mysql is not None:
-        report["orphan_overlay"] = "historic_only"
+        report["orphan_overlay"] = "enabled"
     if strategy_id and not (mode == "off" or overlay_cut):
         report = _slice_round_report(report, strategy_id)
     for owner, strategy in report["strategies"].items():
