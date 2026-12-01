@@ -163,7 +163,12 @@ def test_strategy_pnl_report_uses_snapshot_contract_and_preserves_reconciliation
 
 
 def test_strategy_pnl_report_marks_partial_snapshot_incomplete():
-    report = strategy_pnl_report({"computed_at": "2026-11-30T00:00:00+00:00", "reconciliation": {"partial": True}})
+    report = strategy_pnl_report(
+        {
+            "computed_at": "2026-11-30T00:00:00+00:00",
+            "reconciliation": {"partial": True},
+        }
+    )
     assert report["status"] == "incomplete"
 
 

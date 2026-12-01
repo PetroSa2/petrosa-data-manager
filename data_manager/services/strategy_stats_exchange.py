@@ -194,8 +194,11 @@ def build_strategy_stats(
 
 
 def strategy_pnl_report(
-    snapshot: dict[str, Any], *, strategy_ids: list[str] | None = None,
-    requested_from: Any = None, requested_to: Any = None
+    snapshot: dict[str, Any],
+    *,
+    strategy_ids: list[str] | None = None,
+    requested_from: Any = None,
+    requested_to: Any = None,
 ) -> dict[str, Any]:
     """Expose the snapshot's single exchange-truth source as a live P&L report."""
     source = snapshot.get("strategies") or {}
@@ -231,9 +234,15 @@ def strategy_pnl_report(
         "unmatched": snapshot.get("unmatched_headline"),
         "window": snapshot.get("window"),
         "requested_window": {
-            "from": requested_from.isoformat() if hasattr(requested_from, "isoformat") else requested_from,
-            "to": requested_to.isoformat() if hasattr(requested_to, "isoformat") else requested_to,
-        } if requested_from is not None or requested_to is not None else None,
+            "from": requested_from.isoformat()
+            if hasattr(requested_from, "isoformat")
+            else requested_from,
+            "to": requested_to.isoformat()
+            if hasattr(requested_to, "isoformat")
+            else requested_to,
+        }
+        if requested_from is not None or requested_to is not None
+        else None,
         "computed_at": snapshot.get("computed_at"),
         "source": "data-manager-exchange-ground-truth",
     }
