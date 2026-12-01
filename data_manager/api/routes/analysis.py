@@ -2136,14 +2136,12 @@ async def compute_closed_rounds(
                 exchange_history = None
         if overlay_possible:
             try:
-                # Closed entry orders: the live Mongo position stores AND the MySQL history (dm#603 F1: the MySQL
-                # tables stop at 2026-09-26, so the reconciler's closures were invisible to the orphan overlay).
-                exchange, closed_historic, closed_live = await asyncio.gather(
+                # The overlay is diagnostic metadata and must not make the endpoint wait on live Mongo reads.
+                # Use the bounded historic inputs on the request path; live closures are reconciled by refresh.
+                exchange, closed_entry_orders = await asyncio.gather(
                     _run_heavy(repo.round_overlay_snapshot),
                     _run_heavy(repo.closed_entry_order_ids),
-                    repo.live_closed_entry_order_ids(),
                 )
-                closed_entry_orders = closed_historic | closed_live
             except Exception as exc:
                 logger.warning("rounds: orphan overlay inputs unavailable: %s", exc)
                 exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
@@ -2166,6 +2164,8 @@ async def compute_closed_rounds(
         report["orphan_overlay"] = "off"
     elif overlay_cut or truncated:
         report["orphan_overlay"] = "disabled_truncated"
+    elif mysql is not None:
+        report["orphan_overlay"] = "historic_only"
     if strategy_id and not (mode == "off" or overlay_cut):
         report = _slice_round_report(report, strategy_id)
     for owner, strategy in report["strategies"].items():

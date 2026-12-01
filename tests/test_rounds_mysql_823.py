@@ -248,3 +248,34 @@ async def test_report_mode_global_read_uses_mysql(monkeypatch):
     assert "strategy_id = :strategy_id" not in sql and "strategy_id" not in params
     assert report["metadata"]["fills_source"] == "mysql"
     assert report["metadata"]["fills_read"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rounds_request_does_not_read_live_closed_order_ids(monkeypatch):
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    collection = FakeCollection()
+
+    class NoLiveRead:
+        def __init__(self, mysql, mongodb):
+            self.mysql = mysql
+            self.mongodb = mongodb
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return {"as_of_ms": None, "rows": []}
+
+        def closed_entry_order_ids(self):
+            return set()
+
+        async def live_closed_entry_order_ids(self):
+            raise AssertionError("live Mongo closure reads must stay off the request path")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", NoLiveRead
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
+
+    assert report["orphan_overlay"] == "historic_only"
