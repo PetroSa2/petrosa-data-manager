@@ -91,6 +91,8 @@ def _in_window(row: dict[str, Any], start: datetime, end: datetime) -> bool:
 # form may differ from ours after the date ("T" or " ", fractions, "Z" or "+00:00").
 _PREFILTER_MARGIN = timedelta(days=2)
 _INCREMENTAL_MARGIN = timedelta(minutes=5)
+_POSITION_ROWS_CACHE: dict[str, dict[str, Any]] = {}
+_POSITION_ROWS_WATERMARK: datetime | None = None
 
 
 def _window_prefilter(start: datetime, end: datetime) -> dict[str, Any]:
@@ -156,27 +158,34 @@ async def read_position_rows(
     return [row for row in rows if _in_window(row, start, end)]
 
 
-async def _read_position_rows_with_legacy_fallback(
+def _position_row_key(row: dict[str, Any], index: int) -> str:
+    position_id = row.get("strategy_position_id")
+    if position_id is not None:
+        return f"strategy_position_id:{position_id}"
+    return f"row:{index}"
+
+
+async def _read_position_rows_incrementally(
     mongodb: Any,
     start: datetime,
     end: datetime,
-    changed_since: datetime | None,
 ) -> list[dict[str, Any]]:
-    """Read changed rows while retaining legacy rows that lack update stamps."""
-    if changed_since is None:
-        return await read_position_rows(mongodb, start, end)
-
-    changed_rows = await read_position_rows(
-        mongodb, start, end, changed_since=changed_since
-    )
-    legacy_rows = await read_position_rows(mongodb, start, end)
-    merged = {
-        row.get("strategy_position_id", row.get("_id")): row for row in legacy_rows
-    }
-    merged.update(
-        {row.get("strategy_position_id", row.get("_id")): row for row in changed_rows}
-    )
-    return list(merged.values())
+    global _POSITION_ROWS_WATERMARK
+    cache_key = f"{start.isoformat()}:{end.isoformat()}"
+    if cache_key not in _POSITION_ROWS_CACHE:
+        rows = await read_position_rows(mongodb, start, end)
+        _POSITION_ROWS_CACHE[cache_key] = {
+            _position_row_key(row, index): row for index, row in enumerate(rows)
+        }
+    else:
+        changed_since = _POSITION_ROWS_WATERMARK or end
+        changed_rows = await read_position_rows(
+            mongodb, start, end, changed_since=changed_since
+        )
+        for index, row in enumerate(changed_rows):
+            _POSITION_ROWS_CACHE[cache_key][_position_row_key(row, index)] = row
+    _POSITION_ROWS_WATERMARK = end
+    return list(_POSITION_ROWS_CACHE[cache_key].values())
 
 
 def read_order_journal(
@@ -254,7 +263,7 @@ async def compute_ground_truth(
     start = end - timedelta(days=window_days)
     client = client or ExchangeHistoryClient()
 
-    rows = await _read_position_rows_with_legacy_fallback(mongodb, start, end, end)
+    rows = await _read_position_rows_incrementally(mongodb, start, end)
     order_strategy, _journal_exits, symbols, conflicts = await asyncio.to_thread(
         read_order_journal, mysql, start, end
     )

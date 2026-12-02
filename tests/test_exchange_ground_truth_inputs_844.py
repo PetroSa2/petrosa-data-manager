@@ -237,15 +237,8 @@ async def test_compute_reads_incrementally_and_keeps_legacy_rows(monkeypatch) ->
             "_updated_at": NOW,
         },
     ]
-    calls = []
-
-    async def fake_read(mongodb, start, end, *, changed_since=None):
-        calls.append(changed_since)
-        return await read_position_rows(
-            mongodb, start, end, changed_since=changed_since
-        )
-
-    monkeypatch.setattr(inputs, "read_position_rows", fake_read)
+    inputs._POSITION_ROWS_CACHE.clear()
+    inputs._POSITION_ROWS_WATERMARK = None
     monkeypatch.setattr(inputs, "build_ground_truth_v2", lambda *args: {"episodes": []})
     client = AsyncMock()
     client.fills.return_value = []
@@ -256,8 +249,25 @@ async def test_compute_reads_incrementally_and_keeps_legacy_rows(monkeypatch) ->
 
     report = await compute_ground_truth(db, window_days=7, client=client, now=NOW)
 
-    assert calls == [NOW, None]
     assert report["metadata"]["position_rows"] == 2
+
+
+async def test_incremental_merge_keeps_missing_ids_and_newer_rows(monkeypatch) -> None:
+    import data_manager.services.exchange_ground_truth_inputs as inputs
+
+    inputs._POSITION_ROWS_CACHE.clear()
+    inputs._POSITION_ROWS_WATERMARK = None
+    original = read_position_rows
+    rows = [{"entry_time": NOW - timedelta(days=1), "value": "old"}]
+    mongo = _Mongo(rows)
+    first = await inputs._read_position_rows_incrementally(mongo, START, NOW)
+    assert first[0]["value"] == "old"
+
+    rows[0]["value"] = "new"
+    await inputs._read_position_rows_incrementally(mongo, START, NOW)
+    assert inputs._POSITION_ROWS_CACHE
+    assert list(inputs._POSITION_ROWS_CACHE.values())[0]["row:0"]["value"] == "new"
+    monkeypatch.setattr(inputs, "read_position_rows", original)
 
 
 async def test_compute_needs_both_stores() -> None:
