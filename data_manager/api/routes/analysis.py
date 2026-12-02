@@ -2074,7 +2074,10 @@ async def compute_closed_rounds(
                 rows = _merge_round_fills(mysql_rows, uncopied, _ROUND_MAX_FILLS)
             finally:
                 record_report_stage(
-                    "rounds", "mysql_fills_read", monotonic() - mysql_started, source=source
+                    "rounds",
+                    "mysql_fills_read",
+                    monotonic() - mysql_started,
+                    source=source,
                 )
         if rows is None:
             cursor = collection.find(query, projection=ROUND_BOOK_PROJECTION).sort(
@@ -2143,7 +2146,10 @@ async def compute_closed_rounds(
                 exchange_history = None
             finally:
                 record_report_stage(
-                    "rounds", "round_exchange_history", monotonic() - history_started, source=source
+                    "rounds",
+                    "round_exchange_history",
+                    monotonic() - history_started,
+                    source=source,
                 )
         if overlay_possible:
             overlay_started = monotonic()
@@ -2162,16 +2168,26 @@ async def compute_closed_rounds(
                         live_read, timeout=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS
                     )
                 record_report_stage(
-                    "rounds", "live_closed_entry_order_ids", monotonic() - union_started, source=source
+                    "rounds",
+                    "live_closed_entry_order_ids",
+                    monotonic() - union_started,
+                    source=source,
                 )
-                closed_entry_orders = historic_closed_entry_orders | live_closed_entry_orders
+                closed_entry_orders = (
+                    historic_closed_entry_orders | live_closed_entry_orders
+                )
             except Exception as exc:
-                logger.warning("rounds: orphan overlay inputs partially unavailable: %s", exc)
+                logger.warning(
+                    "rounds: orphan overlay inputs partially unavailable: %s", exc
+                )
                 exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
                 overlay_inputs_partial = True
             finally:
                 record_report_stage(
-                    "rounds", "round_overlay_snapshot", monotonic() - overlay_started, source=source
+                    "rounds",
+                    "round_overlay_snapshot",
+                    monotonic() - overlay_started,
+                    source=source,
                 )
     if overlay_possible and exchange is None:
         exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
