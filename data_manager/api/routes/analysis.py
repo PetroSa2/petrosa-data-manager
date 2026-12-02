@@ -2186,7 +2186,9 @@ async def compute_closed_rounds(
                     "rounds: orphan overlay inputs partially unavailable: %s", exc
                 )
                 closed_entry_orders = historic_closed_entry_orders
-                overlay_inputs_partial = live_read is not None and not isinstance(exc, RuntimeError)
+                overlay_inputs_partial = live_read is not None and not isinstance(
+                    exc, RuntimeError
+                )
                 overlay_inputs_missing = not overlay_inputs_partial
                 if exchange is None:
                     exchange = {"as_of_ms": None, "rows": []}
