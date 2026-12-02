@@ -279,3 +279,39 @@ async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
     report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
 
     assert report["orphan_overlay"] == "enabled"
+    assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 0
+
+
+@pytest.mark.asyncio
+async def test_live_closed_order_timeout_keeps_historic_inputs(monkeypatch):
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    collection = FakeCollection()
+
+    class SlowLiveRead:
+        def __init__(self, mysql, mongodb):
+            self.mysql = mysql
+            self.mongodb = mongodb
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return {"as_of_ms": 1, "rows": []}
+
+        def closed_entry_order_ids(self):
+            return {"historic-closure"}
+
+        async def live_closed_entry_order_ids(self):
+            await asyncio.sleep(0.02)
+            return {"live-closure"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", SlowLiveRead
+    )
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
+
+    assert report["orphan_overlay"] == "partial"
+    assert report["status"] == "partial"
+    assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 0

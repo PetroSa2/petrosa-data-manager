@@ -103,6 +103,9 @@ _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS = 1.0
 _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
 )
+_LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
+    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", "0.01")
+)
 
 
 def _execution_events_timeout() -> float:
@@ -2161,17 +2164,18 @@ async def compute_closed_rounds(
                     _run_heavy(repo.closed_entry_order_ids),
                 )
                 union_started = monotonic()
+                live_started = monotonic()
                 live_read = repo.live_closed_entry_order_ids()
                 if not asyncio.iscoroutine(live_read):
                     live_closed_entry_orders = live_read
                 else:
                     live_closed_entry_orders = await asyncio.wait_for(
-                        live_read, timeout=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS
+                        live_read, timeout=_LIVE_CLOSED_IDS_TIMEOUT_SECONDS
                     )
                 record_report_stage(
                     "rounds",
                     "live_closed_entry_order_ids",
-                    monotonic() - union_started,
+                    monotonic() - live_started,
                     source=source,
                 )
                 closed_entry_orders = (
@@ -2181,8 +2185,11 @@ async def compute_closed_rounds(
                 logger.warning(
                     "rounds: orphan overlay inputs partially unavailable: %s", exc
                 )
-                exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
-                overlay_inputs_missing = True
+                closed_entry_orders = historic_closed_entry_orders
+                overlay_inputs_partial = live_read is not None and not isinstance(exc, RuntimeError)
+                overlay_inputs_missing = not overlay_inputs_partial
+                if exchange is None:
+                    exchange = {"as_of_ms": None, "rows": []}
             finally:
                 record_report_stage(
                     "rounds",
@@ -2213,6 +2220,8 @@ async def compute_closed_rounds(
         report["orphan_overlay"] = "disabled_truncated"
     elif overlay_inputs_missing:
         report["orphan_overlay"] = "missing"
+    elif overlay_inputs_partial:
+        report["orphan_overlay"] = "partial"
     elif mysql is not None:
         report["orphan_overlay"] = "enabled"
     if strategy_id and not (mode == "off" or overlay_cut):
