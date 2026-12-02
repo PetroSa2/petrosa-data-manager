@@ -6,6 +6,8 @@ import os
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock
 
+os.environ.setdefault("DEPLOYMENT_TIER", "qa")
+
 import pytest
 
 import constants
