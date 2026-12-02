@@ -2130,6 +2130,7 @@ async def compute_closed_rounds(
     closed_entry_orders: set[str] | None = None
     exchange_history: dict[str, Any] | None = None
     overlay_inputs_partial = False
+    overlay_inputs_missing = False
     mysql = getattr(db_manager, "mysql_adapter", None)
     global_read = not (own_query and mode == "off") and not overlay_cut
     if mysql is not None:
@@ -2181,7 +2182,7 @@ async def compute_closed_rounds(
                     "rounds: orphan overlay inputs partially unavailable: %s", exc
                 )
                 exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
-                overlay_inputs_partial = True
+                overlay_inputs_missing = True
             finally:
                 record_report_stage(
                     "rounds",
@@ -2210,8 +2211,8 @@ async def compute_closed_rounds(
         report["orphan_overlay"] = "off"
     elif overlay_cut or truncated:
         report["orphan_overlay"] = "disabled_truncated"
-    elif overlay_inputs_partial:
-        report["orphan_overlay"] = "partial"
+    elif overlay_inputs_missing:
+        report["orphan_overlay"] = "missing"
     elif mysql is not None:
         report["orphan_overlay"] = "enabled"
     if strategy_id and not (mode == "off" or overlay_cut):
