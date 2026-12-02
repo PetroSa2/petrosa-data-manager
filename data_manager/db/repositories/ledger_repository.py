@@ -681,7 +681,7 @@ class LedgerRepository(BaseRepository):
             .all()
         )
         return {
-            "as_of_ms": int(snapshot["as_of_ms"]),
+            "as_of_ms": int(snapshot.get("as_of_ms") or 0),
             "rows": [dict(row) for row in rows],
         }
 

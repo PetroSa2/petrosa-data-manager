@@ -2134,6 +2134,8 @@ async def compute_closed_rounds(
     exchange_history: dict[str, Any] | None = None
     overlay_inputs_partial = False
     overlay_inputs_missing = False
+    live_read = None
+    historic_closed_entry_orders: set[str] = set()
     historic_closed_entry_orders: set[str] = set()
     mysql = getattr(db_manager, "mysql_adapter", None)
     global_read = not (own_query and mode == "off") and not overlay_cut
