@@ -47,7 +47,7 @@ class _Mongo:
         self.db = {"strategy_positions": self}
 
     def find(self, query, projection):
-        assert projection["_id"] == 0
+        assert projection["_id"] in (0, 1)
         return self.cursor
 
 
@@ -257,17 +257,36 @@ async def test_incremental_merge_keeps_missing_ids_and_newer_rows(monkeypatch) -
 
     inputs._POSITION_ROWS_CACHE.clear()
     inputs._POSITION_ROWS_WATERMARK = None
-    original = read_position_rows
-    rows = [{"entry_time": NOW - timedelta(days=1), "value": "old"}]
+    rows = [
+        {"_id": "a", "entry_time": NOW - timedelta(days=1), "value": "old"},
+        {"_id": "b", "entry_time": NOW - timedelta(days=1), "value": "b"},
+    ]
     mongo = _Mongo(rows)
     first = await inputs._read_position_rows_incrementally(mongo, START, NOW)
-    assert first[0]["value"] == "old"
+    assert {row["value"] for row in first} == {"old", "b"}
 
     rows[0]["value"] = "new"
     await inputs._read_position_rows_incrementally(mongo, START, NOW)
-    assert inputs._POSITION_ROWS_CACHE
-    assert list(inputs._POSITION_ROWS_CACHE.values())[0]["row:0"]["value"] == "new"
-    monkeypatch.setattr(inputs, "read_position_rows", original)
+    assert {row["value"] for row in inputs._POSITION_ROWS_CACHE.values()} == {
+        "new",
+        "b",
+    }
+
+
+async def test_incremental_cache_slides_with_moving_end(monkeypatch) -> None:
+    import data_manager.services.exchange_ground_truth_inputs as inputs
+
+    inputs._POSITION_ROWS_CACHE.clear()
+    inputs._POSITION_ROWS_WATERMARK = None
+    rows = [{"_id": "a", "entry_time": NOW - timedelta(minutes=1)}]
+    mongo = _Mongo(rows)
+    first = await inputs._read_position_rows_incrementally(mongo, START, NOW)
+    rows.append({"_id": "b", "entry_time": NOW + timedelta(minutes=1)})
+    second = await inputs._read_position_rows_incrementally(
+        mongo, START, NOW + timedelta(minutes=15)
+    )
+    assert len(first) == 1
+    assert {row["_id"] for row in second} == {"a", "b"}
 
 
 async def test_compute_needs_both_stores() -> None:

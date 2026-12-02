@@ -93,6 +93,7 @@ _PREFILTER_MARGIN = timedelta(days=2)
 _INCREMENTAL_MARGIN = timedelta(minutes=5)
 _POSITION_ROWS_CACHE: dict[str, dict[str, Any]] = {}
 _POSITION_ROWS_WATERMARK: datetime | None = None
+_POSITION_ROWS_LOCK = asyncio.Lock()
 
 
 def _window_prefilter(start: datetime, end: datetime) -> dict[str, Any]:
@@ -122,7 +123,7 @@ async def read_position_rows(
     *,
     changed_since: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Strategy position rows with an entry or exit in ``[start, end]``.
+    """Read rows in the window, or rows changed since the supplied watermark.
 
     The stored times mix datetimes and ISO strings, and a typed range filter would
     silently miss one kind. So the query pre-filters on both kinds with a margin
@@ -158,11 +159,11 @@ async def read_position_rows(
     return [row for row in rows if _in_window(row, start, end)]
 
 
-def _position_row_key(row: dict[str, Any], index: int) -> str:
+def _position_row_key(row: dict[str, Any]) -> str:
     position_id = row.get("strategy_position_id")
     if position_id is not None:
         return f"strategy_position_id:{position_id}"
-    return f"row:{index}"
+    return f"mongo_id:{row['_id']}"
 
 
 async def _read_position_rows_incrementally(
@@ -171,21 +172,22 @@ async def _read_position_rows_incrementally(
     end: datetime,
 ) -> list[dict[str, Any]]:
     global _POSITION_ROWS_WATERMARK
-    cache_key = f"{start.isoformat()}:{end.isoformat()}"
-    if cache_key not in _POSITION_ROWS_CACHE:
-        rows = await read_position_rows(mongodb, start, end)
-        _POSITION_ROWS_CACHE[cache_key] = {
-            _position_row_key(row, index): row for index, row in enumerate(rows)
-        }
-    else:
-        changed_since = _POSITION_ROWS_WATERMARK or end
-        changed_rows = await read_position_rows(
-            mongodb, start, end, changed_since=changed_since
-        )
-        for index, row in enumerate(changed_rows):
-            _POSITION_ROWS_CACHE[cache_key][_position_row_key(row, index)] = row
-    _POSITION_ROWS_WATERMARK = end
-    return list(_POSITION_ROWS_CACHE[cache_key].values())
+    async with _POSITION_ROWS_LOCK:
+        read_at = datetime.now(UTC)
+        if not _POSITION_ROWS_CACHE:
+            rows = await read_position_rows(mongodb, start, end)
+            _POSITION_ROWS_CACHE.update({_position_row_key(row): row for row in rows})
+        else:
+            changed_rows = await read_position_rows(
+                mongodb, start, end, changed_since=_POSITION_ROWS_WATERMARK
+            )
+            _POSITION_ROWS_CACHE.update(
+                {_position_row_key(row): row for row in changed_rows}
+            )
+        _POSITION_ROWS_WATERMARK = read_at
+        return [
+            row for row in _POSITION_ROWS_CACHE.values() if _in_window(row, start, end)
+        ]
 
 
 def read_order_journal(
