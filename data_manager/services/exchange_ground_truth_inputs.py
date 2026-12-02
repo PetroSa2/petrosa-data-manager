@@ -141,8 +141,10 @@ async def read_position_rows(
                 },
             ]
         }
-    cursor = mongodb.db["strategy_positions"].find(query, _POSITION_FIELDS).batch_size(
-        POSITION_READ_BATCH_SIZE
+    cursor = (
+        mongodb.db["strategy_positions"]
+        .find(query, _POSITION_FIELDS)
+        .batch_size(POSITION_READ_BATCH_SIZE)
     )
     rows = await cursor.limit(MAX_POSITION_ROWS + 1).to_list(
         length=MAX_POSITION_ROWS + 1
