@@ -163,3 +163,18 @@ async def test_incremental_query_margin_keeps_updates_just_before_cutoff():
     )
 
     assert [item["strategy_position_id"] for item in got] == ["dt-entry-in"]
+
+
+@pytest.mark.asyncio
+async def test_incremental_query_uses_updated_at_without_timestamp():
+    db = AsyncMongoMockClient(tz_aware=True).test
+    changed = START + timedelta(days=1)
+    row = _rows()[1]
+    row["_updated_at"] = changed
+    await db.strategy_positions.insert_one(row)
+
+    got = await module.read_position_rows(
+        SimpleNamespace(db=db), START, END, changed_since=changed
+    )
+
+    assert [item["strategy_position_id"] for item in got] == ["dt-naive-in"]
