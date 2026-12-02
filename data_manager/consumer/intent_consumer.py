@@ -30,6 +30,7 @@ except ImportError:
 
 import constants
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.models.intent import IntentEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -185,6 +186,7 @@ class IntentConsumer:
         # pytest-asyncio 1.x when called from sync helpers; see #178.
         start_time = time.monotonic()
         subject = getattr(msg, "subject", self.subject)
+        start_time = record_received(msg, subject)
 
         try:
             data = json.loads(msg.data.decode())
@@ -252,6 +254,7 @@ class IntentConsumer:
                 span.set_attribute("persistence.skipped", True)
 
             intent_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
+            record_latency(start_time, subject)
 
     async def _persist(self, event: IntentEvent) -> bool:
         adapter = (

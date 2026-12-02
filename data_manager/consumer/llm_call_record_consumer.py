@@ -22,6 +22,7 @@ import os
 from typing import Any
 
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.services import llm_call_records
 
 try:
@@ -81,6 +82,7 @@ class LlmCallRecordConsumer:
     # -- message handling ----------------------------------------------------------------------
     async def handle(self, msg: Any) -> str:
         """Process one message; returns the result label."""
+        start_time = record_received(msg, SUBJECT)
         delivered = int(
             getattr(getattr(msg, "metadata", None), "num_delivered", 1) or 1
         )
@@ -89,7 +91,9 @@ class LlmCallRecordConsumer:
         except llm_call_records.InvalidLlmCallRecord as exc:
             logger.warning("LLM_CALL_RECORD_INVALID: %s", str(exc)[:300])
             await msg.term()
-            return self._count("invalid")
+            result = self._count("invalid")
+            record_latency(start_time, SUBJECT)
+            return result
         try:
             stored = await self.store.save(record)  # type: ignore[union-attr]
         except Exception as exc:
@@ -104,11 +108,17 @@ class LlmCallRecordConsumer:
                     exc,
                 )
                 await msg.term()
-                return self._count("exhausted")
+                result = self._count("exhausted")
+                record_latency(start_time, SUBJECT)
+                return result
             await msg.nak(delay=nak_delay(delivered))
-            return self._count("retry")
+            result = self._count("retry")
+            record_latency(start_time, SUBJECT)
+            return result
         await msg.ack()
-        return self._count("stored" if stored else "duplicate")
+        result = self._count("stored" if stored else "duplicate")
+        record_latency(start_time, SUBJECT)
+        return result
 
     @staticmethod
     def _count(result: str) -> str:
