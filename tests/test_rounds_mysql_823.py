@@ -52,6 +52,9 @@ class _Result:
     def all(self):
         return self._rows
 
+    def first(self):
+        return self._rows[0] if self._rows else None
+
 
 class _Connection:
     def __init__(self, mysql):
