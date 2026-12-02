@@ -148,3 +148,18 @@ async def test_incremental_query_only_returns_recently_updated_window_rows():
         "dt-entry-in",
         "dt-edge-low",
     ]
+
+
+@pytest.mark.asyncio
+async def test_incremental_query_margin_keeps_updates_just_before_cutoff():
+    db = AsyncMongoMockClient(tz_aware=True).test
+    changed = START + timedelta(days=1)
+    row = _rows()[0]
+    row["_updated_at"] = changed - timedelta(minutes=1)
+    await db.strategy_positions.insert_one(row)
+
+    got = await module.read_position_rows(
+        SimpleNamespace(db=db), START, END, changed_since=changed
+    )
+
+    assert [item["strategy_position_id"] for item in got] == ["dt-entry-in"]
