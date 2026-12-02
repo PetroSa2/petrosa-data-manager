@@ -43,6 +43,7 @@ except ImportError:
 import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.pnl_event import PnlEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -173,11 +174,15 @@ class PnlConsumer:
             logger.warning(f"Failed to ensure indexes for {PNL_EVENTS_COLLECTION}: {e}")
 
     async def _on_message(self, msg: Any) -> None:
-        try:
-            await self._message_queue.put(msg)
-        except asyncio.QueueFull:
-            logger.warning("Pnl queue full; dropping message")
-            pnl_messages_failed.add(1, {**_METRIC_ATTRS, "error_type": "queue_full"})
+        subject = getattr(msg, "subject", self.subject)
+        with observe_message(msg, subject):
+            try:
+                await self._message_queue.put(msg)
+            except asyncio.QueueFull:
+                logger.warning("Pnl queue full; dropping message")
+                pnl_messages_failed.add(
+                    1, {**_METRIC_ATTRS, "error_type": "queue_full"}
+                )
 
     async def _worker(self, worker_id: int) -> None:
         logger.info(f"Pnl worker {worker_id} started")

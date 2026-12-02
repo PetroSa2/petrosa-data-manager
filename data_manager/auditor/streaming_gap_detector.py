@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from prometheus_client import Counter, Gauge, Histogram
 
 import constants
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.db.repositories import CandleRepository
 from data_manager.models.events import BackfillRequest, EventType, MarketDataEvent
 from data_manager.services.backfill_queue import (
@@ -182,22 +183,23 @@ class StreamingGapDetector:
         Parses the message, extracts symbol/timeframe/timestamp,
         and delegates to _process_kline for gap detection.
         """
-        try:
-            data = json.loads(msg.data.decode())
-            # Extract event type to confirm it's a kline
-            event_name = data.get("e", "").lower() if isinstance(data, dict) else ""
-            if event_name != "kline":
-                return
+        with observe_message(msg, getattr(msg, "subject", "market.data")):
+            try:
+                data = json.loads(msg.data.decode())
+                # Extract event type to confirm it's a kline
+                event_name = data.get("e", "").lower() if isinstance(data, dict) else ""
+                if event_name != "kline":
+                    return
 
-            # _process_kline is async; run it in the background via asyncio
-            # so the NATS callback remains non-blocking.
-            task = asyncio.create_task(self._process_kline(data))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.warning(f"Failed to parse kline event: {e}")
-        except Exception as e:
-            logger.error(f"Error in kline event handler: {e}", exc_info=True)
+                # _process_kline is async; run it in the background via asyncio
+                # so the NATS callback remains non-blocking.
+                task = asyncio.create_task(self._process_kline(data))
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                logger.warning(f"Failed to parse kline event: {e}")
+            except Exception as e:
+                logger.error(f"Error in kline event handler: {e}", exc_info=True)
 
     async def _process_kline(self, data: dict) -> None:
         """

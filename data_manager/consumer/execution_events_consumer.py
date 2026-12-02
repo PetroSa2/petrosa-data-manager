@@ -33,6 +33,7 @@ except ImportError:
 import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
@@ -363,13 +364,15 @@ class ExecutionEventsConsumer:
             )
 
     async def _on_message(self, msg: Any) -> None:
-        try:
-            await self._message_queue.put(msg)
-        except asyncio.QueueFull:
-            logger.warning("Execution events queue full; dropping message")
-            execution_messages_failed.add(
-                1, {**_METRIC_ATTRS, "error_type": "queue_full"}
-            )
+        subject = getattr(msg, "subject", self.subject)
+        with observe_message(msg, subject):
+            try:
+                await self._message_queue.put(msg)
+            except asyncio.QueueFull:
+                logger.warning("Execution events queue full; dropping message")
+                execution_messages_failed.add(
+                    1, {**_METRIC_ATTRS, "error_type": "queue_full"}
+                )
 
     async def _worker(self, worker_id: int) -> None:
         logger.info(f"Execution events worker {worker_id} started")

@@ -55,6 +55,7 @@ import httpx
 
 import constants
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.alert import (
     AlertDeliveryState,
     AlertEvent,
@@ -246,12 +247,13 @@ class AlertDispatcher:
         (alerts volume is low; a per-dispatcher queue would just add a
         race window where a process restart drops in-flight rows).
         """
-        try:
-            subject = getattr(msg, "subject", self.subject)
-            body = json.loads(msg.data.decode())
-        except (AttributeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            logger.warning("Discarding malformed alert message: %s", exc)
-            return
+        with observe_message(msg, getattr(msg, "subject", self.subject)):
+            try:
+                subject = getattr(msg, "subject", self.subject)
+                body = json.loads(msg.data.decode())
+            except (AttributeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                logger.warning("Discarding malformed alert message: %s", exc)
+                return
         try:
             await self.dispatch(subject=subject, body=body)
         except Exception as exc:
