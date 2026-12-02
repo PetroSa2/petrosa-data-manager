@@ -11,7 +11,11 @@ def test_subject_attributes_are_bounded():
 
 
 def test_record_received_uses_payload_bytes_without_exposing_payload():
-    start = nats_metrics.record_received(SimpleNamespace(data=b"payload"), "cio.intent.>")
+    start = nats_metrics.record_received(
+        SimpleNamespace(data=b"payload"), "cio.intent.>"
+    )
     assert isinstance(start, float)
-    assert nats_metrics.MESSAGE_SIZE_BUCKETS == tuple(sorted(nats_metrics.MESSAGE_SIZE_BUCKETS))
+    assert nats_metrics.MESSAGE_SIZE_BUCKETS == tuple(
+        sorted(nats_metrics.MESSAGE_SIZE_BUCKETS)
+    )
     assert nats_metrics.LATENCY_BUCKETS == tuple(sorted(nats_metrics.LATENCY_BUCKETS))
