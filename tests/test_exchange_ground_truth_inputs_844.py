@@ -241,14 +241,18 @@ async def test_compute_reads_incrementally_and_keeps_legacy_rows(monkeypatch) ->
 
     async def fake_read(mongodb, start, end, *, changed_since=None):
         calls.append(changed_since)
-        return await read_position_rows(mongodb, start, end, changed_since=changed_since)
+        return await read_position_rows(
+            mongodb, start, end, changed_since=changed_since
+        )
 
     monkeypatch.setattr(inputs, "read_position_rows", fake_read)
     monkeypatch.setattr(inputs, "build_ground_truth_v2", lambda *args: {"episodes": []})
     client = AsyncMock()
     client.fills.return_value = []
     client.orders.return_value = []
-    db = type("Db", (), {"mongodb_adapter": _Mongo(rows), "mysql_adapter": _MySQL([])})()
+    db = type(
+        "Db", (), {"mongodb_adapter": _Mongo(rows), "mysql_adapter": _MySQL([])}
+    )()
 
     report = await compute_ground_truth(db, window_days=7, client=client, now=NOW)
 
