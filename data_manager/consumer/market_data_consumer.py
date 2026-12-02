@@ -23,7 +23,7 @@ import constants
 from data_manager.auditor.ingest_evaluator import IngestEvaluator
 from data_manager.consumer.message_handler import MessageHandler
 from data_manager.consumer.nats_client import NATSClient
-from data_manager.consumer.nats_metrics import record_latency, record_received
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.events import MarketDataEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -205,11 +205,10 @@ class MarketDataConsumer:
         # pytest-asyncio 1.x when called from sync helpers; see #178.
         start_time = time.monotonic()
         subject = getattr(msg, "subject", constants.NATS_CONSUMER_SUBJECT)
-        start_time = record_received(msg, subject)
-
         try:
-            # Decode message
-            data = json.loads(msg.data.decode())
+            with observe_message(msg, subject):
+                # Decode message
+                data = json.loads(msg.data.decode())
             messages_received.add(1, {**_METRIC_ATTRS, "event_type": "raw"})
 
             # Create span from message using NATSTracePropagator utility
@@ -277,7 +276,6 @@ class MarketDataConsumer:
 
                 span.set_attribute("message.processing_time_seconds", processing_time)
                 span.set_status(trace.Status(trace.StatusCode.OK))
-                record_latency(start_time, subject)
 
         except json.JSONDecodeError as e:
             logger.error(f"Failed to decode JSON message: {e}")

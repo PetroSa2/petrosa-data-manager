@@ -9,20 +9,59 @@ from opentelemetry import metrics
 
 import constants
 
-_meter = metrics.get_meter("data_manager.nats")
-MESSAGE_SIZE_BUCKETS = (128, 512, 2048, 8192, 32768, 131072, 524288, 2097152)
-LATENCY_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0)
+MESSAGE_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
+LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
 
-nats_message_size = _meter.create_histogram(
-    "petrosa_nats_message_size_bytes",
-    description="NATS message size observed when received",
-    unit="By",
-)
-nats_consumer_latency = _meter.create_histogram(
-    "petrosa_nats_consumer_latency_seconds",
-    description="NATS consumer latency from receipt to processing boundary",
-    unit="s",
-)
+
+def create_nats_histograms(meter: Any) -> tuple[Any, Any]:
+    return (
+        meter.create_histogram(
+            "petrosa_nats_message_size_bytes",
+            description="NATS message size observed when received",
+            unit="By",
+            explicit_bucket_boundaries_advisory=MESSAGE_SIZE_BUCKETS,
+        ),
+        meter.create_histogram(
+            "petrosa_nats_consumer_latency_seconds",
+            description="NATS consumer latency from receipt to processing boundary",
+            unit="s",
+            explicit_bucket_boundaries_advisory=LATENCY_BUCKETS,
+        ),
+    )
+
+
+class NatsMetrics:
+    def __init__(self, meter_provider: Any | None = None) -> None:
+        meter = (meter_provider or metrics.get_meter_provider()).get_meter(
+            "data_manager.nats"
+        )
+        self.nats_message_size, self.nats_consumer_latency = create_nats_histograms(
+            meter
+        )
+
+    def record_received(self, msg: Any, subject: str) -> float:
+        self.nats_message_size.record(
+            len(getattr(msg, "data", b"")), attributes(subject)
+        )
+        return time.perf_counter()
+
+    def record_latency(self, start_time: float, subject: str) -> None:
+        self.nats_consumer_latency.record(
+            time.perf_counter() - start_time, attributes(subject)
+        )
+
+    def observe(self, msg: Any, subject: str):
+        start_time = self.record_received(msg, subject)
+
+        class Observation:
+            def __enter__(inner_self):
+                return start_time
+
+            def __exit__(inner_self, exc_type, exc_value, traceback):
+                self.record_latency(start_time, subject)
+                return False
+
+        return Observation()
 
 
 def subject_family(subject: str) -> str:
@@ -31,16 +70,24 @@ def subject_family(subject: str) -> str:
 
 def attributes(subject: str) -> dict[str, str]:
     return {
-        "environment": constants.ENVIRONMENT,
+        "environment": constants.DEPLOYMENT_TIER,
         "service": constants.OTEL_SERVICE_NAME,
         "nats_subject_family": subject_family(subject),
     }
 
 
+_default_metrics = NatsMetrics()
+nats_message_size = _default_metrics.nats_message_size
+nats_consumer_latency = _default_metrics.nats_consumer_latency
+
+
 def record_received(msg: Any, subject: str) -> float:
-    nats_message_size.record(len(getattr(msg, "data", b"")), attributes(subject))
-    return time.monotonic()
+    return _default_metrics.record_received(msg, subject)
 
 
 def record_latency(start_time: float, subject: str) -> None:
-    nats_consumer_latency.record(time.monotonic() - start_time, attributes(subject))
+    _default_metrics.record_latency(start_time, subject)
+
+
+def observe_message(msg: Any, subject: str):
+    return _default_metrics.observe(msg, subject)

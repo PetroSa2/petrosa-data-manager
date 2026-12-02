@@ -31,7 +31,7 @@ except ImportError:
 import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
-from data_manager.consumer.nats_metrics import record_latency, record_received
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.decision import DecisionEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -222,10 +222,9 @@ class DecisionConsumer:
         # pytest-asyncio 1.x when called from sync helpers; see #178.
         start_time = time.monotonic()
         subject = getattr(msg, "subject", self.subject)
-        start_time = record_received(msg, subject)
-
         try:
-            data = json.loads(msg.data.decode())
+            with observe_message(msg, subject):
+                data = json.loads(msg.data.decode())
         except (json.JSONDecodeError, AttributeError) as e:
             logger.error(f"Failed to decode decision message: {e}")
             decision_messages_failed.add(
@@ -290,7 +289,6 @@ class DecisionConsumer:
             decision_processing_time.record(
                 time.monotonic() - start_time, _METRIC_ATTRS
             )
-            record_latency(start_time, subject)
 
     def _schedule_mysql_dual_write(self, event: DecisionEvent) -> None:
         task = asyncio.create_task(self._dual_write_mysql(event))
