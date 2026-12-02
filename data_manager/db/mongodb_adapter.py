@@ -213,6 +213,8 @@ class MongoDBAdapter(BaseAdapter):
                     computed_at = doc.get("metadata", {}).get("computed_at")
                     if computed_at is not None:
                         doc["timestamp"] = computed_at
+                if collection == "strategy_positions":
+                    doc.setdefault("_updated_at", datetime.now(UTC))
                 if "timestamp" in doc and isinstance(doc["timestamp"], str):
                     ts = doc["timestamp"]
                     try:
@@ -349,6 +351,8 @@ class MongoDBAdapter(BaseAdapter):
         try:
             coll = self.db[collection]
             update_data = self._prepare_for_bson(dict(data))
+            if collection == "strategy_positions":
+                update_data["_updated_at"] = datetime.now(UTC)
             result = await coll.update_many(filter_dict, {"$set": update_data})
             return int(result.modified_count)
         except PyMongoError as e:
@@ -862,6 +866,10 @@ class MongoDBAdapter(BaseAdapter):
                         ],
                         name="trading_state_mysql_pending",
                     ),
+                ]
+            elif collection == "strategy_positions":
+                indexes = [
+                    IndexModel([("_updated_at", ASCENDING)], name="updated_at_asc"),
                 ]
             elif collection == "daily_pnl":
                 indexes = [

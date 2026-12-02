@@ -128,3 +128,23 @@ async def test_query_prefilter_leaves_out_rows_far_outside_the_window():
     assert "s-garbage" in ids
     got = await module.read_position_rows(SimpleNamespace(db=db), START, END)
     assert "s-garbage" not in {r["strategy_position_id"] for r in got}
+
+
+@pytest.mark.asyncio
+async def test_incremental_query_only_returns_recently_updated_window_rows():
+    db = AsyncMongoMockClient(tz_aware=True).test
+    changed = START + timedelta(days=1)
+    rows = _rows()
+    rows[0]["timestamp"] = changed
+    rows[0]["_updated_at"] = changed
+    rows[5]["_updated_at"] = changed - timedelta(seconds=1)
+    await db.strategy_positions.insert_many([dict(r) for r in rows])
+
+    got = await module.read_position_rows(
+        SimpleNamespace(db=db), START, END, changed_since=changed
+    )
+
+    assert [row["strategy_position_id"] for row in got] == [
+        "dt-entry-in",
+        "dt-edge-low",
+    ]
