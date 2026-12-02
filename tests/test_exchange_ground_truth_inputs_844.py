@@ -219,6 +219,43 @@ async def test_compute_reads_every_symbol_and_builds_the_report() -> None:
     assert report["metadata"]["method"] == "exchange flat-to-flat episodes (v2)"
 
 
+async def test_compute_reads_incrementally_and_keeps_legacy_rows(monkeypatch) -> None:
+    import data_manager.services.exchange_ground_truth_inputs as inputs
+
+    rows = [
+        {
+            "strategy_position_id": "legacy",
+            "strategy_id": "iceberg_detector",
+            "symbol": "BTCUSDT",
+            "entry_time": NOW - timedelta(days=1),
+        },
+        {
+            "strategy_position_id": "updated",
+            "strategy_id": "iceberg_detector",
+            "symbol": "BTCUSDT",
+            "entry_time": NOW - timedelta(days=1),
+            "_updated_at": NOW,
+        },
+    ]
+    calls = []
+
+    async def fake_read(mongodb, start, end, *, changed_since=None):
+        calls.append(changed_since)
+        return await read_position_rows(mongodb, start, end, changed_since=changed_since)
+
+    monkeypatch.setattr(inputs, "read_position_rows", fake_read)
+    monkeypatch.setattr(inputs, "build_ground_truth_v2", lambda *args: {"episodes": []})
+    client = AsyncMock()
+    client.fills.return_value = []
+    client.orders.return_value = []
+    db = type("Db", (), {"mongodb_adapter": _Mongo(rows), "mysql_adapter": _MySQL([])})()
+
+    report = await compute_ground_truth(db, window_days=7, client=client, now=NOW)
+
+    assert calls == [NOW, None]
+    assert report["metadata"]["position_rows"] == 2
+
+
 async def test_compute_needs_both_stores() -> None:
     db = type("Db", (), {"mongodb_adapter": None, "mysql_adapter": None})()
     with pytest.raises(GroundTruthInputError):

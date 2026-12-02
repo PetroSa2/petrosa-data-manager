@@ -129,7 +129,7 @@ async def read_position_rows(
     """
     query = _window_prefilter(start, end)
     if changed_since is not None:
-        changed_since = changed_since - _INCREMENTAL_MARGIN
+        changed_since -= _INCREMENTAL_MARGIN
         query = {
             "$and": [
                 query,
@@ -154,6 +154,29 @@ async def read_position_rows(
             f"strategy_positions read exceeded {MAX_POSITION_ROWS} rows"
         )
     return [row for row in rows if _in_window(row, start, end)]
+
+
+async def _read_position_rows_with_legacy_fallback(
+    mongodb: Any,
+    start: datetime,
+    end: datetime,
+    changed_since: datetime | None,
+) -> list[dict[str, Any]]:
+    """Read changed rows while retaining legacy rows that lack update stamps."""
+    if changed_since is None:
+        return await read_position_rows(mongodb, start, end)
+
+    changed_rows = await read_position_rows(
+        mongodb, start, end, changed_since=changed_since
+    )
+    legacy_rows = await read_position_rows(mongodb, start, end)
+    merged = {
+        row.get("strategy_position_id", row.get("_id")): row for row in legacy_rows
+    }
+    merged.update(
+        {row.get("strategy_position_id", row.get("_id")): row for row in changed_rows}
+    )
+    return list(merged.values())
 
 
 def read_order_journal(
@@ -231,7 +254,7 @@ async def compute_ground_truth(
     start = end - timedelta(days=window_days)
     client = client or ExchangeHistoryClient()
 
-    rows = await read_position_rows(mongodb, start, end)
+    rows = await _read_position_rows_with_legacy_fallback(mongodb, start, end, end)
     order_strategy, _journal_exits, symbols, conflicts = await asyncio.to_thread(
         read_order_journal, mysql, start, end
     )
