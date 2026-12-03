@@ -175,20 +175,20 @@ async def _read_position_rows_incrementally(
     global _POSITION_ROWS_WATERMARK, _POSITION_ROWS_WIDE_END
     async with _POSITION_ROWS_LOCK:
         read_at = datetime.now(UTC)
-        if not _POSITION_ROWS_CACHE or (
-            _POSITION_ROWS_WIDE_END is not None and end > _POSITION_ROWS_WIDE_END
+        if (
+            not _POSITION_ROWS_CACHE
+            or _POSITION_ROWS_WIDE_END is None
+            or end > _POSITION_ROWS_WIDE_END
         ):
             rows = await read_position_rows(mongodb, start, end)
             _POSITION_ROWS_CACHE.clear()
             _POSITION_ROWS_CACHE.update({_position_row_key(row): row for row in rows})
             _POSITION_ROWS_WIDE_END = end
         else:
-            changed_rows = await read_position_rows(
-                mongodb, start, end, changed_since=_POSITION_ROWS_WATERMARK
-            )
-            _POSITION_ROWS_CACHE.update(
-                {_position_row_key(row): row for row in changed_rows}
-            )
+            rows = await read_position_rows(mongodb, start, end)
+            current = {_position_row_key(row): row for row in rows}
+            _POSITION_ROWS_CACHE.clear()
+            _POSITION_ROWS_CACHE.update(current)
         _POSITION_ROWS_WATERMARK = read_at
         return [
             row for row in _POSITION_ROWS_CACHE.values() if _in_window(row, start, end)

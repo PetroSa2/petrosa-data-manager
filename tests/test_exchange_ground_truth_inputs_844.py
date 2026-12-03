@@ -292,6 +292,24 @@ async def test_incremental_cache_slides_with_moving_end(monkeypatch) -> None:
     assert {row["_id"] for row in second} == {"a", "b"}
 
 
+async def test_incremental_result_matches_full_read_after_delete(monkeypatch) -> None:
+    import data_manager.services.exchange_ground_truth_inputs as inputs
+
+    inputs._POSITION_ROWS_CACHE.clear()
+    inputs._POSITION_ROWS_WATERMARK = None
+    inputs._POSITION_ROWS_WIDE_END = None
+    rows = [
+        {"_id": "a", "entry_time": NOW - timedelta(minutes=1)},
+        {"_id": "b", "entry_time": NOW - timedelta(minutes=1)},
+    ]
+    mongo = _Mongo(rows)
+    await inputs._read_position_rows_incrementally(mongo, START, NOW)
+    rows.pop()
+    incremental = await inputs._read_position_rows_incrementally(mongo, START, NOW)
+    fresh = await read_position_rows(mongo, START, NOW)
+    assert {row["_id"] for row in incremental} == {row["_id"] for row in fresh}
+
+
 async def test_compute_needs_both_stores() -> None:
     db = type("Db", (), {"mongodb_adapter": None, "mysql_adapter": None})()
     with pytest.raises(GroundTruthInputError):
