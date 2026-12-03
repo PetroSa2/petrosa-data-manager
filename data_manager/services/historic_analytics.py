@@ -56,6 +56,15 @@ def _as_datetime(value: Any) -> datetime | None:
     return None
 
 
+def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(row)
+    for field in ("timestamp", "fill_time", "received_at"):
+        value = _as_datetime(normalized.get(field))
+        if value is not None:
+            normalized[field] = value
+    return normalized
+
+
 def _watermark(rows: list[dict[str, Any]]) -> str | None:
     dates = [parsed for row in rows if (parsed := _as_datetime(row.get("timestamp")))]
     return max(dates).isoformat() if dates else None
@@ -108,7 +117,7 @@ def read_execution_events(
             include_total=False,
         )
     selected = _filter_events(
-        rows,
+        [_normalize_row(row) for row in rows],
         start=start,
         end=end,
         strategy_id=strategy_id,

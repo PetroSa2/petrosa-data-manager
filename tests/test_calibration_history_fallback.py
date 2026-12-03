@@ -26,6 +26,7 @@ from data_manager.api.routes.analysis import (
     get_calibration_confidence,
 )
 from data_manager.db.mongodb_adapter import MongoDBAdapter
+from data_manager.db.mysql_adapter import MySQLAdapter
 from data_manager.services.report_precompute import ReportPrecomputer
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
@@ -66,6 +67,20 @@ def _mysql(rows: list[dict]):
             return rows, None
 
     return Adapter()
+
+
+@pytest.fixture
+def sqlite_mysql():
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
+    adapter.engine_options = {}
+    adapter.engine = sa.create_engine(
+        "sqlite://",
+        poolclass=sa.pool.StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    adapter._connected = True
+    adapter._create_tables()
+    return adapter
 
 
 def _row(decision_id, action="buy", confidence=Decimal("0.71234"), strategy="s1"):
@@ -121,6 +136,64 @@ def _mongo_decision(decision_id, action="buy", confidence=0.9, strategy="s1"):
         "confidence": confidence,
         "timestamp": T0,
     }
+
+
+@pytest.mark.asyncio
+async def test_calibration_history_uses_real_sqlite_adapter_and_preserves_fill_order(
+    sqlite_mysql,
+):
+    mongo = _mongo()
+    when = T0.replace(tzinfo=None)
+    rows = [
+        {
+            "event_key": "o1:filled",
+            "decision_id": "d1",
+            "strategy_id": "s1",
+            "order_id": "o1",
+            "event_type": "filled",
+            "timestamp": when,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "fill_qty": 1,
+            "fill_price": 100,
+            "fill_time": when,
+            "fee": Decimal("0.05"),
+            "fee_asset": "USDT",
+            "pnl": 0,
+            "payload": {},
+            "received_at": when,
+        },
+        {
+            "event_key": "o2:filled",
+            "decision_id": "d1",
+            "strategy_id": "s1",
+            "order_id": "o2",
+            "event_type": "filled",
+            "timestamp": when,
+            "symbol": "BTCUSDT",
+            "side": "SELL",
+            "fill_qty": 1,
+            "fill_price": 110,
+            "fill_time": when,
+            "fee": Decimal("0.05"),
+            "fee_asset": "USDT",
+            "pnl": Decimal("10"),
+            "payload": {},
+            "received_at": when + timedelta(microseconds=1),
+        },
+    ]
+    with sqlite_mysql.engine.begin() as conn:
+        conn.execute(sqlite_mysql.tables["execution_events"].insert(), rows)
+    await mongo.db["cio_decisions"].insert_one(_mongo_decision("d1"))
+
+    report = await calibration.get_calibration_records(
+        mongo,
+        mysql_adapter=sqlite_mysql,
+        strategy_id="s1",
+    )
+
+    assert report
+    assert report["records"][0]["costs"] == Decimal("0.10")
 
 
 def _record_queries(engine) -> list[list[str]]:
