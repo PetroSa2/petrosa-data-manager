@@ -40,8 +40,10 @@ class NatsMetrics:
         )
 
     def record_received(self, msg: Any, subject: str) -> float:
+        data = getattr(msg, "data", b"")
         self.nats_message_size.record(
-            len(getattr(msg, "data", b"")), attributes(subject)
+            len(data) if isinstance(data, bytes | bytearray) else 0,
+            attributes(subject),
         )
         return time.perf_counter()
 

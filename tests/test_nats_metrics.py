@@ -98,19 +98,26 @@ async def test_subscriber_callbacks_export_points(monkeypatch):
             DrawdownBreachSubscriber,
         )
 
-        msg = SimpleNamespace(subject="events.test", data=b"{}")
         consumers = [
-            ExecutionEventsConsumer(nats_client=SimpleNamespace()),
-            PnlConsumer(nats_client=SimpleNamespace()),
-            StreamingGapDetector(candle_repo=SimpleNamespace()),
-            DrawdownBreachSubscriber(repository=None, nats_client=SimpleNamespace()),
-            AlertDispatcher(nats_client=SimpleNamespace()),
+            (
+                ExecutionEventsConsumer(nats_client=SimpleNamespace()),
+                "events.execution",
+            ),
+            (PnlConsumer(nats_client=SimpleNamespace()), "events.pnl"),
+            (StreamingGapDetector(candle_repo=SimpleNamespace()), "events.kline"),
+            (
+                DrawdownBreachSubscriber(
+                    repository=None, nats_client=SimpleNamespace()
+                ),
+                "events.drawdown",
+            ),
+            (AlertDispatcher(nats_client=SimpleNamespace()), "events.alert"),
         ]
-        for consumer in consumers:
+        for consumer, subject in consumers:
             callback = (
                 getattr(consumer, "_on_kline_event", None) or consumer._on_message
             )
-            await callback(msg)
+            await callback(SimpleNamespace(subject=subject, data=b"{}"))
 
         provider.force_flush()
         data = reader.get_metrics_data()
@@ -121,7 +128,22 @@ async def test_subscriber_callbacks_export_points(monkeypatch):
             for scope in resource.scope_metrics
             for metric in scope.metrics
         }
-        assert len(points["petrosa_nats_message_size_bytes"]) >= 1
-        assert len(points["petrosa_nats_consumer_latency_seconds"]) >= 1
+        assert (
+            sum(point.count for point in points["petrosa_nats_message_size_bytes"]) == 5
+        )
+        assert (
+            sum(
+                point.count for point in points["petrosa_nats_consumer_latency_seconds"]
+            )
+            == 5
+        )
+        assert {
+            point.attributes["nats_subject_family"]
+            for point in points["petrosa_nats_message_size_bytes"]
+        } == {"production"}
+
+        await AlertDispatcher(nats_client=SimpleNamespace())._on_message(
+            SimpleNamespace(subject="events.alert", data=None)
+        )
     finally:
         nats_metrics._default_metrics = original
