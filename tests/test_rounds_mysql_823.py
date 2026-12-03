@@ -83,6 +83,15 @@ class FakeMySQL:
         return SimpleNamespace(begin=lambda: _Connection(self))
 
 
+def test_round_overlay_snapshot_without_timestamp_is_unavailable():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    repository = object.__new__(LedgerRepository)
+    repository._run = lambda *args, **kwargs: _Result([{}])
+
+    assert repository.round_overlay_snapshot() == {"as_of_ms": None, "rows": []}
+
+
 class _Cursor:
     def __init__(self, collection, query):
         self.collection, self.query = collection, query
@@ -268,13 +277,13 @@ async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
             return {"cut_over_ms": None, "snapshots": []}
 
         def round_overlay_snapshot(self):
-            return {"as_of_ms": None, "rows": []}
+            return {"as_of_ms": int(NOW.timestamp() * 1000), "rows": []}
 
         def closed_entry_order_ids(self):
             return set()
 
         async def live_closed_entry_order_ids(self):
-            return {"live-closure"}
+            return {"o1"}
 
     monkeypatch.setattr(
         "data_manager.db.repositories.ledger_repository.LedgerRepository", NoLiveRead
@@ -283,6 +292,40 @@ async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
     report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
 
     assert report["orphan_overlay"] == "enabled"
+    assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 1
+
+
+@pytest.mark.asyncio
+async def test_live_store_runtime_error_disables_overlay(monkeypatch):
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    collection = FakeCollection()
+
+    class BrokenLiveRead:
+        def __init__(self, mysql, mongodb):
+            self.mysql = mysql
+            self.mongodb = mongodb
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return {"as_of_ms": 1, "rows": []}
+
+        def closed_entry_order_ids(self):
+            return set()
+
+        async def live_closed_entry_order_ids(self):
+            raise RuntimeError("mongo down")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        BrokenLiveRead,
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
+
+    assert report["orphan_overlay"] == "partial"
+    assert report["status"] == "partial"
     assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 0
 
 
@@ -303,7 +346,7 @@ async def test_live_closed_order_timeout_keeps_historic_inputs(monkeypatch):
             return {"as_of_ms": 1, "rows": []}
 
         def closed_entry_order_ids(self):
-            return {"historic-closure"}
+            return {"o1"}
 
         async def live_closed_entry_order_ids(self):
             await asyncio.sleep(0.02)

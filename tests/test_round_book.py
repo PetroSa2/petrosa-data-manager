@@ -1889,7 +1889,8 @@ async def test_an_unreadable_live_store_disables_the_overlay_instead_of_reading_
         report = await get_closed_rounds(strategy_id=None, window_days=30.0)
     finally:
         api_module.db_manager = None
-    assert report["orphan_overlay"] == "missing"
+    assert report["orphan_overlay"] == "partial"
+    assert report["status"] == "partial"
     assert report["strategies"]["s1"].get("orphaned_lots", 0) == 0
 
 

@@ -104,7 +104,7 @@ _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
 )
 _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
-    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", "0.01")
+    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", "1.0")
 )
 
 
@@ -2165,7 +2165,6 @@ async def compute_closed_rounds(
                     _run_heavy(repo.round_overlay_snapshot),
                     _run_heavy(repo.closed_entry_order_ids),
                 )
-                union_started = monotonic()
                 live_started = monotonic()
                 live_read = repo.live_closed_entry_order_ids()
                 if not asyncio.iscoroutine(live_read):
@@ -2188,13 +2187,18 @@ async def compute_closed_rounds(
                     "rounds: orphan overlay inputs partially unavailable: %s", exc
                 )
                 closed_entry_orders = historic_closed_entry_orders
-                overlay_inputs_partial = live_read is not None and not isinstance(
-                    exc, RuntimeError
-                )
-                overlay_inputs_missing = not overlay_inputs_partial
+                overlay_inputs_partial = live_read is not None
+                overlay_inputs_missing = live_read is None
                 if exchange is None:
                     exchange = {"as_of_ms": None, "rows": []}
             finally:
+                if live_read is not None and "live_started" in locals():
+                    record_report_stage(
+                        "rounds",
+                        "live_closed_entry_order_ids_total",
+                        monotonic() - live_started,
+                        source=source,
+                    )
                 record_report_stage(
                     "rounds",
                     "round_overlay_snapshot",
@@ -2226,8 +2230,6 @@ async def compute_closed_rounds(
         report["orphan_overlay"] = "missing"
     elif overlay_inputs_partial:
         report["orphan_overlay"] = "partial"
-    elif mysql is not None:
-        report["orphan_overlay"] = "enabled"
     if strategy_id and not (mode == "off" or overlay_cut):
         report = _slice_round_report(report, strategy_id)
     for owner, strategy in report["strategies"].items():
