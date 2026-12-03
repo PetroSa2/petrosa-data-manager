@@ -228,6 +228,11 @@ async def get_calibration_records(
 
             historic = mysql_adapter
             if not is_historic_analytics_adapter(historic):
+                if callable(getattr(historic, "query_range", None)):
+                    raise CalibrationHistoryUnavailable(
+                        "MySQL history adapter lacks find_paginated"
+                    )
+                execution_events_history_unavailable = False
                 raise LookupError("MySQL history adapter unavailable")
             execution_events, _ = await asyncio.to_thread(
                 read_execution_events,
@@ -255,15 +260,15 @@ async def get_calibration_records(
             seen: set[str] = set()
             unique_events = []
             for row in execution_events:
-                key = str(
-                    row.get("event_key")
-                    or f"{row.get('order_id', '')}:{row.get('event_type', '')}"
-                )
+                key = str(row.get("event_key") or row.get("_id") or id(row))
                 if key not in seen:
                     seen.add(key)
                     unique_events.append(row)
-            execution_events = unique_events
-            execution_events = execution_events[-MAX_ROWS:]
+                execution_events = unique_events
+                execution_events.sort(
+                    key=lambda row: row.get("timestamp") or row.get("fill_time") or ""
+                )
+                execution_events = execution_events[-MAX_ROWS:]
         except Exception as exc:
             if strict_history:
                 raise CalibrationHistoryUnavailable(str(exc)) from exc
@@ -280,8 +285,7 @@ async def get_calibration_records(
             limit=MAX_ROWS,
             sort_order=-1,
         )
-    if execution_events_history_unavailable or mysql_adapter is None:
-        execution_events = list(reversed(execution_events))
+    execution_events = list(reversed(execution_events))
     decisions = await mongodb.find_filtered(
         "cio_decisions",
         filters={"strategy_id": strategy_id, "action": _executed_action_filter()},
