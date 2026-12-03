@@ -184,6 +184,19 @@ class TestMongoDBAdapterUpdate:
         assert call_args.args[1] == {"$set": {"pnl": 42.0}}
 
     @pytest.mark.asyncio
+    async def test_update_stamps_strategy_position_updates(self, adapter):
+        coll = MagicMock()
+        coll.update_many = AsyncMock(return_value=MagicMock(modified_count=1))
+        adapter.db.__getitem__.return_value = coll
+
+        await adapter.update(
+            "strategy_positions", {"strategy_position_id": "id"}, {"status": "open"}
+        )
+
+        update = coll.update_many.call_args.args[1]["$set"]
+        assert isinstance(update["_updated_at"], datetime)
+
+    @pytest.mark.asyncio
     async def test_update_empty_filter_refuses_update_all(self, adapter):
         with pytest.raises(DatabaseError, match="update every document") as exc_info:
             await adapter.update("daily_pnl", {}, {"pnl": 1.0})

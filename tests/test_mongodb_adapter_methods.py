@@ -180,6 +180,20 @@ class TestWrite:
         assert doc["value"] == 1.5  # Decimal → float
 
     @pytest.mark.asyncio
+    async def test_write_stamps_strategy_position_updates(self, adapter):
+        model = MagicMock()
+        model.model_dump.return_value = {"strategy_position_id": "position-1"}
+        coll = MagicMock()
+        coll.insert_many = AsyncMock(return_value=MagicMock(inserted_ids=["id"]))
+        adapter.db.__getitem__ = MagicMock(return_value=coll)
+
+        await adapter.write([model], "strategy_positions")
+
+        assert isinstance(
+            coll.insert_many.call_args.args[0][0]["_updated_at"], datetime
+        )
+
+    @pytest.mark.asyncio
     async def test_analytics_write_copies_computed_at_to_timestamp(self, adapter):
         computed_at = datetime(2026, 1, 1, tzinfo=UTC)
         model = MagicMock()
@@ -577,6 +591,17 @@ class TestGetRecordCount:
 
 
 class TestEnsureIndexes:
+    @pytest.mark.asyncio
+    async def test_creates_strategy_position_updated_at_index(self, adapter):
+        coll = MagicMock()
+        coll.create_indexes = AsyncMock()
+        adapter.db.__getitem__ = MagicMock(return_value=coll)
+
+        await adapter.ensure_indexes("strategy_positions")
+
+        indexes = coll.create_indexes.call_args.args[0]
+        assert {"_updated_at": 1} in [index.document["key"] for index in indexes]
+
     @pytest.mark.asyncio
     async def test_creates_schema_specific_indexes(self, adapter):
         coll = MagicMock()
