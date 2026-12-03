@@ -187,8 +187,9 @@ class DecisionConsumer:
             )
 
     async def _on_message(self, msg: Any) -> None:
+        receipt = time.perf_counter()
         try:
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
             logger.warning("Decision queue full; dropping message")
             decision_messages_failed.add(
@@ -200,11 +201,13 @@ class DecisionConsumer:
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    msg, receipt = await asyncio.wait_for(
+                        self._message_queue.get(), timeout=1.0
+                    )
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(
                         f"Error in decision worker {worker_id}: {e}", exc_info=True
@@ -216,33 +219,34 @@ class DecisionConsumer:
             pass
         logger.info(f"Decision worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
         # Use time.monotonic() instead of time.monotonic() — the
         # latter is deprecated in modern asyncio and silently fragile under
         # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
         try:
             with observe_message(msg, subject):
-                data = json.loads(msg.data.decode())
-        except (json.JSONDecodeError, AttributeError) as e:
-            logger.error(f"Failed to decode decision message: {e}")
-            decision_messages_failed.add(
-                1, {**_METRIC_ATTRS, "error_type": "json_decode"}
-            )
-            return
+                try:
+                    data = json.loads(msg.data.decode())
+                except (json.JSONDecodeError, AttributeError) as e:
+                    logger.error(f"Failed to decode decision message: {e}")
+                    decision_messages_failed.add(
+                        1, {**_METRIC_ATTRS, "error_type": "json_decode"}
+                    )
+                    return
 
-        decision_messages_received.add(1, {**_METRIC_ATTRS, "subject": subject})
+                decision_messages_received.add(1, {**_METRIC_ATTRS, "subject": subject})
 
-        with NATSTracePropagator.create_span_from_message(
-            tracer,
-            data,
-            "persist_decision_event",
-            span_kind=trace.SpanKind.CONSUMER,
-        ) as span:
-            span.set_attribute("messaging.destination", subject)
+                with NATSTracePropagator.create_span_from_message(
+                    tracer,
+                    data,
+                    "persist_decision_event",
+                    span_kind=trace.SpanKind.CONSUMER,
+                ) as span:
+                    span.set_attribute("messaging.destination", subject)
 
-            event = DecisionEvent.from_nats_message(data, subject=subject)
+                    event = DecisionEvent.from_nats_message(data, subject=subject)
             if event is None:
                 span.set_attribute("message.invalid", True)
                 logger.warning(
@@ -286,7 +290,10 @@ class DecisionConsumer:
                 logger.warning("decision_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-        decision_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
+        finally:
+            decision_processing_time.record(
+                time.perf_counter() - start_time, _METRIC_ATTRS
+            )
 
     def _schedule_mysql_dual_write(self, event: DecisionEvent) -> None:
         task = asyncio.create_task(self._dual_write_mysql(event))

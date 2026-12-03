@@ -65,15 +65,6 @@ from data_manager.models.alert import (
 
 logger = logging.getLogger(__name__)
 
-try:
-    from petrosa_otel import get_meter
-except ImportError:
-    from opentelemetry import metrics as _otel_metrics
-
-    def get_meter(name: str) -> Any:
-        return _otel_metrics.get_meter(name)
-
-
 ALERTS_COLLECTION = "alerts"
 
 # AC3 — bounded retry envelope. Three attempts, 1s/2s/4s exponential
@@ -86,13 +77,6 @@ _WEBHOOK_TIMEOUT_SECONDS = 10.0
 # AC5 — rate-limit policy defaults.
 _DEFAULT_PER_CATEGORY_LIMIT = 10  # alerts per minute, per AC text
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
-
-_meter = get_meter(__name__)
-alert_processing_time = _meter.create_histogram(
-    "data_manager_alert_processing_seconds",
-    description="Alert processing time from receipt through dispatch completion",
-    unit="s",
-)
 
 
 def _persist_enabled() -> bool:
@@ -263,19 +247,13 @@ class AlertDispatcher:
         (alerts volume is low; a per-dispatcher queue would just add a
         race window where a process restart drops in-flight rows).
         """
-        start_time = time.monotonic()
-        subject = getattr(msg, "subject", self.subject)
-        try:
-            with observe_message(msg, subject):
-                try:
-                    body = json.loads(msg.data.decode())
-                except (
-                    AttributeError,
-                    UnicodeDecodeError,
-                    json.JSONDecodeError,
-                ) as exc:
-                    logger.warning("Discarding malformed alert message: %s", exc)
-                    return
+        with observe_message(msg, getattr(msg, "subject", self.subject)):
+            try:
+                subject = getattr(msg, "subject", self.subject)
+                body = json.loads(msg.data.decode())
+            except (AttributeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                logger.warning("Discarding malformed alert message: %s", exc)
+                return
             try:
                 await self.dispatch(subject=subject, body=body)
             except Exception as exc:
@@ -285,11 +263,6 @@ class AlertDispatcher:
                     exc,
                     exc_info=True,
                 )
-        finally:
-            alert_processing_time.record(
-                time.monotonic() - start_time,
-                {"service": constants.OTEL_SERVICE_NAME},
-            )
 
     async def dispatch(
         self, *, subject: str, body: dict[str, Any]
