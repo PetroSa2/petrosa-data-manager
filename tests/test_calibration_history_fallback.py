@@ -104,6 +104,7 @@ def _fills(decision_id, start, *, close=True, strategy="s1"):
             "fill_price": "100",
             "fee": "0",
             "decision_id": decision_id,
+            "order_id": f"{decision_id}-entry",
             "fill_time": start,
             "timestamp": start,
             "position_side": "LONG",
@@ -114,6 +115,7 @@ def _fills(decision_id, start, *, close=True, strategy="s1"):
             {
                 **rows[0],
                 "side": "SELL",
+                "order_id": f"{decision_id}-exit",
                 "fill_price": "110",
                 "fill_time": start + timedelta(minutes=5),
                 "timestamp": start + timedelta(minutes=5),

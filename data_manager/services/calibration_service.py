@@ -260,15 +260,18 @@ async def get_calibration_records(
             seen: set[str] = set()
             unique_events = []
             for row in execution_events:
-                key = str(row.get("event_key") or row.get("_id") or id(row))
+                key = str(
+                    row.get("event_key")
+                    or f"{row.get('order_id', '')}:{row.get('event_type', '')}"
+                )
                 if key not in seen:
                     seen.add(key)
                     unique_events.append(row)
-                execution_events = unique_events
-                execution_events.sort(
-                    key=lambda row: row.get("timestamp") or row.get("fill_time") or ""
-                )
-                execution_events = execution_events[-MAX_ROWS:]
+            execution_events = unique_events
+            execution_events.sort(
+                key=lambda row: row.get("timestamp") or row.get("fill_time") or ""
+            )
+            execution_events = execution_events[-MAX_ROWS:]
         except Exception as exc:
             if strict_history:
                 raise CalibrationHistoryUnavailable(str(exc)) from exc
@@ -285,7 +288,8 @@ async def get_calibration_records(
             limit=MAX_ROWS,
             sort_order=-1,
         )
-    execution_events = list(reversed(execution_events))
+    if execution_events_history_unavailable or mysql_adapter is None:
+        execution_events = list(reversed(execution_events))
     decisions = await mongodb.find_filtered(
         "cio_decisions",
         filters={"strategy_id": strategy_id, "action": _executed_action_filter()},
