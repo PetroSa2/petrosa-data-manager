@@ -198,6 +198,121 @@ async def test_calibration_history_uses_real_sqlite_adapter_and_preserves_fill_o
     assert report["records"][0]["costs"] == Decimal("0.10")
 
 
+@pytest.mark.asyncio
+async def test_calibration_history_sqlite_fills_are_timestamp_ordered(sqlite_mysql):
+    mongo = _mongo()
+    when = T0.replace(tzinfo=None)
+    rows = []
+    for decision_id, minutes, side, price in (
+        ("d1", 0, "BUY", 100),
+        ("d1", 5, "SELL", 110),
+    ):
+        timestamp = when + timedelta(minutes=minutes)
+        rows.append(
+            {
+                "event_key": f"{decision_id}:{side}",
+                "decision_id": decision_id,
+                "strategy_id": "s1",
+                "order_id": f"{decision_id}-{side.lower()}",
+                "event_type": "filled",
+                "timestamp": timestamp,
+                "symbol": "BTCUSDT",
+                "side": side,
+                "fill_qty": 1,
+                "fill_price": price,
+                "fill_time": timestamp,
+                "fee": Decimal("0.05"),
+                "fee_asset": "USDT",
+                "pnl": Decimal("10") if side == "SELL" else Decimal("0"),
+                "payload": {},
+                "received_at": timestamp,
+            }
+        )
+    with sqlite_mysql.engine.begin() as conn:
+        conn.execute(sqlite_mysql.tables["execution_events"].insert(), list(reversed(rows)))
+    await mongo.db["cio_decisions"].insert_one(_mongo_decision("d1"))
+
+    report = await calibration.get_calibration_records(
+        mongo,
+        mysql_adapter=sqlite_mysql,
+        strategy_id="s1",
+    )
+
+    assert report["records"][0]["costs"] == Decimal("0.10")
+
+
+@pytest.mark.asyncio
+async def test_calibration_history_deduplicates_by_order_and_event_not_decision(
+    sqlite_mysql,
+):
+    mongo = _mongo()
+    when = T0.replace(tzinfo=None)
+    rows = [
+        {
+            **row,
+            "event_key": f"{row['order_id']}:{row['event_type']}",
+            "payload": {},
+            "received_at": row["timestamp"],
+        }
+        for row in _fills("d1", when)
+    ]
+    rows.extend(
+        {
+            **row,
+            "event_key": f"{row['order_id'].replace('d1', 'd2')}:{row['event_type']}",
+            "payload": {},
+            "received_at": row["timestamp"],
+        }
+        for row in _fills("d2", when + timedelta(minutes=10))
+    )
+    with sqlite_mysql.engine.begin() as conn:
+        conn.execute(sqlite_mysql.tables["execution_events"].insert(), rows)
+    await mongo.db["cio_decisions"].insert_many([_mongo_decision("d1"), _mongo_decision("d2")])
+
+    report = await calibration.get_calibration_records(
+        mongo,
+        mysql_adapter=sqlite_mysql,
+        strategy_id="s1",
+    )
+
+    assert len(report["records"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_calibration_history_mysql_does_not_reverse_already_chronological_rows(
+    sqlite_mysql,
+):
+    mongo = _mongo()
+    when = T0.replace(tzinfo=None)
+    rows = [
+        {
+            **row,
+            "event_key": f"{row['order_id']}:{row['event_type']}",
+            "payload": {},
+            "received_at": row["timestamp"],
+        }
+        for row in _fills("d1", when)
+    ]
+    with sqlite_mysql.engine.begin() as conn:
+        conn.execute(sqlite_mysql.tables["execution_events"].insert(), rows)
+    await mongo.db["cio_decisions"].insert_one(_mongo_decision("d1"))
+
+    report = await calibration.get_calibration_records(
+        mongo,
+        mysql_adapter=sqlite_mysql,
+        strategy_id="s1",
+    )
+
+    assert report["records"][0]["decision_id"] == "d1"
+
+
+def test_calibration_history_sqlite_fill_timestamps_are_utc_aware():
+    naive = datetime(2026, 10, 1)
+    assert calibration.calibration_freshness(
+        [{"closed_at": naive.isoformat()}], now=naive.replace(tzinfo=UTC)
+    )["latest_at"].endswith("+00:00")
+
+
 def _record_queries(engine) -> list[list[str]]:
     """The decision ids of every SELECT sent to the engine."""
     seen: list[list[str]] = []
@@ -248,9 +363,7 @@ async def test_fills_use_the_bounded_mysql_reader_with_strategy_filter(monkeypat
         "data_manager.services.historic_analytics.read_execution_events", read_events
     )
     mysql = _mysql(_fills("d1", T0))
-    report = await calibration.get_calibration_records(
-        mongo, strategy_id="s1", mysql_adapter=mysql
-    )
+    report = await calibration.get_calibration_records(mongo, strategy_id="s1", mysql_adapter=mysql)
 
     assert len(report["records"]) == 1
     assert calls == [(mysql, {"strategy_id": "s1", "limit": calibration.MAX_ROWS})]
@@ -393,15 +506,11 @@ async def test_the_id_cap_warns_and_keeps_the_newest_rounds(monkeypatch, caplog)
         + _fills("d-missing", T0 + timedelta(hours=4)),
     )
     monkeypatch.setattr(calibration, "MAX_HISTORIC_DECISION_IDS", 3)
-    caplog.set_level(
-        logging.WARNING, logger="data_manager.services.calibration_service"
-    )
+    caplog.set_level(logging.WARNING, logger="data_manager.services.calibration_service")
     report = await calibration.get_calibration_records(
         mongo, mysql_adapter=SimpleNamespace(engine=engine)
     )
-    assert any(
-        "decision lookup reached cap: 3" in r.getMessage() for r in caplog.records
-    )
+    assert any("decision lookup reached cap: 3" in r.getMessage() for r in caplog.records)
     assert sorted(i for q in queries for i in q) == [
         "d-missing",
         "d2",
@@ -428,9 +537,7 @@ async def test_a_failing_history_read_is_a_marker_for_an_uncached_caller_and_an_
     assert degraded["history_unavailable"] is True
     assert degraded["records"] == []
     with pytest.raises(calibration.CalibrationHistoryUnavailable):
-        await calibration.get_calibration_records(
-            mongo, mysql_adapter=broken, strict_history=True
-        )
+        await calibration.get_calibration_records(mongo, mysql_adapter=broken, strict_history=True)
 
 
 @pytest.fixture
@@ -456,9 +563,7 @@ async def test_mysql_down_keeps_the_last_good_cache_and_caches_nothing_cold(serv
     manager.mysql_adapter = SimpleNamespace(engine=_BrokenEngine())
     await precomputer._refresh(
         "calibration",
-        lambda: compute_calibration_confidence(
-            manager, source="refresh", strict_history=True
-        ),
+        lambda: compute_calibration_confidence(manager, source="refresh", strict_history=True),
         source="refresh",
     )
     row = await mongo.db["report_cache"].find_one({"_id": "calibration"})
@@ -505,9 +610,7 @@ async def test_the_production_refresh_loop_keeps_the_last_good_cache_when_mysql_
 
     mongo, manager, precomputer = served
     await _seed(mongo, _fills("d1", T0), [_mongo_decision("d1")])
-    assert (
-        len((await get_calibration_confidence())["records"]) == 1
-    )  # the good cache row
+    assert len((await get_calibration_confidence())["records"]) == 1  # the good cache row
     # a new closed round whose decision is only in MySQL, and MySQL is down
     await mongo.db["execution_events"].insert_many(_fills("d2", T0 + timedelta(days=1)))
     manager.mysql_adapter = SimpleNamespace(engine=_BrokenEngine())
@@ -546,7 +649,5 @@ async def test_the_production_refresh_loop_keeps_the_last_good_cache_when_mysql_
     assert "calibration" in refreshed  # the production loop really ran the refresh
 
     row = await mongo.db["report_cache"].find_one({"_id": "calibration"})
-    assert (
-        len(row["body"]["records"]) == 1
-    )  # not replaced by a report missing the MySQL decisions
+    assert len(row["body"]["records"]) == 1  # not replaced by a report missing the MySQL decisions
     assert "history_unavailable" not in row["body"]
