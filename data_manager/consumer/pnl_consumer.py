@@ -174,26 +174,25 @@ class PnlConsumer:
             logger.warning(f"Failed to ensure indexes for {PNL_EVENTS_COLLECTION}: {e}")
 
     async def _on_message(self, msg: Any) -> None:
-        subject = getattr(msg, "subject", self.subject)
-        with observe_message(msg, subject):
-            try:
-                await self._message_queue.put(msg)
-            except asyncio.QueueFull:
-                logger.warning("Pnl queue full; dropping message")
-                pnl_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "queue_full"}
-                )
+        receipt = time.perf_counter()
+        try:
+            await self._message_queue.put((msg, receipt))
+        except asyncio.QueueFull:
+            logger.warning("Pnl queue full; dropping message")
+            pnl_messages_failed.add(1, {**_METRIC_ATTRS, "error_type": "queue_full"})
 
     async def _worker(self, worker_id: int) -> None:
         logger.info(f"Pnl worker {worker_id} started")
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    msg, receipt = await asyncio.wait_for(
+                        self._message_queue.get(), timeout=1.0
+                    )
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(f"Error in pnl worker {worker_id}: {e}", exc_info=True)
                     pnl_messages_failed.add(
@@ -203,11 +202,11 @@ class PnlConsumer:
             pass
         logger.info(f"Pnl worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
         # Use time.monotonic() instead of time.monotonic() — the
         # latter is deprecated in modern asyncio and silently fragile under
         # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
 
         try:

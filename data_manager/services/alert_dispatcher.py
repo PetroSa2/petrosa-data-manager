@@ -254,12 +254,15 @@ class AlertDispatcher:
             except (AttributeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 logger.warning("Discarding malformed alert message: %s", exc)
                 return
-        try:
-            await self.dispatch(subject=subject, body=body)
-        except Exception as exc:
-            logger.error(
-                "Alert dispatch failed for subject %s: %s", subject, exc, exc_info=True
-            )
+            try:
+                await self.dispatch(subject=subject, body=body)
+            except Exception as exc:
+                logger.error(
+                    "Alert dispatch failed for subject %s: %s",
+                    subject,
+                    exc,
+                    exc_info=True,
+                )
 
     async def dispatch(
         self, *, subject: str, body: dict[str, Any]

@@ -17,6 +17,7 @@ import logging
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from prometheus_client import Counter, Gauge, Histogram
 
@@ -183,7 +184,9 @@ class StreamingGapDetector:
         Parses the message, extracts symbol/timeframe/timestamp,
         and delegates to _process_kline for gap detection.
         """
-        with observe_message(msg, getattr(msg, "subject", "market.data")):
+        subject = getattr(msg, "subject", "market.data")
+        observation = observe_message(msg, subject)
+        with observation:
             try:
                 data = json.loads(msg.data.decode())
                 # Extract event type to confirm it's a kline
@@ -193,7 +196,7 @@ class StreamingGapDetector:
 
                 # _process_kline is async; run it in the background via asyncio
                 # so the NATS callback remains non-blocking.
-                task = asyncio.create_task(self._process_kline(data))
+                task = asyncio.create_task(self._process_kline(data, observation))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
             except (json.JSONDecodeError, KeyError, TypeError) as e:
@@ -201,7 +204,7 @@ class StreamingGapDetector:
             except Exception as e:
                 logger.error(f"Error in kline event handler: {e}", exc_info=True)
 
-    async def _process_kline(self, data: dict) -> None:
+    async def _process_kline(self, data: dict, observation: Any) -> None:
         """
         Process a single kline event for gap detection.
 
@@ -212,44 +215,45 @@ class StreamingGapDetector:
         Args:
             data: Raw kline event data from NATS.
         """
-        try:
-            kline = data.get("k", {})
-            if not kline:
-                return
+        with observation:
+            try:
+                kline = data.get("k", {})
+                if not kline:
+                    return
 
-            # Publishers may omit Binance's optional final-candle flag. Only
-            # an explicit false means the candle is still forming.
-            if kline.get("x") is False:
-                return
+                # Publishers may omit Binance's optional final-candle flag. Only
+                # an explicit false means the candle is still forming.
+                if kline.get("x") is False:
+                    return
 
-            symbol = data.get("s", "")
-            timeframe = kline.get("i", "")
-            close_time_str = kline.get("T", kline.get("close_time", None))
+                symbol = data.get("s", "")
+                timeframe = kline.get("i", "")
+                close_time_str = kline.get("T", kline.get("close_time", None))
 
-            if not symbol or not timeframe or close_time_str is None:
-                return
+                if not symbol or not timeframe or close_time_str is None:
+                    return
 
-            # Binance's ``T`` is the candle close timestamp. Convert it to the
-            # opening timestamp before comparing it with the previous candle;
-            # comparing close times to an open-time interval creates a false
-            # gap at every timeframe boundary.
-            close_time = as_aware_utc(
-                datetime.fromtimestamp(close_time_str / 1000.0, tz=UTC)
-            )
+                # Binance's ``T`` is the candle close timestamp. Convert it to the
+                # opening timestamp before comparing it with the previous candle;
+                # comparing close times to an open-time interval creates a false
+                # gap at every timeframe boundary.
+                close_time = as_aware_utc(
+                    datetime.fromtimestamp(close_time_str / 1000.0, tz=UTC)
+                )
 
-            key = (symbol, timeframe)
-            interval_seconds = parse_timeframe_to_seconds(timeframe)
-            if interval_seconds <= 0:
-                return
+                key = (symbol, timeframe)
+                interval_seconds = parse_timeframe_to_seconds(timeframe)
+                if interval_seconds <= 0:
+                    return
 
-            candle_open_time = (
-                close_time
-                - timedelta(seconds=interval_seconds)
-                + timedelta(milliseconds=1)
-            )
-            async with self._gap_locks[key]:
-                prev_ts = self._last_seen.get(key)
-                next_last_seen = candle_open_time
+                candle_open_time = (
+                    close_time
+                    - timedelta(seconds=interval_seconds)
+                    + timedelta(milliseconds=1)
+                )
+                async with self._gap_locks[key]:
+                    prev_ts = self._last_seen.get(key)
+                    next_last_seen = candle_open_time
 
                 if prev_ts is not None:
                     expected_next_ts = prev_ts + timedelta(seconds=interval_seconds)
@@ -314,8 +318,8 @@ class StreamingGapDetector:
                 if prev_ts is None or next_last_seen > prev_ts:
                     self._last_seen[key] = next_last_seen
 
-        except Exception as e:
-            logger.warning(f"Error processing kline event: {e}", exc_info=True)
+            except Exception as e:
+                logger.warning(f"Error processing kline event: {e}", exc_info=True)
 
     async def _trigger_backfill(
         self,

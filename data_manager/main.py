@@ -439,6 +439,8 @@ class DataManagerApp:
 
     async def start(self) -> None:
         """Start all application components."""
+        if constants.DEPLOYMENT_TIER not in {"qa", "production"}:
+            raise ValueError("DEPLOYMENT_TIER must be qa or production")
         initialize_readiness_metrics()
         logger.info(
             "Starting Petrosa Data Manager",

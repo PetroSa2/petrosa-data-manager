@@ -23,7 +23,7 @@ import constants
 from data_manager.auditor.ingest_evaluator import IngestEvaluator
 from data_manager.consumer.message_handler import MessageHandler
 from data_manager.consumer.nats_client import NATSClient
-from data_manager.consumer.nats_metrics import observe_message
+from data_manager.consumer.nats_metrics import observe_message, record_latency
 from data_manager.models.events import MarketDataEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -168,7 +168,7 @@ class MarketDataConsumer:
         """Handle incoming NATS message."""
         try:
             # Add message to queue for processing
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, time.perf_counter()))
         except asyncio.QueueFull:
             logger.warning("Message queue full, dropping message")
             messages_failed.add(
@@ -183,8 +183,10 @@ class MarketDataConsumer:
         while self.running:
             try:
                 # Get message from queue with timeout
-                msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
-                await self._process_message(msg)
+                msg, receipt = await asyncio.wait_for(
+                    self._message_queue.get(), timeout=1.0
+                )
+                await self._process_message(msg, receipt)
             except TimeoutError:
                 # No message available, continue
                 continue
@@ -197,13 +199,13 @@ class MarketDataConsumer:
 
         logger.info(f"Message processing worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
         """Process a single message with trace context propagation."""
         event_type = "unknown"
         # Use time.monotonic() instead of asyncio.get_event_loop().time() — the
         # latter is deprecated in modern asyncio and silently fragile under
         # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", constants.NATS_CONSUMER_SUBJECT)
         try:
             with observe_message(msg, subject):
@@ -289,7 +291,6 @@ class MarketDataConsumer:
             )
             if self.ingest_evaluator is not None:
                 self.ingest_evaluator.record_parse_failure(msg.subject)
-
         except Exception as e:
             logger.error(f"Failed to process message: {e}", exc_info=True)
             messages_failed.add(
@@ -298,6 +299,8 @@ class MarketDataConsumer:
             )
             if self.ingest_evaluator is not None:
                 self.ingest_evaluator.record_parse_failure(msg.subject)
+        finally:
+            record_latency(start_time, subject)
 
     async def _report_stats(self) -> None:
         """Periodically report processing statistics at INFO level."""

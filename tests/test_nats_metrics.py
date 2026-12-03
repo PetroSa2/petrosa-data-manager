@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -89,9 +90,12 @@ async def test_subscriber_callbacks_export_points(monkeypatch):
     nats_metrics._default_metrics = histogram
     try:
         from data_manager.auditor.streaming_gap_detector import StreamingGapDetector
+        from data_manager.consumer.decision_consumer import DecisionConsumer
         from data_manager.consumer.execution_events_consumer import (
             ExecutionEventsConsumer,
         )
+        from data_manager.consumer.intent_consumer import IntentConsumer
+        from data_manager.consumer.market_data_consumer import MarketDataConsumer
         from data_manager.consumer.pnl_consumer import PnlConsumer
         from data_manager.services.alert_dispatcher import AlertDispatcher
         from data_manager.services.drawdown_breach_subscriber import (
@@ -99,6 +103,9 @@ async def test_subscriber_callbacks_export_points(monkeypatch):
         )
 
         consumers = [
+            (DecisionConsumer(nats_client=SimpleNamespace()), "events.decision"),
+            (IntentConsumer(nats_client=SimpleNamespace()), "events.intent"),
+            (MarketDataConsumer(nats_client=SimpleNamespace()), "events.market"),
             (
                 ExecutionEventsConsumer(nats_client=SimpleNamespace()),
                 "events.execution",
@@ -113,11 +120,19 @@ async def test_subscriber_callbacks_export_points(monkeypatch):
             ),
             (AlertDispatcher(nats_client=SimpleNamespace()), "events.alert"),
         ]
-        for consumer, subject in consumers:
+        for consumer, subject in consumers[:3]:
+            await consumer._on_message(SimpleNamespace(subject=subject, data=b"{}"))
+            msg, receipt = await consumer._message_queue.get()
+            consumer._persist = lambda event: asyncio.sleep(0)  # type: ignore[method-assign]
+            await consumer._process_message(msg, receipt)
+
+        for consumer, subject in consumers[3:]:
             callback = (
                 getattr(consumer, "_on_kline_event", None) or consumer._on_message
             )
             await callback(SimpleNamespace(subject=subject, data=b"{}"))
+
+        await asyncio.sleep(0)
 
         provider.force_flush()
         data = reader.get_metrics_data()
@@ -129,21 +144,63 @@ async def test_subscriber_callbacks_export_points(monkeypatch):
             for metric in scope.metrics
         }
         assert (
-            sum(point.count for point in points["petrosa_nats_message_size_bytes"]) == 5
+            sum(point.count for point in points["petrosa_nats_message_size_bytes"]) == 6
         )
         assert (
             sum(
                 point.count for point in points["petrosa_nats_consumer_latency_seconds"]
             )
-            == 5
+            == 7
         )
         assert {
             point.attributes["nats_subject_family"]
             for point in points["petrosa_nats_message_size_bytes"]
         } == {"production"}
 
+        assert all(
+            point.attributes
+            == {
+                "environment": "qa",
+                "service": "petrosa-data-manager",
+                "nats_subject_family": "production",
+            }
+            for point in points["petrosa_nats_message_size_bytes"]
+        )
+
         await AlertDispatcher(nats_client=SimpleNamespace())._on_message(
             SimpleNamespace(subject="events.alert", data=None)
         )
+    finally:
+        nats_metrics._default_metrics = original
+
+
+@pytest.mark.asyncio
+async def test_latency_histogram_includes_processing_delay(monkeypatch):
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader], shutdown_on_exit=False)
+    histogram = nats_metrics.NatsMetrics(provider)
+    original = nats_metrics._default_metrics
+    nats_metrics._default_metrics = histogram
+    try:
+        from data_manager.services.alert_dispatcher import AlertDispatcher
+
+        dispatcher = AlertDispatcher(nats_client=SimpleNamespace())
+        monkeypatch.setattr(dispatcher, "dispatch", lambda **_: asyncio.sleep(0.3))
+        await dispatcher._on_message(
+            SimpleNamespace(subject="events.alert", data=b"{}")
+        )
+        provider.force_flush()
+        data = reader.get_metrics_data()
+        points = [
+            point
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == "petrosa_nats_consumer_latency_seconds"
+            for point in metric.data.data_points
+        ]
+        assert sum(point.count for point in points) == 1
+        assert sum(point.sum for point in points) >= 0.3
     finally:
         nats_metrics._default_metrics = original
