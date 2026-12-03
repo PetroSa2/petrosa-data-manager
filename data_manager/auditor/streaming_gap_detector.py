@@ -183,8 +183,9 @@ class StreamingGapDetector:
         Parses the message, extracts symbol/timeframe/timestamp,
         and delegates to _process_kline for gap detection.
         """
-        with observe_message(msg, getattr(msg, "subject", "market.data")):
-            try:
+        subject = getattr(msg, "subject", "market.data")
+        try:
+            with observe_message(msg, subject):
                 data = json.loads(msg.data.decode())
                 # Extract event type to confirm it's a kline
                 event_name = data.get("e", "").lower() if isinstance(data, dict) else ""
@@ -196,10 +197,10 @@ class StreamingGapDetector:
                 task = asyncio.create_task(self._process_kline(data))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
-            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                logger.warning(f"Failed to parse kline event: {e}")
-            except Exception as e:
-                logger.error(f"Error in kline event handler: {e}", exc_info=True)
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            logger.warning(f"Failed to parse kline event: {e}")
+        except Exception as e:
+            logger.error(f"Error in kline event handler: {e}", exc_info=True)
 
     async def _process_kline(self, data: dict) -> None:
         """

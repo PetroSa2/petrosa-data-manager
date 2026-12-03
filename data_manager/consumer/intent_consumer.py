@@ -252,7 +252,7 @@ class IntentConsumer:
                 logger.warning("intent_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-            intent_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
+        intent_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
 
     async def _persist(self, event: IntentEvent) -> bool:
         adapter = (

@@ -35,6 +35,7 @@ from data_manager.services.alert_dispatcher import (
     ALERTS_COLLECTION,
     AlertDispatcher,
     _persist_enabled,
+    alert_processing_time,
 )
 
 try:
@@ -596,6 +597,25 @@ async def test_on_message_dispatches_valid_json(dispatcher, mock_db_manager):
     await dispatcher._on_message(msg)
     collection = mock_db_manager.mongodb_adapter.db[ALERTS_COLLECTION]
     collection.replace_one.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_on_message_records_processing_after_dispatch(dispatcher, monkeypatch):
+    observed = []
+    monkeypatch.setattr(
+        alert_processing_time,
+        "record",
+        lambda value, attributes: observed.append((value, attributes)),
+    )
+
+    async def slow_dispatch(**kwargs):
+        await asyncio.sleep(0.01)
+
+    dispatcher.dispatch = slow_dispatch
+    msg = MagicMock(subject="alerts.test", data=json.dumps(_body()).encode())
+    await dispatcher._on_message(msg)
+
+    assert observed and observed[0][0] > 0
 
 
 # Silence pytest's unused-import linter — datetime is referenced in test bodies

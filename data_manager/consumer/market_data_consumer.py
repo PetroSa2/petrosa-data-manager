@@ -266,11 +266,8 @@ class MarketDataConsumer:
                 # Route to appropriate handler
                 await self.message_handler.handle_event(event)
 
-                # Track metrics
+                # Track successful processing metrics.
                 processing_time = time.monotonic() - start_time
-                message_processing_time.record(
-                    processing_time, {**_METRIC_ATTRS, "event_type": event_type}
-                )
                 messages_processed.add(1, {**_METRIC_ATTRS, "event_type": event_type})
                 self._messages_processed += 1
 
@@ -298,6 +295,11 @@ class MarketDataConsumer:
             )
             if self.ingest_evaluator is not None:
                 self.ingest_evaluator.record_parse_failure(msg.subject)
+        finally:
+            message_processing_time.record(
+                time.monotonic() - start_time,
+                {**_METRIC_ATTRS, "event_type": event_type},
+            )
 
     async def _report_stats(self) -> None:
         """Periodically report processing statistics at INFO level."""

@@ -273,7 +273,7 @@ class PnlConsumer:
                 logger.warning("pnl_event_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-            pnl_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
+        pnl_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
 
     async def _persist(self, event: PnlEvent) -> bool:
         adapter = (

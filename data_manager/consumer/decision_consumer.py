@@ -239,7 +239,7 @@ class DecisionConsumer:
             data,
             "persist_decision_event",
             span_kind=trace.SpanKind.CONSUMER,
-        ) as span:
+    ) as span:
             span.set_attribute("messaging.destination", subject)
 
             event = DecisionEvent.from_nats_message(data, subject=subject)
@@ -286,9 +286,7 @@ class DecisionConsumer:
                 logger.warning("decision_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-            decision_processing_time.record(
-                time.monotonic() - start_time, _METRIC_ATTRS
-            )
+        decision_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
 
     def _schedule_mysql_dual_write(self, event: DecisionEvent) -> None:
         task = asyncio.create_task(self._dual_write_mysql(event))

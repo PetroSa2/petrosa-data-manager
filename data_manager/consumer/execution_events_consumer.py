@@ -510,7 +510,7 @@ class ExecutionEventsConsumer:
                 logger.warning("execution_event_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-            execution_processing_time.record(
+        execution_processing_time.record(
                 time.monotonic() - start_time, _METRIC_ATTRS
             )
 
