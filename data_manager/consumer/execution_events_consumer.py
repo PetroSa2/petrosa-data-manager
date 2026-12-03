@@ -510,9 +510,7 @@ class ExecutionEventsConsumer:
                 logger.warning("execution_event_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-        execution_processing_time.record(
-                time.monotonic() - start_time, _METRIC_ATTRS
-            )
+        execution_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
 
     async def _persist(self, event: ExecutionEvent) -> bool:
         self._last_persist_was_insert = False

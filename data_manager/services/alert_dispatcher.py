@@ -73,6 +73,7 @@ except ImportError:
     def get_meter(name: str) -> Any:
         return _otel_metrics.get_meter(name)
 
+
 ALERTS_COLLECTION = "alerts"
 
 # AC3 — bounded retry envelope. Three attempts, 1s/2s/4s exponential
@@ -268,7 +269,11 @@ class AlertDispatcher:
             with observe_message(msg, subject):
                 try:
                     body = json.loads(msg.data.decode())
-                except (AttributeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (
+                    AttributeError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                ) as exc:
                     logger.warning("Discarding malformed alert message: %s", exc)
                     return
             try:

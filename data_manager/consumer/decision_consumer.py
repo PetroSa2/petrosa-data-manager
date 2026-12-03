@@ -239,7 +239,7 @@ class DecisionConsumer:
             data,
             "persist_decision_event",
             span_kind=trace.SpanKind.CONSUMER,
-    ) as span:
+        ) as span:
             span.set_attribute("messaging.destination", subject)
 
             event = DecisionEvent.from_nats_message(data, subject=subject)
