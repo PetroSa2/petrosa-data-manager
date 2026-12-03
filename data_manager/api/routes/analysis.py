@@ -101,7 +101,7 @@ _PERFORMANCE_HISTORY_CACHE_TTL_SECONDS = float(
 )
 _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS = 1.0
 _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
-    os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
+    os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.1")
 )
 _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", "0.01")
@@ -2135,7 +2135,6 @@ async def compute_closed_rounds(
     overlay_inputs_partial = False
     overlay_inputs_missing = False
     live_read = None
-    historic_closed_entry_orders: set[str] = set()
     historic_closed_entry_orders: set[str] = set()
     mysql = getattr(db_manager, "mysql_adapter", None)
     global_read = not (own_query and mode == "off") and not overlay_cut

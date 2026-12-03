@@ -671,17 +671,20 @@ class LedgerRepository(BaseRepository):
         )
         if not snapshot:
             return {"as_of_ms": None, "rows": []}
+        as_of_ms = snapshot.get("as_of_ms")
+        if as_of_ms is None:
+            return {"as_of_ms": None, "rows": []}
         rows = (
             self._run(
                 "SELECT symbol, position_side, quantity FROM ledger_exchange_positions "
                 "WHERE as_of_ms=:as_of_ms",
-                {"as_of_ms": snapshot["as_of_ms"]},
+                {"as_of_ms": as_of_ms},
             )
             .mappings()
             .all()
         )
         return {
-            "as_of_ms": int(snapshot.get("as_of_ms") or 0),
+            "as_of_ms": int(as_of_ms),
             "rows": [dict(row) for row in rows],
         }
 
