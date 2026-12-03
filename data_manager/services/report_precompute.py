@@ -35,7 +35,8 @@ def record_report_stage(
     scope: str = "global",
 ) -> None:
     """Record one report pipeline stage."""
-    stage = f"{stage}:{scope}"
+    if scope != "global":
+        stage = f"{stage}:{scope}"
     report_stage_seconds.labels(report=report, stage=stage, source=source).observe(
         max(0.0, duration)
     )

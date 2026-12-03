@@ -355,7 +355,10 @@ async def get_calibration_confidence(
                 headers={"Retry-After": "15"},
             )
         return await compute_calibration_confidence(
-            api_module.db_manager, since=since, strategy_id=strategy_id
+            api_module.db_manager,
+            since=since,
+            strategy_id=strategy_id,
+            source="on_demand",
         )
     except HTTPException:
         raise
