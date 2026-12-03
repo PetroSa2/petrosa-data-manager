@@ -4,6 +4,7 @@ The caller puts the expected current values in ``filter``; ``set`` lands only
 if a document still matches them, atomically, in one ``findOneAndUpdate``.
 """
 
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -198,6 +199,14 @@ class TestAdapter:
         _coll(mongo_adapter).find_one_and_update.return_value = None
 
         assert await mongo_adapter.find_one_and_update("c", {"k": 1}, {"v": 2}) is None
+
+    @pytest.mark.asyncio
+    async def test_strategy_position_update_stamps_updated_at(self, mongo_adapter):
+        await mongo_adapter.find_one_and_update(
+            "strategy_positions", {"k": 1}, {"v": 2}
+        )
+        update = _coll(mongo_adapter).find_one_and_update.await_args.args[1]
+        assert isinstance(update["$set"]["_updated_at"], datetime)
 
     @pytest.mark.asyncio
     async def test_upsert_duplicate_key_is_a_cas_conflict(self, mongo_adapter):

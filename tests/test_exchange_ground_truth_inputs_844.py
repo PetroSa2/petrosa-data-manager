@@ -47,7 +47,7 @@ class _Mongo:
         self.db = {"strategy_positions": self}
 
     def find(self, query, projection):
-        assert projection["_id"] in (0, 1)
+        assert projection["_id"] == 0
         return self.cursor
 
 

@@ -43,7 +43,7 @@ MAX_JOURNAL_ROWS = 200_000
 JOURNAL_MARGIN = timedelta(days=1)
 _JOURNAL_EVENTS = ("placed", "filled", "position_closed")
 _POSITION_FIELDS = {
-    "_id": 1,
+    "_id": 0,
     "strategy_position_id": 1,
     "strategy_id": 1,
     "symbol": 1,
@@ -61,7 +61,6 @@ _POSITION_FIELDS = {
     "entry_price": 1,
     "stop_loss_price": 1,
     "close_reason": 1,
-    "_updated_at": 1,
 }
 
 
