@@ -241,6 +241,7 @@ class DataManagerApp:
                 await adapter.ensure_indexes(collection)
         for collection in (
             "positions",
+            "strategy_positions",
             "daily_pnl",
             "signals",
             "health_metrics",

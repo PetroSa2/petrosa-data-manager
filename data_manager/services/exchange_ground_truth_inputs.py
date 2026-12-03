@@ -112,7 +112,9 @@ def _window_prefilter(start: datetime, end: datetime) -> dict[str, Any]:
 
 
 async def read_position_rows(
-    mongodb: Any, start: datetime, end: datetime
+    mongodb: Any,
+    start: datetime,
+    end: datetime,
 ) -> list[dict[str, Any]]:
     """Strategy position rows with an entry or exit in ``[start, end]``.
 
@@ -121,9 +123,10 @@ async def read_position_rows(
     (petrosa-data-manager#911: only the window crosses the network, not the whole
     collection), and ``_in_window`` keeps the exact semantics on what comes back.
     """
+    query = _window_prefilter(start, end)
     cursor = (
         mongodb.db["strategy_positions"]
-        .find(_window_prefilter(start, end), _POSITION_FIELDS)
+        .find(query, _POSITION_FIELDS)
         .batch_size(POSITION_READ_BATCH_SIZE)
     )
     rows = await cursor.limit(MAX_POSITION_ROWS + 1).to_list(

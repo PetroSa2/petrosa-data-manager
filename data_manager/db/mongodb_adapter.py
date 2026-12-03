@@ -213,6 +213,8 @@ class MongoDBAdapter(BaseAdapter):
                     computed_at = doc.get("metadata", {}).get("computed_at")
                     if computed_at is not None:
                         doc["timestamp"] = computed_at
+                if collection == "strategy_positions":
+                    doc["_updated_at"] = datetime.now(UTC)
                 if "timestamp" in doc and isinstance(doc["timestamp"], str):
                     ts = doc["timestamp"]
                     try:
@@ -349,6 +351,8 @@ class MongoDBAdapter(BaseAdapter):
         try:
             coll = self.db[collection]
             update_data = self._prepare_for_bson(dict(data))
+            if collection == "strategy_positions":
+                update_data["_updated_at"] = datetime.now(UTC)
             result = await coll.update_many(filter_dict, {"$set": update_data})
             return int(result.modified_count)
         except PyMongoError as e:
@@ -376,6 +380,8 @@ class MongoDBAdapter(BaseAdapter):
         if not query:
             raise DatabaseError("upsert_one() refused: empty filter")
         set_data = self._prepare_for_bson(dict(data))
+        if collection == "strategy_positions":
+            set_data["_updated_at"] = datetime.now(UTC)
         update: dict[str, Any] = {"$set": set_data}
         if "created_at" not in set_data:
             update["$setOnInsert"] = {"created_at": datetime.now(UTC)}
@@ -417,9 +423,12 @@ class MongoDBAdapter(BaseAdapter):
         if not query:
             raise DatabaseError("find_one_and_update() refused: empty filter")
         try:
+            update_values = self._prepare_for_bson(dict(set_data))
+            if collection == "strategy_positions":
+                update_values["_updated_at"] = datetime.now(UTC)
             document = await self.db[collection].find_one_and_update(
                 query,
-                {"$set": self._prepare_for_bson(dict(set_data))},
+                {"$set": update_values},
                 upsert=upsert,
                 return_document=ReturnDocument.AFTER,
             )
@@ -862,6 +871,12 @@ class MongoDBAdapter(BaseAdapter):
                         ],
                         name="trading_state_mysql_pending",
                     ),
+                ]
+            elif collection == "strategy_positions":
+                indexes = [
+                    IndexModel([("timestamp", ASCENDING)]),
+                    IndexModel([("symbol", ASCENDING), ("timestamp", ASCENDING)]),
+                    IndexModel([("_updated_at", ASCENDING)], name="updated_at_asc"),
                 ]
             elif collection == "daily_pnl":
                 indexes = [

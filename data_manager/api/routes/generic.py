@@ -843,6 +843,8 @@ async def insert_records(
             # Add timestamp if not present
             if "timestamp" not in item:
                 item["timestamp"] = datetime.now(UTC)
+            if database == "mongodb" and collection == "strategy_positions":
+                item["_updated_at"] = datetime.now(UTC)
             # petrosa-data-manager companion to petrosa-bot-ta-analysis#267
             # (AC6): stamp an UNCONDITIONAL real BSON Date field for the
             # `signals` Mongo collection specifically. Callers (e.g. the TA
