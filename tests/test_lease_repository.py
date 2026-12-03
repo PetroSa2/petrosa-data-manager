@@ -61,7 +61,9 @@ async def test_renew_non_owner_returns_none_and_release_filters_owner():
     assert await repo.release("x", "pod-b") is True
     assert collection.update_one.call_args.args[0] == {"name": "x", "owner": "pod-b"}
     assert collection.update_one.call_args.args[1]["$set"]["owner"] is None
-    assert collection.update_one.call_args.args[1]["$set"]["expires_at"] <= datetime.now(UTC)
+    assert collection.update_one.call_args.args[1]["$set"][
+        "expires_at"
+    ] <= datetime.now(UTC)
 
 
 def test_collection_rejects_missing_isolated_database():
