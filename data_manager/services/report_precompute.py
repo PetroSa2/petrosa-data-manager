@@ -36,9 +36,9 @@ def record_report_stage(
 ) -> None:
     """Record one report pipeline stage."""
     stage = f"{stage}:{scope}"
-    report_stage_seconds.labels(
-        report=report, stage=stage, source=source
-    ).observe(max(0.0, duration))
+    report_stage_seconds.labels(report=report, stage=stage, source=source).observe(
+        max(0.0, duration)
+    )
 
 
 def cache_key(report: str, **params: Any) -> str:
