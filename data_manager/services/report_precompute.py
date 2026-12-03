@@ -27,12 +27,18 @@ report_stage_seconds = Histogram(
 
 
 def record_report_stage(
-    report: str, stage: str, duration: float, *, source: str = "on_demand"
+    report: str,
+    stage: str,
+    duration: float,
+    *,
+    source: str = "on_demand",
+    scope: str = "global",
 ) -> None:
     """Record one report pipeline stage."""
-    report_stage_seconds.labels(report=report, stage=stage, source=source).observe(
-        max(0.0, duration)
-    )
+    stage = f"{stage}:{scope}"
+    report_stage_seconds.labels(
+        report=report, stage=stage, source=source
+    ).observe(max(0.0, duration))
 
 
 def cache_key(report: str, **params: Any) -> str:

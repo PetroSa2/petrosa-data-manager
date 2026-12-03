@@ -2008,6 +2008,8 @@ async def compute_closed_rounds(
     """
     from data_manager.services.round_book import FILL_EVENT_TYPES, build_report
 
+    total_started = monotonic()
+    scope = "strategy" if strategy_id else "global"
     if not db_manager or not getattr(db_manager, "mongodb_adapter", None):
         raise HTTPException(status_code=503, detail="MongoDB is unavailable")
     mode = _round_overlay_mode()
@@ -2081,6 +2083,7 @@ async def compute_closed_rounds(
                     "mysql_fills_read",
                     monotonic() - mysql_started,
                     source=source,
+                    scope=scope,
                 )
         if rows is None:
             cursor = collection.find(query, projection=ROUND_BOOK_PROJECTION).sort(
@@ -2088,7 +2091,11 @@ async def compute_closed_rounds(
             )
             rows = await cursor.to_list(length=_ROUND_MAX_FILLS)
         record_report_stage(
-            "rounds", "read+decode", monotonic() - read_started, source=source
+            "rounds",
+            "read+decode",
+            monotonic() - read_started,
+            source=source,
+            scope=scope,
         )
         return rows
 
@@ -2156,6 +2163,7 @@ async def compute_closed_rounds(
                     "round_exchange_history",
                     monotonic() - history_started,
                     source=source,
+                    scope=scope,
                 )
         if overlay_possible:
             overlay_started = monotonic()
@@ -2178,6 +2186,7 @@ async def compute_closed_rounds(
                     "live_closed_entry_order_ids",
                     monotonic() - live_started,
                     source=source,
+                    scope=scope,
                 )
                 closed_entry_orders = (
                     historic_closed_entry_orders | live_closed_entry_orders
@@ -2198,12 +2207,14 @@ async def compute_closed_rounds(
                         "live_closed_entry_order_ids_total",
                         monotonic() - live_started,
                         source=source,
+                        scope=scope,
                     )
                 record_report_stage(
                     "rounds",
                     "round_overlay_snapshot",
                     monotonic() - overlay_started,
                     source=source,
+                    scope=scope,
                 )
     if overlay_possible and exchange is None:
         exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
@@ -2218,7 +2229,18 @@ async def compute_closed_rounds(
         exchange_history=exchange_history,
     )
     record_report_stage(
-        "rounds", "fifo_round_build", monotonic() - compute_started, source=source
+        "rounds",
+        "fifo_round_build",
+        monotonic() - compute_started,
+        source=source,
+        scope=scope,
+    )
+    record_report_stage(
+        "rounds",
+        "total",
+        monotonic() - total_started,
+        source=source,
+        scope=scope,
     )
     if overlay_inputs_partial:
         report["status"] = "partial"

@@ -87,7 +87,7 @@ def test_round_overlay_snapshot_without_timestamp_is_unavailable():
     from data_manager.db.repositories.ledger_repository import LedgerRepository
 
     repository = object.__new__(LedgerRepository)
-    repository._run = lambda *args, **kwargs: _Result([{}])
+    repository._run = lambda *args, **kwargs: _Result([{"as_of_ms": None}])
 
     assert repository.round_overlay_snapshot() == {"as_of_ms": None, "rows": []}
 
@@ -114,6 +114,10 @@ class FakeCollection:
 
     def find(self, query, projection=None):
         return _Cursor(self, query)
+
+
+def _fresh_snapshot():
+    return {"as_of_ms": int(NOW.timestamp() * 1000), "rows": []}
 
 
 def _manager(collection, mysql):
@@ -277,7 +281,7 @@ async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
             return {"cut_over_ms": None, "snapshots": []}
 
         def round_overlay_snapshot(self):
-            return {"as_of_ms": int(NOW.timestamp() * 1000), "rows": []}
+            return _fresh_snapshot()
 
         def closed_entry_order_ids(self):
             return set()
@@ -296,6 +300,38 @@ async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_missing_snapshot_is_reported_as_unavailable(monkeypatch):
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    collection = FakeCollection()
+
+    class MissingSnapshot:
+        def __init__(self, mysql, mongodb):
+            self.mysql = mysql
+            self.mongodb = mongodb
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return {"as_of_ms": None, "rows": []}
+
+        def closed_entry_order_ids(self):
+            return set()
+
+        async def live_closed_entry_order_ids(self):
+            return set()
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        MissingSnapshot,
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
+
+    assert report["orphan_overlay"] == "missing"
+
+
+@pytest.mark.asyncio
 async def test_live_store_runtime_error_disables_overlay(monkeypatch):
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     collection = FakeCollection()
@@ -309,7 +345,7 @@ async def test_live_store_runtime_error_disables_overlay(monkeypatch):
             return {"cut_over_ms": None, "snapshots": []}
 
         def round_overlay_snapshot(self):
-            return {"as_of_ms": 1, "rows": []}
+            return _fresh_snapshot()
 
         def closed_entry_order_ids(self):
             return set()
@@ -343,7 +379,7 @@ async def test_live_closed_order_timeout_keeps_historic_inputs(monkeypatch):
             return {"cut_over_ms": None, "snapshots": []}
 
         def round_overlay_snapshot(self):
-            return {"as_of_ms": 1, "rows": []}
+            return _fresh_snapshot()
 
         def closed_entry_order_ids(self):
             return {"o1"}
@@ -361,4 +397,4 @@ async def test_live_closed_order_timeout_keeps_historic_inputs(monkeypatch):
 
     assert report["orphan_overlay"] == "partial"
     assert report["status"] == "partial"
-    assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 0
+    assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 1
