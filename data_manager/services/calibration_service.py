@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any, cast
@@ -18,6 +18,7 @@ from data_manager.services.round_book import (
 )
 
 MAX_ROWS = 50_000
+UNCOPIED_LOOKBACK_SECONDS = 3 * 86400
 MYSQL_DECISION_BATCH_SIZE = 1_000
 #: The most decision ids looked up in MySQL history in one report; the ids of the newest closed rounds first.
 MAX_HISTORIC_DECISION_IDS = 5_000
@@ -226,17 +227,49 @@ async def get_calibration_records(
             )
 
             historic = mysql_adapter
-            if not is_historic_analytics_adapter(historic) and not callable(
-                getattr(historic, "query_range", None)
-            ):
-                raise CalibrationHistoryUnavailable("MySQL history adapter unavailable")
+            if not is_historic_analytics_adapter(historic):
+                if callable(getattr(historic, "query_range", None)):
+                    raise CalibrationHistoryUnavailable(
+                        "MySQL history adapter lacks find_paginated"
+                    )
+                execution_events_history_unavailable = False
+                raise LookupError("MySQL history adapter unavailable")
             execution_events, _ = await asyncio.to_thread(
                 read_execution_events,
                 historic,
                 strategy_id=strategy_id,
                 limit=MAX_ROWS,
             )
+            uncopied_since = datetime.now(UTC) - timedelta(seconds=UNCOPIED_LOOKBACK_SECONDS)
+            uncopied = await mongodb.find_filtered(
+                "execution_events",
+                filters={
+                    "event_type": {"$in": sorted(FILL_EVENT_TYPES)},
+                    "strategy_id": strategy_id,
+                    "timestamp": {
+                        "$gte": uncopied_since,
+                    },
+                    "mysql_copied_at": {"$exists": False},
+                },
+                limit=MAX_ROWS,
+                sort_order=1,
+            )
+            execution_events.extend(uncopied)
+            seen: set[str] = set()
+            unique_events = []
+            for row in execution_events:
+                key = str(row.get("event_key") or row.get("_id") or id(row))
+                if key not in seen:
+                    seen.add(key)
+                    unique_events.append(row)
+            execution_events = unique_events
+            execution_events.sort(
+                key=lambda row: row.get("timestamp") or row.get("fill_time") or ""
+            )
+            execution_events = execution_events[-MAX_ROWS:]
         except Exception as exc:
+            if strict_history:
+                raise CalibrationHistoryUnavailable(str(exc)) from exc
             logger.warning("calibration historic execution_events read failed: %s", exc)
             execution_events_history_unavailable = True
     if execution_events_history_unavailable or mysql_adapter is None:
@@ -264,7 +297,6 @@ async def get_calibration_records(
     # these collection IDs are not insertion-ordered and must not be used as a tiebreaker.
     # Read newest first so the cap keeps the newest rows, then back to oldest first: fills with an equal
     # ``fill_time`` (a close and a reopen in the same ms) must reach the round book in ingestion order.
-    execution_events = list(reversed(execution_events))
     decisions = list(reversed(decisions))
     exchange_history: dict[str, Any] | None = None
     if mysql_adapter is not None:

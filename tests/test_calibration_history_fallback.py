@@ -405,7 +405,8 @@ async def test_mysql_down_keeps_the_last_good_cache_and_caches_nothing_cold(serv
 @pytest.mark.asyncio
 async def test_a_decimal_confidence_from_mysql_is_a_bson_float_in_the_cache(served):
     mongo, manager, _precomputer = served
-    manager.mysql_adapter = SimpleNamespace(engine=_engine([_row("d1")]))
+    manager.mysql_adapter = _mysql(_fills("d1", T0))
+    manager.mysql_adapter.engine = _engine([_row("d1")])
     await _seed(mongo, _fills("d1", T0))
     report = await get_calibration_confidence()
     assert report["records"][0]["confidence"] == pytest.approx(0.71234)
