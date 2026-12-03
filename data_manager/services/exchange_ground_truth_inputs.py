@@ -90,11 +90,6 @@ def _in_window(row: dict[str, Any], start: datetime, end: datetime) -> bool:
 # an ISO string carries its own UTC offset (at most a day either way), and its text
 # form may differ from ours after the date ("T" or " ", fractions, "Z" or "+00:00").
 _PREFILTER_MARGIN = timedelta(days=2)
-_INCREMENTAL_MARGIN = timedelta(minutes=5)
-_POSITION_ROWS_CACHE: dict[str, dict[str, Any]] = {}
-_POSITION_ROWS_WATERMARK: datetime | None = None
-_POSITION_ROWS_LOCK = asyncio.Lock()
-_POSITION_ROWS_WIDE_END: datetime | None = None
 
 
 def _window_prefilter(start: datetime, end: datetime) -> dict[str, Any]:
@@ -121,10 +116,8 @@ async def read_position_rows(
     mongodb: Any,
     start: datetime,
     end: datetime,
-    *,
-    changed_since: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Read rows in the window, or rows changed since the supplied watermark.
+    """Strategy position rows with an entry or exit in ``[start, end]``.
 
     The stored times mix datetimes and ISO strings, and a typed range filter would
     silently miss one kind. So the query pre-filters on both kinds with a margin
@@ -132,19 +125,6 @@ async def read_position_rows(
     collection), and ``_in_window`` keeps the exact semantics on what comes back.
     """
     query = _window_prefilter(start, end)
-    if changed_since is not None:
-        changed_since -= _INCREMENTAL_MARGIN
-        query = {
-            "$and": [
-                query,
-                {
-                    "$or": [
-                        {"timestamp": {"$gte": changed_since}},
-                        {"_updated_at": {"$gte": changed_since}},
-                    ]
-                },
-            ]
-        }
     cursor = (
         mongodb.db["strategy_positions"]
         .find(query, _POSITION_FIELDS)
@@ -158,41 +138,6 @@ async def read_position_rows(
             f"strategy_positions read exceeded {MAX_POSITION_ROWS} rows"
         )
     return [row for row in rows if _in_window(row, start, end)]
-
-
-def _position_row_key(row: dict[str, Any]) -> str:
-    position_id = row.get("strategy_position_id")
-    if position_id is not None:
-        return f"strategy_position_id:{position_id}"
-    return f"mongo_id:{row['_id']}"
-
-
-async def _read_position_rows_incrementally(
-    mongodb: Any,
-    start: datetime,
-    end: datetime,
-) -> list[dict[str, Any]]:
-    global _POSITION_ROWS_WATERMARK, _POSITION_ROWS_WIDE_END
-    async with _POSITION_ROWS_LOCK:
-        read_at = datetime.now(UTC)
-        if (
-            not _POSITION_ROWS_CACHE
-            or _POSITION_ROWS_WIDE_END is None
-            or end > _POSITION_ROWS_WIDE_END
-        ):
-            rows = await read_position_rows(mongodb, start, end)
-            _POSITION_ROWS_CACHE.clear()
-            _POSITION_ROWS_CACHE.update({_position_row_key(row): row for row in rows})
-            _POSITION_ROWS_WIDE_END = end
-        else:
-            rows = await read_position_rows(mongodb, start, end)
-            current = {_position_row_key(row): row for row in rows}
-            _POSITION_ROWS_CACHE.clear()
-            _POSITION_ROWS_CACHE.update(current)
-        _POSITION_ROWS_WATERMARK = read_at
-        return [
-            row for row in _POSITION_ROWS_CACHE.values() if _in_window(row, start, end)
-        ]
 
 
 def read_order_journal(
@@ -270,7 +215,7 @@ async def compute_ground_truth(
     start = end - timedelta(days=window_days)
     client = client or ExchangeHistoryClient()
 
-    rows = await _read_position_rows_incrementally(mongodb, start, end)
+    rows = await read_position_rows(mongodb, start, end)
     order_strategy, _journal_exits, symbols, conflicts = await asyncio.to_thread(
         read_order_journal, mysql, start, end
     )
