@@ -239,6 +239,7 @@ async def test_compute_reads_incrementally_and_keeps_legacy_rows(monkeypatch) ->
     ]
     inputs._POSITION_ROWS_CACHE.clear()
     inputs._POSITION_ROWS_WATERMARK = None
+    inputs._POSITION_ROWS_WIDE_END = None
     monkeypatch.setattr(inputs, "build_ground_truth_v2", lambda *args: {"episodes": []})
     client = AsyncMock()
     client.fills.return_value = []
@@ -257,6 +258,7 @@ async def test_incremental_merge_keeps_missing_ids_and_newer_rows(monkeypatch) -
 
     inputs._POSITION_ROWS_CACHE.clear()
     inputs._POSITION_ROWS_WATERMARK = None
+    inputs._POSITION_ROWS_WIDE_END = None
     rows = [
         {"_id": "a", "entry_time": NOW - timedelta(days=1), "value": "old"},
         {"_id": "b", "entry_time": NOW - timedelta(days=1), "value": "b"},
@@ -278,6 +280,7 @@ async def test_incremental_cache_slides_with_moving_end(monkeypatch) -> None:
 
     inputs._POSITION_ROWS_CACHE.clear()
     inputs._POSITION_ROWS_WATERMARK = None
+    inputs._POSITION_ROWS_WIDE_END = None
     rows = [{"_id": "a", "entry_time": NOW - timedelta(minutes=1)}]
     mongo = _Mongo(rows)
     first = await inputs._read_position_rows_incrementally(mongo, START, NOW)

@@ -43,7 +43,7 @@ MAX_JOURNAL_ROWS = 200_000
 JOURNAL_MARGIN = timedelta(days=1)
 _JOURNAL_EVENTS = ("placed", "filled", "position_closed")
 _POSITION_FIELDS = {
-    "_id": 0,
+    "_id": 1,
     "strategy_position_id": 1,
     "strategy_id": 1,
     "symbol": 1,
@@ -94,6 +94,7 @@ _INCREMENTAL_MARGIN = timedelta(minutes=5)
 _POSITION_ROWS_CACHE: dict[str, dict[str, Any]] = {}
 _POSITION_ROWS_WATERMARK: datetime | None = None
 _POSITION_ROWS_LOCK = asyncio.Lock()
+_POSITION_ROWS_WIDE_END: datetime | None = None
 
 
 def _window_prefilter(start: datetime, end: datetime) -> dict[str, Any]:
@@ -171,12 +172,16 @@ async def _read_position_rows_incrementally(
     start: datetime,
     end: datetime,
 ) -> list[dict[str, Any]]:
-    global _POSITION_ROWS_WATERMARK
+    global _POSITION_ROWS_WATERMARK, _POSITION_ROWS_WIDE_END
     async with _POSITION_ROWS_LOCK:
         read_at = datetime.now(UTC)
-        if not _POSITION_ROWS_CACHE:
+        if not _POSITION_ROWS_CACHE or (
+            _POSITION_ROWS_WIDE_END is not None and end > _POSITION_ROWS_WIDE_END
+        ):
             rows = await read_position_rows(mongodb, start, end)
+            _POSITION_ROWS_CACHE.clear()
             _POSITION_ROWS_CACHE.update({_position_row_key(row): row for row in rows})
+            _POSITION_ROWS_WIDE_END = end
         else:
             changed_rows = await read_position_rows(
                 mongodb, start, end, changed_since=_POSITION_ROWS_WATERMARK
