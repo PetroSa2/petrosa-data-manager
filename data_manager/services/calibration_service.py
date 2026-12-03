@@ -240,7 +240,9 @@ async def get_calibration_records(
                 strategy_id=strategy_id,
                 limit=MAX_ROWS,
             )
-            uncopied_since = datetime.now(UTC) - timedelta(seconds=UNCOPIED_LOOKBACK_SECONDS)
+            uncopied_since = datetime.now(UTC) - timedelta(
+                seconds=UNCOPIED_LOOKBACK_SECONDS
+            )
             uncopied = await mongodb.find_filtered(
                 "execution_events",
                 filters={
@@ -283,6 +285,7 @@ async def get_calibration_records(
             limit=MAX_ROWS,
             sort_order=-1,
         )
+    execution_events = list(reversed(execution_events))
     decisions = await mongodb.find_filtered(
         "cio_decisions",
         filters={"strategy_id": strategy_id, "action": _executed_action_filter()},

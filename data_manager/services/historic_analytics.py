@@ -102,7 +102,7 @@ def read_execution_events(
                 **({"strategy_id": strategy_id} if strategy_id else {}),
                 "event_type": sorted(event_types),
             },
-            sort_list=[("timestamp", 1)],
+            sort_list=[("timestamp", -1)],
             limit=limit,
             columns=EXECUTION_EVENT_ANALYTICS_COLUMNS,
             include_total=False,
