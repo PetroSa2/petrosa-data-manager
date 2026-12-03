@@ -339,14 +339,14 @@ async def get_calibration_confidence(
     try:
         precomputer = getattr(api_module, "report_precomputer", None)
         if precomputer is not None and since is None and strategy_id is None:
-                cached = await precomputer.get_or_compute(
-                    "calibration",
-                    lambda: compute_calibration_confidence(
-                        api_module.db_manager,
-                        source="on_demand",
-                        strict_history=True,
-                    ),
-                )
+            cached = await precomputer.get_or_compute(
+                "calibration",
+                lambda: compute_calibration_confidence(
+                    api_module.db_manager,
+                    source="on_demand",
+                    strict_history=True,
+                ),
+            )
             if cached is not None:
                 return cached
             raise HTTPException(
