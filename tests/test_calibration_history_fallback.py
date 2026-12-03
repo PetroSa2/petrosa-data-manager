@@ -60,6 +60,14 @@ def _engine(rows: list[dict] | None = None):
     return engine
 
 
+def _mysql(rows: list[dict]):
+    class Adapter:
+        def find_paginated(self, *args, **kwargs):
+            return rows, None
+
+    return Adapter()
+
+
 def _row(decision_id, action="buy", confidence=Decimal("0.71234"), strategy="s1"):
     return {
         "decision_id": decision_id,
@@ -142,13 +150,56 @@ def test_the_executed_action_rule_is_one_set_and_case_insensitive():
 async def test_a_decision_only_in_mysql_gives_a_record_with_its_confidence():
     mongo = _mongo()
     await _seed(mongo, _fills("d-old", T0))
-    report = await calibration.get_calibration_records(
-        mongo, mysql_adapter=SimpleNamespace(engine=_engine([_row("d-old")]))
-    )
+    adapter = _mysql(_fills("d-old", T0))
+    adapter.engine = _engine([_row("d-old")])
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=adapter)
     assert [r["decision_id"] for r in report["records"]] == ["d-old"]
     assert report["records"][0]["confidence"] == Decimal("0.71234")
     assert report["skipped"] == 0
     assert "history_unavailable" not in report
+
+
+@pytest.mark.asyncio
+async def test_fills_use_the_bounded_mysql_reader_with_strategy_filter(monkeypatch):
+    mongo = _mongo()
+    await _seed(mongo, _fills("d1", T0), [_mongo_decision("d1")])
+    calls = []
+
+    def read_events(mysql, **kwargs):
+        calls.append((mysql, kwargs))
+        return _fills("d1", T0), "2026-10-01T00:05:00+00:00"
+
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", read_events
+    )
+    mysql = _mysql(_fills("d1", T0))
+    report = await calibration.get_calibration_records(
+        mongo, strategy_id="s1", mysql_adapter=mysql
+    )
+
+    assert len(report["records"]) == 1
+    assert calls == [(mysql, {"strategy_id": "s1", "limit": calibration.MAX_ROWS})]
+
+
+@pytest.mark.asyncio
+async def test_mysql_fill_read_falls_back_to_mongo_and_marks_history_unavailable(
+    monkeypatch,
+):
+    mongo = _mongo()
+    await _seed(mongo, _fills("d1", T0), [_mongo_decision("d1")])
+
+    def read_events(*args, **kwargs):
+        raise RuntimeError("historic unavailable")
+
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", read_events
+    )
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=_mysql(_fills("d1", T0))
+    )
+
+    assert len(report["records"]) == 1
+    assert report["history_unavailable"] is True
 
 
 @pytest.mark.asyncio

@@ -214,17 +214,42 @@ async def get_calibration_records(
     ``CalibrationHistoryUnavailable``, so a last good cache row is kept and nothing is cached; otherwise the
     report is returned with ``history_unavailable: true``.
     """
-    filters = {
-        "event_type": {"$in": sorted(FILL_EVENT_TYPES)},
-        "strategy_id": strategy_id,
-    }
     read_started = monotonic()
-    execution_events = await mongodb.find_filtered(
-        "execution_events",
-        filters=filters,
-        limit=MAX_ROWS,
-        sort_order=-1,
-    )
+    execution_events: list[dict[str, Any]] = []
+    history_unavailable = False
+    execution_events_history_unavailable = False
+    if mysql_adapter is not None:
+        try:
+            from data_manager.services.historic_analytics import (
+                is_historic_analytics_adapter,
+                read_execution_events,
+            )
+
+            historic = mysql_adapter
+            if not is_historic_analytics_adapter(historic) and not callable(
+                getattr(historic, "query_range", None)
+            ):
+                raise CalibrationHistoryUnavailable("MySQL history adapter unavailable")
+            execution_events, _ = await asyncio.to_thread(
+                read_execution_events,
+                historic,
+                strategy_id=strategy_id,
+                limit=MAX_ROWS,
+            )
+        except Exception as exc:
+            logger.warning("calibration historic execution_events read failed: %s", exc)
+            execution_events_history_unavailable = True
+    if execution_events_history_unavailable or mysql_adapter is None:
+        filters = {
+            "event_type": {"$in": sorted(FILL_EVENT_TYPES)},
+            "strategy_id": strategy_id,
+        }
+        execution_events = await mongodb.find_filtered(
+            "execution_events",
+            filters=filters,
+            limit=MAX_ROWS,
+            sort_order=-1,
+        )
     decisions = await mongodb.find_filtered(
         "cio_decisions",
         filters={"strategy_id": strategy_id, "action": _executed_action_filter()},
@@ -269,7 +294,6 @@ async def get_calibration_records(
     history_lookup_capped_ids = all_missing_entry_ids - wanted
     historic_decisions: list[dict[str, Any]] = []
     history_checked = True
-    history_unavailable = False
     if wanted:
         engine = getattr(mysql_adapter, "engine", None)
         try:
@@ -299,7 +323,7 @@ async def get_calibration_records(
         history_lookup_capped_ids=history_lookup_capped_ids,
         closed_rounds=closed_rounds,
     )
-    if history_unavailable:
+    if history_unavailable or execution_events_history_unavailable:
         report["history_unavailable"] = True
     record_report_stage(
         "calibration", "compute", monotonic() - compute_started, source=source
