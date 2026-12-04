@@ -904,3 +904,54 @@ async def test_read_execution_events_returns_oldest_first_and_keeps_net_r_and_fi
         mongo, mysql_adapter=sqlite_mysql
     )
     assert [r["decision_id"] for r in report["records"]] == ["d0", "d1", "d2"]
+
+
+@pytest.mark.asyncio
+async def test_the_uncopied_tail_is_sorted_into_time_order_before_the_cap(
+    sqlite_mysql, monkeypatch
+):
+    mongo = _tz_aware_mongo()
+    monkeypatch.setattr(calibration, "MAX_ROWS", 4)
+    _sqlite_execution_events(
+        sqlite_mysql, _fills("d1", _recent(10)) + _fills("d2", _recent(30))
+    )
+    await mongo.db["execution_events"].insert_many(_fills("d0", _recent(-30)))
+
+    report = await _ids(mongo, sqlite_mysql, ["d0", "d1", "d2"])
+
+    assert [r["decision_id"] for r in report["records"]] == ["d1", "d2"]
+
+
+@pytest.mark.asyncio
+async def test_an_uncopied_fill_older_than_the_lookback_is_not_added(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    _sqlite_execution_events(sqlite_mysql, _fills("d1", T0))
+    old = _recent() - timedelta(seconds=calibration.UNCOPIED_LOOKBACK_SECONDS + 3600)
+    await mongo.db["execution_events"].insert_many(_fills("d2", old))
+
+    report = await _ids(mongo, sqlite_mysql, ["d1", "d2"])
+
+    assert [r["decision_id"] for r in report["records"]] == ["d1"]
+
+
+@pytest.mark.asyncio
+async def test_the_mongo_fallback_is_chronological_for_a_same_ms_close_then_reopen(
+    monkeypatch,
+):
+    mongo = _tz_aware_mongo()
+    first = _fills("d1", T0)
+    second = _fills("d2", T0 + timedelta(minutes=5))
+    first[1]["fill_time"] = second[0]["fill_time"] = T0 + timedelta(minutes=5)
+    first[1]["timestamp"] = T0 + timedelta(minutes=5)
+    second[0]["timestamp"] = T0 + timedelta(minutes=5, milliseconds=1)
+    await _seed(mongo, first + second, [_mongo_decision("d1"), _mongo_decision("d2")])
+
+    def read_events(*args, **kwargs):
+        raise RuntimeError("historic unavailable")
+
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", read_events
+    )
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=_mysql([]))
+
+    assert [r["decision_id"] for r in report["records"]] == ["d1", "d2"]
