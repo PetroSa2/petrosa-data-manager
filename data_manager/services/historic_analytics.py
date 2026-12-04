@@ -22,9 +22,6 @@ EXECUTION_EVENT_ANALYTICS_COLUMNS = (
     "price",
     "fill_price",
     "fill_time",
-    "fee",
-    "fee_asset",
-    "pnl",
     "reason",
     "payload",
 )
@@ -54,15 +51,6 @@ def _as_datetime(value: Any) -> datetime | None:
             return None
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
     return None
-
-
-def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
-    normalized = dict(row)
-    for field in ("timestamp", "fill_time", "received_at"):
-        value = _as_datetime(normalized.get(field))
-        if value is not None:
-            normalized[field] = value
-    return normalized
 
 
 def _watermark(rows: list[dict[str, Any]]) -> str | None:
@@ -102,12 +90,6 @@ def read_execution_events(
     limit: int = MAX_ANALYTICS_ROWS,
     event_types: set[str] = FILL_EVENT_TYPES,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Read fill events; the rows are always returned oldest first.
-
-    Without a window the query takes the newest ``limit`` rows (timestamp descending) so a cap drops the
-    oldest history, then the rows are reversed to chronological order, the order this function returned
-    before the cap change. Rows with equal timestamps have no defined relative order.
-    """
     if start is not None and end is not None:
         rows = mysql.query_range("execution_events", start, end, limit=limit)
     else:
@@ -117,14 +99,13 @@ def read_execution_events(
                 **({"strategy_id": strategy_id} if strategy_id else {}),
                 "event_type": sorted(event_types),
             },
-            sort_list=[("timestamp", -1)],
+            sort_list=[("timestamp", 1)],
             limit=limit,
             columns=EXECUTION_EVENT_ANALYTICS_COLUMNS,
             include_total=False,
         )
-        rows = list(reversed(rows))
     selected = _filter_events(
-        [_normalize_row(row) for row in rows],
+        rows,
         start=start,
         end=end,
         strategy_id=strategy_id,

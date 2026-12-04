@@ -383,12 +383,12 @@ async def test_fills_use_the_bounded_mysql_reader_with_strategy_filter(monkeypat
     await _seed(mongo, _fills("d1", T0), [_mongo_decision("d1")])
     calls = []
 
-    def read_events(mysql, **kwargs):
-        calls.append((mysql, kwargs))
-        return _fills("d1", T0), "2026-10-01T00:05:00+00:00"
+    def read_events(mysql, strategy_id):
+        calls.append((mysql, strategy_id))
+        return _fills("d1", T0)
 
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", read_events
+        "data_manager.services.calibration_service._read_calibration_fills", read_events
     )
     mysql = _mysql(_fills("d1", T0))
     report = await calibration.get_calibration_records(
@@ -396,7 +396,7 @@ async def test_fills_use_the_bounded_mysql_reader_with_strategy_filter(monkeypat
     )
 
     assert len(report["records"]) == 1
-    assert calls == [(mysql, {"strategy_id": "s1", "limit": calibration.MAX_ROWS})]
+    assert calls == [(mysql, "s1")]
 
 
 @pytest.mark.asyncio
@@ -564,7 +564,7 @@ async def test_mysql_fill_read_falls_back_to_mongo_and_marks_history_unavailable
         raise RuntimeError("historic unavailable")
 
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", read_events
+        "data_manager.services.calibration_service._read_calibration_fills", read_events
     )
     report = await calibration.get_calibration_records(
         mongo, mysql_adapter=_mysql(_fills("d1", T0))
@@ -861,7 +861,7 @@ async def test_a_failing_fill_read_raises_for_a_strict_caller_with_a_working_eng
         raise RuntimeError("historic unavailable")
 
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", read_events
+        "data_manager.services.calibration_service._read_calibration_fills", read_events
     )
     with pytest.raises(calibration.CalibrationHistoryUnavailable):
         await calibration.get_calibration_records(
@@ -870,26 +870,36 @@ async def test_a_failing_fill_read_raises_for_a_strict_caller_with_a_working_eng
 
 
 @pytest.mark.asyncio
-async def test_read_execution_events_returns_oldest_first_and_keeps_net_r_and_figures(
-    sqlite_mysql,
-):
-    """The reader queries newest first for the cap but returns oldest first, as main did."""
+async def test_shared_reader_and_its_consumers_are_unchanged_from_main(sqlite_mysql):
+    """The shared reader keeps main's columns, order and cap: fees stay unread (0, every fill unknown)."""
     import data_manager.api.routes.strategy_net_r as net_r
-    from data_manager.services.historic_analytics import read_execution_events
+    from data_manager.services import historic_analytics as ha
+    from data_manager.services.round_book import replay_book
+    from data_manager.services.strategy_net_r import score_rounds, strategy_net_r
 
+    assert not {"fee", "fee_asset", "pnl"} & set(ha.EXECUTION_EVENT_ANALYTICS_COLUMNS)
     fills = []
     for index in (2, 0, 1):
         fills.extend(_fills(f"d{index}", T0 + timedelta(hours=index)))
+    for row in fills:
+        row["fee"], row["fee_asset"] = Decimal("0.05"), "USDT"
     _sqlite_execution_events(sqlite_mysql, fills)
     expected = sorted(fills, key=lambda row: row["timestamp"])
 
-    rows, _ = read_execution_events(sqlite_mysql, strategy_id="s1")
+    rows, _ = ha.read_execution_events(sqlite_mysql, strategy_id="s1")
     assert [row["order_id"] for row in rows] == [row["order_id"] for row in expected]
-
-    capped, _ = read_execution_events(sqlite_mysql, strategy_id="s1", limit=4)
+    assert all("fee" not in row for row in rows)
+    capped, _ = ha.read_execution_events(sqlite_mysql, strategy_id="s1", limit=4)
     assert [row["order_id"] for row in capped] == [
-        row["order_id"] for row in expected[-4:]
+        row["order_id"] for row in expected[:4]
     ]
+
+    book = replay_book(rows)
+    scored = score_rounds(book.closed)
+    figures = strategy_net_r(scored)["strategies"]["s1"]
+    assert figures["closed_rounds"] == 3
+    assert figures["fee_unknown_fills"] == len(rows) == 6
+    assert sum(r.fees for r in scored) == 0
 
     net_r._reset_fill_cache()
     await net_r._refresh_fills(sqlite_mysql)
@@ -898,12 +908,58 @@ async def test_read_execution_events_returns_oldest_first_and_keeps_net_r_and_fi
     ]
     net_r._reset_fill_cache()
 
-    mongo = _tz_aware_mongo()
-    await _seed(mongo, [], [_mongo_decision(f"d{i}") for i in range(3)])
-    report = await calibration.get_calibration_records(
-        mongo, mysql_adapter=sqlite_mysql
+
+@pytest.mark.asyncio
+async def test_the_local_reader_reads_fee_columns_newest_first_and_reverses(
+    sqlite_mysql,
+):
+    fills = []
+    for index in (2, 0, 1):
+        fills.extend(_fills(f"d{index}", T0 + timedelta(hours=index)))
+    for row in fills:
+        row["fee"], row["fee_asset"] = Decimal("0.05"), "USDT"
+    _sqlite_execution_events(sqlite_mysql, fills)
+    calls = []
+    real = sqlite_mysql.find_paginated
+    sqlite_mysql.find_paginated = lambda *a, **k: (calls.append(k), real(*a, **k))[1]
+
+    rows = calibration._read_calibration_fills(sqlite_mysql, "s1")
+
+    assert calls[0]["sort_list"] == [("timestamp", -1)]
+    assert calls[0]["limit"] == calibration.MAX_ROWS
+    assert {"fee", "fee_asset", "pnl"} <= set(calls[0]["columns"])
+    assert [row["order_id"] for row in rows] == [
+        row["order_id"] for row in sorted(fills, key=lambda r: r["timestamp"])
+    ]
+    assert all(row["timestamp"].tzinfo for row in rows)
+    assert rows[0]["fee"] == Decimal("0.05")
+
+
+@pytest.mark.asyncio
+async def test_the_fills_are_sorted_once_not_inside_the_dedupe_loop(
+    sqlite_mysql, monkeypatch
+):
+    class Row(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            if key == "timestamp":
+                Row.reads += 1
+            return super().get(key, default)
+
+    fills = []
+    for index in range(20):
+        fills.extend(_fills(f"d{index}", T0 + timedelta(hours=index)))
+    monkeypatch.setattr(
+        calibration,
+        "_read_calibration_fills",
+        lambda *args: [Row(row) for row in fills],
     )
-    assert [r["decision_id"] for r in report["records"]] == ["d0", "d1", "d2"]
+    await calibration.get_calibration_records(
+        _tz_aware_mongo(), strategy_id="s1", mysql_adapter=sqlite_mysql
+    )
+
+    assert Row.reads < 5 * len(fills)
 
 
 @pytest.mark.asyncio
@@ -950,7 +1006,7 @@ async def test_the_mongo_fallback_is_chronological_for_a_same_ms_close_then_reop
         raise RuntimeError("historic unavailable")
 
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", read_events
+        "data_manager.services.calibration_service._read_calibration_fills", read_events
     )
     report = await calibration.get_calibration_records(mongo, mysql_adapter=_mysql([]))
 

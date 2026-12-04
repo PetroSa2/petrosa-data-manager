@@ -78,9 +78,6 @@ def test_historic_read_helpers_normalize_inputs_and_use_bounded_pages():
         "price",
         "fill_price",
         "fill_time",
-        "fee",
-        "fee_asset",
-        "pnl",
         "reason",
         "payload",
     )
@@ -103,23 +100,6 @@ def test_historic_event_reader_rejects_rows_outside_window_and_strategy():
 
     assert len(rows) == 1
     assert rows[0]["strategy_id"] == "s1"
-
-
-def test_historic_event_reader_keeps_newest_rows_and_fee_fields():
-    mysql = MySQLFake(
-        [
-            {
-                "event_type": "filled",
-                "timestamp": datetime(2026, 10, 1, tzinfo=UTC),
-                "fee": 0.05,
-                "fee_asset": "USDT",
-                "pnl": 9.9,
-            }
-        ]
-    )
-    rows, _ = read_execution_events(mysql)
-    assert rows[0]["fee"] == 0.05
-    assert mysql.calls[-1][1]["sort_list"] == [("timestamp", -1)]
 
 
 def test_strategy_performance_builds_explicit_zero_sample_for_active_strategy():

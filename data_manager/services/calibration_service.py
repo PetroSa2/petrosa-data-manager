@@ -198,6 +198,40 @@ def _bounded_missing_ids(
     return set(wanted)
 
 
+def _read_calibration_fills(
+    mysql: Any, strategy_id: str | None
+) -> list[dict[str, Any]]:
+    """Read the newest ``MAX_ROWS`` fills with their fee fields, oldest first.
+
+    Local to calibration on purpose: the shared ``read_execution_events`` (and its columns) is unchanged.
+    """
+    from data_manager.services.historic_analytics import (
+        EXECUTION_EVENT_ANALYTICS_COLUMNS,
+        _as_datetime,
+    )
+
+    rows, _ = mysql.find_paginated(
+        "execution_events",
+        filter_dict={
+            **({"strategy_id": strategy_id} if strategy_id else {}),
+            "event_type": sorted(FILL_EVENT_TYPES),
+        },
+        sort_list=[("timestamp", -1)],
+        limit=MAX_ROWS,
+        columns=(*EXECUTION_EVENT_ANALYTICS_COLUMNS, "fee", "fee_asset", "pnl"),
+        include_total=False,
+    )
+    fills = []
+    for row in reversed(rows):
+        fill = dict(row)
+        for field in ("timestamp", "fill_time", "received_at"):
+            value = _as_datetime(fill.get(field))
+            if value is not None:
+                fill[field] = value
+        fills.append(fill)
+    return fills
+
+
 async def get_calibration_records(
     mongodb: Any,
     *,
@@ -223,7 +257,6 @@ async def get_calibration_records(
         try:
             from data_manager.services.historic_analytics import (
                 is_historic_analytics_adapter,
-                read_execution_events,
             )
 
             historic = mysql_adapter
@@ -234,11 +267,8 @@ async def get_calibration_records(
                     )
                 execution_events_history_unavailable = False
                 raise LookupError("MySQL history adapter unavailable")
-            execution_events, _ = await asyncio.to_thread(
-                read_execution_events,
-                historic,
-                strategy_id=strategy_id,
-                limit=MAX_ROWS,
+            execution_events = await asyncio.to_thread(
+                _read_calibration_fills, historic, strategy_id
             )
             uncopied_since = datetime.now(UTC) - timedelta(
                 seconds=UNCOPIED_LOOKBACK_SECONDS
