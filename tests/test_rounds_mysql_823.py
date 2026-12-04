@@ -353,7 +353,9 @@ async def test_missing_snapshot_is_reported_as_unavailable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_store_runtime_error_disables_overlay(monkeypatch):
+async def test_live_store_runtime_error_is_partial_with_the_overlay_left_off(
+    monkeypatch,
+):
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     collection = FakeCollection()
 
@@ -383,11 +385,13 @@ async def test_live_store_runtime_error_disables_overlay(monkeypatch):
 
     assert report["orphan_overlay"] == "partial"
     assert report["status"] == "partial"
-    assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 0
+    assert report["strategies"]["order_flow_imbalance"].get("orphaned_lots", 0) == 0
 
 
 @pytest.mark.asyncio
-async def test_live_closed_order_timeout_keeps_historic_inputs(monkeypatch):
+async def test_live_closed_order_timeout_is_partial_with_the_overlay_left_off(
+    monkeypatch,
+):
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     collection = FakeCollection()
 
@@ -418,4 +422,100 @@ async def test_live_closed_order_timeout_keeps_historic_inputs(monkeypatch):
 
     assert report["orphan_overlay"] == "partial"
     assert report["status"] == "partial"
+    assert report["strategies"]["order_flow_imbalance"].get("orphaned_lots", 0) == 0
+
+
+def _repo_with_live(live, closed=frozenset()):
+    class Repo:
+        def __init__(self, mysql, mongodb):
+            pass
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return _fresh_snapshot()
+
+        def closed_entry_order_ids(self):
+            return set(closed)
+
+        live_closed_entry_order_ids = live
+
+    return Repo
+
+
+@pytest.mark.asyncio
+async def test_default_live_budget_waits_for_a_normal_read(monkeypatch):
+    """The default budget is far above 10 ms: a 50 ms live read is used, not timed out."""
+
+    async def live(self):
+        await asyncio.sleep(0.05)
+        return {"o1"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_with_live(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["orphan_overlay"] == "enabled"
     assert report["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_historic_read_cancels_the_live_task(monkeypatch):
+    started = asyncio.Event()
+    cancelled = []
+
+    async def live(self):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    Repo = _repo_with_live(live)
+
+    def broken(self):
+        raise RuntimeError("mysql down")
+
+    Repo.closed_entry_order_ids = broken
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", Repo
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    await asyncio.sleep(0)
+
+    assert report["orphan_overlay"] == "missing"
+    assert cancelled == [True]
+
+
+@pytest.mark.asyncio
+async def test_fills_read_timeout_still_records_the_total_stage(monkeypatch):
+    stages = []
+    monkeypatch.setattr(
+        analysis,
+        "record_report_stage",
+        lambda *args, **kwargs: stages.append((args[1], kwargs["scope"])),
+    )
+
+    class TimeoutCollection:
+        def find(self, query, projection=None):
+            raise NetworkTimeout("read timed out")
+
+    collection = TimeoutCollection()
+    report = await analysis.compute_closed_rounds(
+        _manager(collection, None), "order_flow_imbalance", 30
+    )
+
+    assert report["status"] == "partial"
+    assert ("total", "strategy") in stages

@@ -1877,13 +1877,15 @@ async def test_an_entry_closed_nowhere_is_still_an_orphan(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_live_store_disables_the_overlay_instead_of_reading_nothing_as_open(
+async def test_an_unreadable_live_store_leaves_the_overlay_off_instead_of_false_orphans(
     monkeypatch,
 ):
     from data_manager.api.routes.analysis import get_closed_rounds
 
+    # The entry is closed ONLY in the live store, the live read fails and the exchange is flat: the lot must not be
+    # classified as orphaned (the overlay is skipped, the report is partial).
     api_module, _, _ = _overlay_route_case(
-        monkeypatch, historic=["entry"], live=RuntimeError("mongo down")
+        monkeypatch, historic=[], live=RuntimeError("mongo down")
     )
     try:
         report = await get_closed_rounds(strategy_id=None, window_days=30.0)
