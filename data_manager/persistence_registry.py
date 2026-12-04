@@ -124,7 +124,10 @@ REGISTRY: dict[str, PersistenceSpec] = {
         reason="per-row MySQL copy version counters for trading state; must outlive "
         "the rows they version, so the TTL index never trips"
     ),
-    "service_leases": transient_only(reason="coordination lease API; safe to recreate"),
+    "service_leases": transient_only(
+        reason="coordination lease API; fencing tokens survive release but reset after "
+        "expires_at is removed by the 3600-second TTL index"
+    ),
     "config_rate_limits": transient_only(
         reason="bounded sliding-window rate-limit cache"
     ),
