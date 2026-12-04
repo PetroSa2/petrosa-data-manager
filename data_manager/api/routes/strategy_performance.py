@@ -17,11 +17,14 @@ from data_manager.services.strategy_performance import build_strategy_performanc
 from data_manager.services.strategy_stats_exchange import strategy_pnl_report
 from data_manager.services.strategy_stats_snapshot_store import (
     StrategyStatsSnapshotStore,
+    is_stale,
 )
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 _SNAPSHOT_READ_TIMEOUT_SECONDS = 1.0
+# Last snapshot read OK, served when a read times out (live: ~4% of reads, 503). shortcut: per-process, one entry.
+_last_snapshot: dict[str, Any] | None = None
 
 
 @router.get("/strategy/performance")
@@ -38,15 +41,19 @@ async def get_strategy_performance(
         == strategy_stats_source.GROUND_TRUTH
     ):
         adapter = getattr(api_module.db_manager, "mongodb_adapter", None)
+        global _last_snapshot
         snapshot = None
         if adapter is not None:
             try:
                 async with asyncio.timeout(_SNAPSHOT_READ_TIMEOUT_SECONDS):
                     snapshot = await StrategyStatsSnapshotStore(adapter).latest()
+                _last_snapshot = snapshot or _last_snapshot
             except Exception as exc:
                 logger.warning(
                     "strategy pnl snapshot read failed: %s", type(exc).__name__
                 )
+                if _last_snapshot is not None and not is_stale(_last_snapshot):
+                    snapshot = _last_snapshot
         if snapshot is None:
             raise HTTPException(
                 status_code=503, detail="exchange-truth strategy snapshot unavailable"
