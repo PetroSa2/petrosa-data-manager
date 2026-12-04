@@ -5,6 +5,8 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import data_manager.api.app as api_module
@@ -164,3 +166,75 @@ def test_strategy_performance_serves_last_snapshot_when_read_times_out(monkeypat
     finally:
         api_module.db_manager = None
     assert second["source"] == first["source"] == "data-manager-exchange-ground-truth"
+
+
+def test_strategy_performance_stale_last_snapshot_returns_503(monkeypatch):
+    stale = {
+        "computed_at": datetime(2020, 1, 1, tzinfo=UTC),
+        "strategies": {},
+        "reconciliation": {"gap": 0.0},
+    }
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    monkeypatch.setattr(strategy_performance, "_last_snapshot", stale)
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    window = (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
+    try:
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(strategy_performance.get_strategy_performance(*window))
+    finally:
+        api_module.db_manager = None
+    assert exc.value.status_code == 503
+
+
+def test_strategy_performance_read_failure_without_cache_returns_503(monkeypatch):
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    monkeypatch.setattr(strategy_performance, "_last_snapshot", None)
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    window = (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
+    try:
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(strategy_performance.get_strategy_performance(*window))
+    finally:
+        api_module.db_manager = None
+    assert exc.value.status_code == 503
+
+
+def test_strategy_performance_successful_read_updates_cache(monkeypatch):
+    snapshot = {
+        "computed_at": datetime.now(UTC),
+        "strategies": {},
+        "reconciliation": {"gap": 0.0},
+    }
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    monkeypatch.setattr(strategy_performance, "_last_snapshot", None)
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    try:
+        asyncio.run(
+            strategy_performance.get_strategy_performance(
+                datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC)
+            )
+        )
+    finally:
+        api_module.db_manager = None
+    assert strategy_performance._last_snapshot is snapshot
