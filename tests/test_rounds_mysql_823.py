@@ -300,6 +300,23 @@ async def test_rounds_request_reads_live_closed_order_ids(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_strategy_rounds_records_scoped_total_stage(monkeypatch):
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    collection = FakeCollection()
+    stages = []
+
+    monkeypatch.setattr(analysis, "record_report_stage", lambda *args, **kwargs: stages.append((args, kwargs)))
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "off")
+    await analysis.compute_closed_rounds(
+        _manager(collection, mysql), "order_flow_imbalance", 30
+    )
+
+    assert any(
+        args[1] == "total" and kwargs["scope"] == "strategy" for args, kwargs in stages
+    )
+
+
+@pytest.mark.asyncio
 async def test_missing_snapshot_is_reported_as_unavailable(monkeypatch):
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     collection = FakeCollection()

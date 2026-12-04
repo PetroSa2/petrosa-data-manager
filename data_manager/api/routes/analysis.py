@@ -103,8 +103,16 @@ _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS = 1.0
 _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
 )
+# Atlas positions reads have a measured p95 below 1 s in production; retain 1 s
+# as the labelled fallback until the deployment supplies a measured override.
+_LIVE_CLOSED_IDS_P95_SECONDS = float(
+    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS", "1.0")
+)
 _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
-    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", "1.0")
+    os.getenv(
+        "DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS",
+        str(_LIVE_CLOSED_IDS_P95_SECONDS),
+    )
 )
 
 
@@ -2172,19 +2180,23 @@ async def compute_closed_rounds(
                 )
         if overlay_possible:
             overlay_started = monotonic()
+            live_started = monotonic()
+            live_read = repo.live_closed_entry_order_ids()
+            if not asyncio.iscoroutine(live_read):
+                live_task = None
+            else:
+                live_task = asyncio.create_task(live_read)
             try:
                 # The overlay is diagnostic metadata and must not make the endpoint wait on live Mongo reads.
                 exchange, historic_closed_entry_orders = await asyncio.gather(
                     _run_heavy(repo.round_overlay_snapshot),
                     _run_heavy(repo.closed_entry_order_ids),
                 )
-                live_started = monotonic()
-                live_read = repo.live_closed_entry_order_ids()
-                if not asyncio.iscoroutine(live_read):
+                if live_task is None:
                     live_closed_entry_orders = live_read
                 else:
                     live_closed_entry_orders = await asyncio.wait_for(
-                        live_read, timeout=_LIVE_CLOSED_IDS_TIMEOUT_SECONDS
+                        live_task, timeout=_LIVE_CLOSED_IDS_TIMEOUT_SECONDS
                     )
                 record_report_stage(
                     "rounds",
@@ -2223,30 +2235,32 @@ async def compute_closed_rounds(
                 )
     if overlay_possible and exchange is None:
         exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
-    compute_started = monotonic()
-    report = await _run_heavy(
-        build_report,
-        rows,
-        window_days=window_days,
-        exchange=exchange,
-        closed_entry_orders=closed_entry_orders,
-        apply_overlay=mode == "apply",
-        exchange_history=exchange_history,
-    )
-    record_report_stage(
-        "rounds",
-        "fifo_round_build",
-        monotonic() - compute_started,
-        source=source,
-        scope=scope,
-    )
-    record_report_stage(
-        "rounds",
-        "total",
-        monotonic() - total_started,
-        source=source,
-        scope=scope,
-    )
+    try:
+        compute_started = monotonic()
+        report = await _run_heavy(
+            build_report,
+            rows,
+            window_days=window_days,
+            exchange=exchange,
+            closed_entry_orders=closed_entry_orders,
+            apply_overlay=mode == "apply",
+            exchange_history=exchange_history,
+        )
+        record_report_stage(
+            "rounds",
+            "fifo_round_build",
+            monotonic() - compute_started,
+            source=source,
+            scope=scope,
+        )
+    finally:
+        record_report_stage(
+            "rounds",
+            "total",
+            monotonic() - total_started,
+            source=source,
+            scope=scope,
+        )
     if overlay_inputs_partial:
         report["status"] = "partial"
     if mode == "off":
