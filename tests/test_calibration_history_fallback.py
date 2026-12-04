@@ -470,6 +470,89 @@ async def test_sqlite_history_normalizes_tz_aware_merge(sqlite_mysql):
     assert "history_unavailable" not in report
 
 
+def _recent(minutes=0):
+    return datetime.now(UTC).replace(microsecond=0) - timedelta(
+        hours=1, minutes=-minutes
+    )
+
+
+async def _ids(mongo, sqlite_mysql, decision_ids):
+    await _seed(mongo, [], [_mongo_decision(d) for d in decision_ids])
+    return await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+
+
+@pytest.mark.asyncio
+async def test_a_fill_only_in_mongo_and_uncopied_joins_mysql_history(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    _sqlite_execution_events(sqlite_mysql, _fills("d1", T0))
+    await mongo.db["execution_events"].insert_many(_fills("d2", _recent()))
+
+    report = await _ids(mongo, sqlite_mysql, ["d1", "d2"])
+
+    assert "history_unavailable" not in report
+    assert [r["decision_id"] for r in report["records"]] == ["d1", "d2"]
+    assert report["records"][1]["net_pnl"] == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_a_copied_mongo_fill_missing_from_mysql_is_not_added(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    _sqlite_execution_events(sqlite_mysql, _fills("d1", T0))
+    copied = [{**f, "mysql_copied_at": _recent()} for f in _fills("d2", _recent())]
+    await mongo.db["execution_events"].insert_many(copied)
+
+    report = await _ids(mongo, sqlite_mysql, ["d1", "d2"])
+
+    assert [r["decision_id"] for r in report["records"]] == ["d1"]
+
+
+@pytest.mark.asyncio
+async def test_a_fill_in_both_stores_counts_once_with_one_fee(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    start = _recent()
+    fills = _fills("d1", start)
+    for fill in fills:
+        fill["fee"] = "0.5"
+    _sqlite_execution_events(sqlite_mysql, fills)
+    await mongo.db["execution_events"].insert_many(
+        [{**f, "event_key": f"{f['order_id']}:{f['event_type']}"} for f in fills]
+    )
+
+    report = await _ids(mongo, sqlite_mysql, ["d1"])
+
+    assert len(report["records"]) == 1
+    assert report["records"][0]["costs"] == pytest.approx(1.0)
+    assert report["records"][0]["net_pnl"] == pytest.approx(9.0)
+
+
+@pytest.mark.asyncio
+async def test_a_fill_in_both_stores_without_event_key_counts_once(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    fills = _fills("d1", _recent())
+    _sqlite_execution_events(sqlite_mysql, fills)
+    await mongo.db["execution_events"].insert_many(fills)
+
+    report = await _ids(mongo, sqlite_mysql, ["d1"])
+
+    assert len(report["records"]) == 1
+    assert report["records"][0]["net_pnl"] == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_the_cap_keeps_the_newest_fills_when_the_mongo_tail_adds_rows(
+    sqlite_mysql, monkeypatch
+):
+    mongo = _tz_aware_mongo()
+    monkeypatch.setattr(calibration, "MAX_ROWS", 4)
+    _sqlite_execution_events(sqlite_mysql, _fills("d0", T0))
+    tail = _fills("d1", _recent()) + _fills("d2", _recent(30))
+    await mongo.db["execution_events"].insert_many(tail)
+
+    report = await _ids(mongo, sqlite_mysql, ["d0", "d1", "d2"])
+
+    assert [r["decision_id"] for r in report["records"]] == ["d1", "d2"]
+
+
 @pytest.mark.asyncio
 async def test_mysql_fill_read_falls_back_to_mongo_and_marks_history_unavailable(
     monkeypatch,
