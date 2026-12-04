@@ -847,3 +847,60 @@ async def test_the_production_refresh_loop_keeps_the_last_good_cache_when_mysql_
         len(row["body"]["records"]) == 1
     )  # not replaced by a report missing the MySQL decisions
     assert "history_unavailable" not in row["body"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_fill_read_raises_for_a_strict_caller_with_a_working_engine(
+    monkeypatch,
+):
+    """The strict_history raise in the fill read path: a cached caller must get an error, not a marker."""
+    mongo = _mongo()
+    await _seed(mongo, _fills("d1", T0), [_mongo_decision("d1")])
+
+    def read_events(*args, **kwargs):
+        raise RuntimeError("historic unavailable")
+
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", read_events
+    )
+    with pytest.raises(calibration.CalibrationHistoryUnavailable):
+        await calibration.get_calibration_records(
+            mongo, mysql_adapter=_mysql(_fills("d1", T0)), strict_history=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_read_execution_events_returns_oldest_first_and_keeps_net_r_and_figures(
+    sqlite_mysql,
+):
+    """The reader queries newest first for the cap but returns oldest first, as main did."""
+    import data_manager.api.routes.strategy_net_r as net_r
+    from data_manager.services.historic_analytics import read_execution_events
+
+    fills = []
+    for index in (2, 0, 1):
+        fills.extend(_fills(f"d{index}", T0 + timedelta(hours=index)))
+    _sqlite_execution_events(sqlite_mysql, fills)
+    expected = sorted(fills, key=lambda row: row["timestamp"])
+
+    rows, _ = read_execution_events(sqlite_mysql, strategy_id="s1")
+    assert [row["order_id"] for row in rows] == [row["order_id"] for row in expected]
+
+    capped, _ = read_execution_events(sqlite_mysql, strategy_id="s1", limit=4)
+    assert [row["order_id"] for row in capped] == [
+        row["order_id"] for row in expected[-4:]
+    ]
+
+    net_r._reset_fill_cache()
+    await net_r._refresh_fills(sqlite_mysql)
+    assert [row["order_id"] for row in net_r._fill_rows] == [
+        row["order_id"] for row in expected
+    ]
+    net_r._reset_fill_cache()
+
+    mongo = _tz_aware_mongo()
+    await _seed(mongo, [], [_mongo_decision(f"d{i}") for i in range(3)])
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=sqlite_mysql
+    )
+    assert [r["decision_id"] for r in report["records"]] == ["d0", "d1", "d2"]

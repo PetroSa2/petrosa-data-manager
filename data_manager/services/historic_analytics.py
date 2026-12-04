@@ -102,6 +102,12 @@ def read_execution_events(
     limit: int = MAX_ANALYTICS_ROWS,
     event_types: set[str] = FILL_EVENT_TYPES,
 ) -> tuple[list[dict[str, Any]], str | None]:
+    """Read fill events; the rows are always returned oldest first.
+
+    Without a window the query takes the newest ``limit`` rows (timestamp descending) so a cap drops the
+    oldest history, then the rows are reversed to chronological order, the order this function returned
+    before the cap change. Rows with equal timestamps have no defined relative order.
+    """
     if start is not None and end is not None:
         rows = mysql.query_range("execution_events", start, end, limit=limit)
     else:
@@ -116,6 +122,7 @@ def read_execution_events(
             columns=EXECUTION_EVENT_ANALYTICS_COLUMNS,
             include_total=False,
         )
+        rows = list(reversed(rows))
     selected = _filter_events(
         [_normalize_row(row) for row in rows],
         start=start,
