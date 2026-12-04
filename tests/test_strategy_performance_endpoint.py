@@ -139,3 +139,28 @@ def test_strategy_performance_ground_truth_uses_snapshot(monkeypatch):
     assert result["strategies"][0]["fees_usd"] == 0.2
     assert result["requested_window"]["from"].startswith("2026-10-01")
     assert result["strategies"][0]["funding_usd"] is None
+
+
+def test_strategy_performance_serves_last_snapshot_when_read_times_out(monkeypatch):
+    snapshot = {
+        "computed_at": datetime.now(UTC),
+        "strategies": {},
+        "reconciliation": {"gap": 0.0},
+    }
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = AsyncMock(side_effect=[snapshot, TimeoutError()])
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    monkeypatch.setattr(strategy_performance, "_last_snapshot", None)
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    window = (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
+    try:
+        first = asyncio.run(strategy_performance.get_strategy_performance(*window))
+        second = asyncio.run(strategy_performance.get_strategy_performance(*window))
+    finally:
+        api_module.db_manager = None
+    assert second["source"] == first["source"] == "data-manager-exchange-ground-truth"
