@@ -184,3 +184,221 @@ async def test_latency_histogram_includes_processing_delay(monkeypatch):
         assert sum(point.sum for point in points) >= 0.3
     finally:
         nats_metrics._default_metrics = original
+
+
+# --- failure paths, queue wait, LLM consumer and startup guard (#934 review round 2) ---------
+
+
+@pytest.fixture
+def nats_reader(monkeypatch):
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader], shutdown_on_exit=False)
+    monkeypatch.setattr(
+        nats_metrics, "_default_metrics", nats_metrics.NatsMetrics(provider)
+    )
+    yield reader, provider
+    provider.shutdown()
+
+
+def _latency_sum(reader):
+    data = reader.get_metrics_data()
+    return sum(
+        p.sum
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "petrosa_nats_consumer_latency_seconds"
+        for p in metric.data.data_points
+    )
+
+
+_BOTH_ONCE = {
+    "petrosa_nats_message_size_bytes": 1,
+    "petrosa_nats_consumer_latency_seconds": 1,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["execution", "pnl"])
+async def test_latency_recorded_on_failure(nats_reader, monkeypatch, name):
+    reader, provider = nats_reader
+    consumer = _build(name)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(consumer, "_handle_message", boom)
+    await consumer._on_message(SimpleNamespace(subject="events.test", data=b"{}"))
+    queued, receipt = await consumer._message_queue.get()
+    with pytest.raises(RuntimeError):
+        await consumer._process_message(queued, receipt)
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name,module,counter",
+    [
+        (
+            "execution",
+            "data_manager.consumer.execution_events_consumer",
+            "execution_messages_failed",
+        ),
+        ("pnl", "data_manager.consumer.pnl_consumer", "pnl_messages_failed"),
+    ],
+)
+async def test_worker_counts_processing_error(monkeypatch, name, module, counter):
+    import importlib
+    from unittest.mock import MagicMock
+
+    mod = importlib.import_module(module)
+    failed = MagicMock()
+    monkeypatch.setattr(mod, counter, failed)
+    consumer = _build(name)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(consumer, "_handle_message", boom)
+    await consumer._message_queue.put((SimpleNamespace(subject="x", data=b"{}"), 0.0))
+    consumer.running = True
+    task = asyncio.create_task(consumer._worker(0))
+    for _ in range(100):
+        if failed.add.called:
+            break
+        await asyncio.sleep(0.01)
+    consumer.running = False
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert failed.add.call_args.args[1]["error_type"] == "processing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["execution", "pnl"])
+async def test_latency_includes_queue_wait(nats_reader, monkeypatch, name):
+    reader, provider = nats_reader
+    consumer = _build(name)
+
+    async def ok(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(consumer, "_handle_message", ok)
+    await consumer._on_message(SimpleNamespace(subject="events.test", data=b"{}"))
+    await asyncio.sleep(0.2)
+    queued, receipt = await consumer._message_queue.get()
+    await consumer._process_message(queued, receipt)
+    provider.force_flush()
+    assert _latency_sum(reader) >= 0.2
+
+
+@pytest.mark.asyncio
+async def test_market_latency_recorded_on_failure(nats_reader):
+    reader, provider = nats_reader
+    consumer = _build("market")
+    await consumer._on_message(SimpleNamespace(subject="events.test", data=b"not json"))
+    queued, receipt = await consumer._message_queue.get()
+    await consumer._process_message(queued, receipt)
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["decision", "intent"])
+async def test_decision_intent_latency_recorded_on_failure(
+    nats_reader, monkeypatch, name
+):
+    reader, provider = nats_reader
+    consumer = _build(name)
+    await consumer._on_message(SimpleNamespace(subject="events.test", data=b"not json"))
+    queued, receipt = await consumer._message_queue.get()
+    await consumer._process_message(queued, receipt)
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+
+
+@pytest.mark.asyncio
+async def test_alert_latency_recorded_when_dispatch_fails(nats_reader, monkeypatch):
+    reader, provider = nats_reader
+    dispatcher = _build("alert")
+
+    async def boom(**kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dispatcher, "dispatch", boom)
+    await dispatcher._on_message(SimpleNamespace(subject="events.alert", data=b"{}"))
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+
+
+@pytest.mark.asyncio
+async def test_drawdown_latency_recorded_when_insert_fails(nats_reader):
+    from unittest.mock import AsyncMock
+
+    reader, provider = nats_reader
+    subscriber = _build("drawdown")
+    subscriber._repo = SimpleNamespace(insert=AsyncMock(side_effect=RuntimeError("x")))
+    await subscriber._on_message(SimpleNamespace(subject="events.dd", data=b"not json"))
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+
+
+@pytest.mark.asyncio
+async def test_gap_latency_recorded_on_parse_failure(nats_reader):
+    reader, provider = nats_reader
+    detector = _build("gap")
+    await detector._on_kline_event(
+        SimpleNamespace(subject="market.data", data=b"not json")
+    )
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+
+
+class _LlmMsg:
+    def __init__(self, data):
+        self.data = data
+        self.metadata = SimpleNamespace(num_delivered=1)
+        self.acked = self.naked = self.termed = False
+
+    async def ack(self):
+        self.acked = True
+
+    async def nak(self, delay=None):
+        self.naked = True
+
+    async def term(self):
+        self.termed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_llm_consumer_records_size_and_latency(nats_reader, save_fails):
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from data_manager.consumer.llm_call_record_consumer import LlmCallRecordConsumer
+    from tests.test_llm_call_records_841 import GATEWAY_PAYLOAD
+
+    reader, provider = nats_reader
+    store = MagicMock()
+    store.save = AsyncMock(
+        side_effect=RuntimeError("db") if save_fails else None, return_value=True
+    )
+    consumer = LlmCallRecordConsumer(MagicMock(), nats_client=MagicMock(), store=store)
+    msg = _LlmMsg(json.dumps(GATEWAY_PAYLOAD).encode())
+    await consumer.handle(msg)
+    provider.force_flush()
+    assert _counts(reader) == _BOTH_ONCE
+    assert msg.naked is save_fails
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["", "dev"])
+async def test_start_rejects_invalid_deployment_tier(monkeypatch, tier):
+    import constants
+    from data_manager.main import DataManagerApp
+
+    monkeypatch.setattr(constants, "DEPLOYMENT_TIER", tier)
+    with pytest.raises(ValueError, match="DEPLOYMENT_TIER"):
+        await DataManagerApp().start()
