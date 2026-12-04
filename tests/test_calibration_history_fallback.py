@@ -129,7 +129,8 @@ def _sqlite_execution_events(adapter, rows):
     rows = [
         {
             **row,
-            "event_key": row.get("event_key") or f"{row['order_id']}:{row['event_type']}",
+            "event_key": row.get("event_key")
+            or f"{row['order_id']}:{row['event_type']}",
             "payload": row.get("payload") or {},
             "received_at": row.get("received_at") or row["timestamp"],
         }
@@ -410,7 +411,9 @@ async def test_sqlite_history_preserves_same_fill_time_close_then_reopen(sqlite_
     _sqlite_execution_events(sqlite_mysql, first + second)
     await _seed(mongo, [], [_mongo_decision("d1"), _mongo_decision("d2")])
 
-    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=sqlite_mysql
+    )
 
     assert [record["decision_id"] for record in report["records"]] == ["d1", "d2"]
 
@@ -424,7 +427,9 @@ async def test_sqlite_history_merges_uncopied_tail_and_deduplicates(sqlite_mysql
         row["mysql_copied_at"] = None
     await _seed(mongo, fills, [_mongo_decision("d1")])
 
-    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=sqlite_mysql
+    )
 
     assert report["records"][0]["net_pnl"] == pytest.approx(10.0)
     assert report["records"][0]["costs"] == pytest.approx(0.0)
@@ -443,7 +448,9 @@ async def test_sqlite_history_keeps_newest_rows_when_capped(sqlite_mysql, monkey
     _sqlite_execution_events(sqlite_mysql, fills)
     await _seed(mongo, [], decisions)
 
-    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=sqlite_mysql
+    )
 
     assert [record["decision_id"] for record in report["records"]] == ["d1", "d2"]
 
@@ -455,7 +462,9 @@ async def test_sqlite_history_normalizes_tz_aware_merge(sqlite_mysql):
     _sqlite_execution_events(sqlite_mysql, fills)
     await _seed(mongo, [], [_mongo_decision("d1")])
 
-    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=sqlite_mysql
+    )
 
     assert report["records"][0]["decision_id"] == "d1"
     assert "history_unavailable" not in report
