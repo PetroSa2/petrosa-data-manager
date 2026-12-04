@@ -1139,7 +1139,8 @@ async def test_a_failed_mongo_read_with_a_lagging_mysql_is_a_partial_history():
     mongo = _mongo()
     await _seed(mongo, _fills("d1", T0))
     _failing_decision_reads(mongo, [])
-    adapter = SimpleNamespace(engine=_engine())  # MySQL has not copied d1 yet
+    adapter = _mysql(_fills("d1", T0))
+    adapter.engine = _engine()  # MySQL has not copied the decision d1 yet
     with pytest.raises(calibration.CalibrationHistoryUnavailable):
         await calibration.get_calibration_records(
             mongo, mysql_adapter=adapter, strict_history=True
