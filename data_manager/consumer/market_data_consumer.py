@@ -23,7 +23,7 @@ import constants
 from data_manager.auditor.ingest_evaluator import IngestEvaluator
 from data_manager.consumer.message_handler import MessageHandler
 from data_manager.consumer.nats_client import NATSClient
-from data_manager.consumer.nats_metrics import observe_message, record_latency
+from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.models.events import MarketDataEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -168,7 +168,8 @@ class MarketDataConsumer:
         """Handle incoming NATS message."""
         try:
             # Add message to queue for processing
-            await self._message_queue.put((msg, time.perf_counter()))
+            subject = getattr(msg, "subject", constants.NATS_CONSUMER_SUBJECT)
+            await self._message_queue.put((msg, record_received(msg, subject)))
         except asyncio.QueueFull:
             logger.warning("Message queue full, dropping message")
             messages_failed.add(
@@ -208,9 +209,8 @@ class MarketDataConsumer:
         start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", constants.NATS_CONSUMER_SUBJECT)
         try:
-            with observe_message(msg, subject):
-                # Decode message
-                data = json.loads(msg.data.decode())
+            # Decode message
+            data = json.loads(msg.data.decode())
             messages_received.add(1, {**_METRIC_ATTRS, "event_type": "raw"})
 
             # Create span from message using NATSTracePropagator utility

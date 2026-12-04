@@ -33,7 +33,7 @@ except ImportError:
 import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
-from data_manager.consumer.nats_metrics import observe_message
+from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
@@ -364,7 +364,8 @@ class ExecutionEventsConsumer:
             )
 
     async def _on_message(self, msg: Any) -> None:
-        receipt = time.perf_counter()
+        subject = getattr(msg, "subject", self.subject)
+        receipt = record_received(msg, subject)
         try:
             await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
@@ -398,12 +399,14 @@ class ExecutionEventsConsumer:
         logger.info(f"Execution events worker {worker_id} stopped")
 
     async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
-        # Use time.monotonic() instead of time.monotonic() — the
-        # latter is deprecated in modern asyncio and silently fragile under
-        # pytest-asyncio 1.x when called from sync helpers; see #178.
         start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
+        try:
+            await self._handle_message(msg, subject, start_time)
+        finally:
+            record_latency(start_time, subject)
 
+    async def _handle_message(self, msg: Any, subject: str, start_time: float) -> None:
         try:
             data = json.loads(msg.data.decode())
         except (json.JSONDecodeError, AttributeError) as e:
