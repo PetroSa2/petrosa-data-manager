@@ -305,7 +305,11 @@ async def test_strategy_rounds_records_scoped_total_stage(monkeypatch):
     collection = FakeCollection()
     stages = []
 
-    monkeypatch.setattr(analysis, "record_report_stage", lambda *args, **kwargs: stages.append((args, kwargs)))
+    monkeypatch.setattr(
+        analysis,
+        "record_report_stage",
+        lambda *args, **kwargs: stages.append((args, kwargs)),
+    )
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "off")
     await analysis.compute_closed_rounds(
         _manager(collection, mysql), "order_flow_imbalance", 30
