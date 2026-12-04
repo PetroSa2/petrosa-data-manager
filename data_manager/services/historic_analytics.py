@@ -36,6 +36,11 @@ def get_mysql_adapter(manager: Any) -> Any:
     return adapter
 
 
+def is_historic_analytics_adapter(adapter: Any) -> bool:
+    """Return whether an adapter supports the bounded analytics read API."""
+    return callable(getattr(adapter, "find_paginated", None))
+
+
 def _as_datetime(value: Any) -> datetime | None:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=UTC)
