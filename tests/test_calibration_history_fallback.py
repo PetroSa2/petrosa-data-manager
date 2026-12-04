@@ -124,8 +124,31 @@ def _fills(decision_id, start, *, close=True, strategy="s1"):
     return rows
 
 
+def _sqlite_execution_events(adapter, rows):
+    table = adapter.tables["execution_events"]
+    rows = [
+        {
+            **row,
+            "event_key": row.get("event_key") or f"{row['order_id']}:{row['event_type']}",
+            "payload": row.get("payload") or {},
+            "received_at": row.get("received_at") or row["timestamp"],
+        }
+        for row in rows
+    ]
+    with adapter.engine.begin() as connection:
+        connection.execute(table.insert(), rows)
+
+
+def _tz_aware_mongo() -> MongoDBAdapter:
+    adapter = object.__new__(MongoDBAdapter)
+    adapter._connected = True
+    adapter.db = AsyncMongoMockClient(tz_aware=True)["calibration"]
+    return adapter
+
+
 async def _seed(mongo, fills, decisions=()):
-    await mongo.db["execution_events"].insert_many(fills)
+    if fills:
+        await mongo.db["execution_events"].insert_many(fills)
     if decisions:
         await mongo.db["cio_decisions"].insert_many(list(decisions))
 
@@ -373,6 +396,69 @@ async def test_fills_use_the_bounded_mysql_reader_with_strategy_filter(monkeypat
 
     assert len(report["records"]) == 1
     assert calls == [(mysql, {"strategy_id": "s1", "limit": calibration.MAX_ROWS})]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_history_preserves_same_fill_time_close_then_reopen(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    start = T0
+    first = _fills("d1", start)
+    second = _fills("d2", start + timedelta(minutes=5))
+    first[1]["fill_time"] = second[0]["fill_time"] = start + timedelta(minutes=5)
+    first[1]["timestamp"] = start + timedelta(minutes=5)
+    second[0]["timestamp"] = start + timedelta(minutes=5, milliseconds=1)
+    _sqlite_execution_events(sqlite_mysql, first + second)
+    await _seed(mongo, [], [_mongo_decision("d1"), _mongo_decision("d2")])
+
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+
+    assert [record["decision_id"] for record in report["records"]] == ["d1", "d2"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_history_merges_uncopied_tail_and_deduplicates(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    fills = _fills("d1", T0)
+    _sqlite_execution_events(sqlite_mysql, fills)
+    for row in fills:
+        row["mysql_copied_at"] = None
+    await _seed(mongo, fills, [_mongo_decision("d1")])
+
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+
+    assert report["records"][0]["net_pnl"] == pytest.approx(10.0)
+    assert report["records"][0]["costs"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_history_keeps_newest_rows_when_capped(sqlite_mysql, monkeypatch):
+    mongo = _tz_aware_mongo()
+    monkeypatch.setattr(calibration, "MAX_ROWS", 4)
+    fills = []
+    decisions = []
+    for index in range(3):
+        decision_id = f"d{index}"
+        fills.extend(_fills(decision_id, T0 + timedelta(hours=index)))
+        decisions.append(_mongo_decision(decision_id))
+    _sqlite_execution_events(sqlite_mysql, fills)
+    await _seed(mongo, [], decisions)
+
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+
+    assert [record["decision_id"] for record in report["records"]] == ["d1", "d2"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_history_normalizes_tz_aware_merge(sqlite_mysql):
+    mongo = _tz_aware_mongo()
+    fills = _fills("d1", T0)
+    _sqlite_execution_events(sqlite_mysql, fills)
+    await _seed(mongo, [], [_mongo_decision("d1")])
+
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=sqlite_mysql)
+
+    assert report["records"][0]["decision_id"] == "d1"
+    assert "history_unavailable" not in report
 
 
 @pytest.mark.asyncio
