@@ -103,6 +103,18 @@ _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS = 1.0
 _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
 )
+# shortcut: the live positions read has no per-stage p95 in production yet (the stage histogram is not deployed; the
+# whole-request p95 of the positions endpoints, 9.5 s, is a coarse top-bucket value from a handful of requests). 1.0 s
+# is the labelled FALLBACK; set DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS from the measured stage p95 when it has data.
+_LIVE_CLOSED_IDS_P95_SECONDS = float(
+    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS", "1.0")
+)
+_LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
+    os.getenv(
+        "DATA_MANAGER_LIVE_CLOSED_IDS_TIMEOUT_SECONDS",
+        str(_LIVE_CLOSED_IDS_P95_SECONDS),
+    )
+)
 
 
 def _execution_events_timeout() -> float:
@@ -2005,6 +2017,8 @@ async def compute_closed_rounds(
     """
     from data_manager.services.round_book import FILL_EVENT_TYPES, build_report
 
+    total_started = monotonic()
+    scope = "strategy" if strategy_id else "global"
     if not db_manager or not getattr(db_manager, "mongodb_adapter", None):
         raise HTTPException(status_code=503, detail="MongoDB is unavailable")
     mode = _round_overlay_mode()
@@ -2026,6 +2040,7 @@ async def compute_closed_rounds(
         rows: list[dict[str, Any]] | None = None
         if mysql_history is not None:
             # petrosa-data-manager#823: the MySQL historic copy, plus the few Mongo documents not copied yet.
+            mysql_started = monotonic()
             try:
                 mysql_rows = await _run_heavy(
                     _read_round_fills_mysql,
@@ -2071,13 +2086,25 @@ async def compute_closed_rounds(
                     uncopied = []
                     fills_source["uncopied_read"] = "failed"
                 rows = _merge_round_fills(mysql_rows, uncopied, _ROUND_MAX_FILLS)
+            finally:
+                record_report_stage(
+                    "rounds",
+                    "mysql_fills_read",
+                    monotonic() - mysql_started,
+                    source=source,
+                    scope=scope,
+                )
         if rows is None:
             cursor = collection.find(query, projection=ROUND_BOOK_PROJECTION).sort(
                 "timestamp", 1
             )
             rows = await cursor.to_list(length=_ROUND_MAX_FILLS)
         record_report_stage(
-            "rounds", "read+decode", monotonic() - read_started, source=source
+            "rounds",
+            "read+decode",
+            monotonic() - read_started,
+            source=source,
+            scope=scope,
         )
         return rows
 
@@ -2103,6 +2130,13 @@ async def compute_closed_rounds(
             exchange_history=None,
         )
         report["status"] = "partial"
+        record_report_stage(
+            "rounds",
+            "total",
+            monotonic() - total_started,
+            source=source,
+            scope=scope,
+        )
         report["metadata"] = {
             "calculated_at": datetime.now(UTC).isoformat(),
             "fills_read": 0,
@@ -2116,11 +2150,21 @@ async def compute_closed_rounds(
         return report
     except Exception as exc:
         logger.error("rounds: execution_events read failed: %s", exc, exc_info=True)
+        record_report_stage(
+            "rounds",
+            "total",
+            monotonic() - total_started,
+            source=source,
+            scope=scope,
+        )
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     overlay_possible = mode != "off" and not overlay_cut and not truncated
     exchange = None
     closed_entry_orders: set[str] | None = None
     exchange_history: dict[str, Any] | None = None
+    overlay_inputs_partial = False
+    overlay_inputs_missing = False
+    live_read = None
     mysql = getattr(db_manager, "mysql_adapter", None)
     global_read = not (own_query and mode == "off") and not overlay_cut
     if mysql is not None:
@@ -2128,44 +2172,116 @@ async def compute_closed_rounds(
 
         repo = LedgerRepository(mysql, mongodb)
         if global_read and not truncated:
+            history_started = monotonic()
             try:
                 # Synthetic exits: the exchange snapshot series after the cut-over (petrosa-data-manager#603).
                 exchange_history = await _run_heavy(repo.round_exchange_history)
             except Exception as exc:
                 logger.warning("rounds: exchange history unavailable: %s", exc)
                 exchange_history = None
+            finally:
+                record_report_stage(
+                    "rounds",
+                    "round_exchange_history",
+                    monotonic() - history_started,
+                    source=source,
+                    scope=scope,
+                )
         if overlay_possible:
+            overlay_started = monotonic()
+            live_started = monotonic()
+            live_read = repo.live_closed_entry_order_ids()
+            if not asyncio.iscoroutine(live_read):
+                live_task = None
+            else:
+                live_task = asyncio.create_task(live_read)
+            historic_read = False
             try:
-                # Closed entry orders: the live Mongo position stores AND the MySQL history (dm#603 F1: the MySQL
-                # tables stop at 2026-09-26, so the reconciler's closures were invisible to the orphan overlay).
-                exchange, closed_historic, closed_live = await asyncio.gather(
+                exchange, historic_closed_entry_orders = await asyncio.gather(
                     _run_heavy(repo.round_overlay_snapshot),
                     _run_heavy(repo.closed_entry_order_ids),
-                    repo.live_closed_entry_order_ids(),
                 )
-                closed_entry_orders = closed_historic | closed_live
+                historic_read = True
+                if live_task is None:
+                    live_closed_entry_orders = live_read
+                else:
+                    # One budget from the start of the live read, which runs beside the historic reads.
+                    live_closed_entry_orders = await asyncio.wait_for(
+                        live_task,
+                        timeout=max(
+                            0.0,
+                            _LIVE_CLOSED_IDS_TIMEOUT_SECONDS
+                            - (monotonic() - live_started),
+                        ),
+                    )
+                closed_entry_orders = (
+                    historic_closed_entry_orders | live_closed_entry_orders
+                )
             except Exception as exc:
                 logger.warning("rounds: orphan overlay inputs unavailable: %s", exc)
-                exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
-    if overlay_possible and exchange is None:
+                # Without the live closures a lot closed only in the live store would look orphaned against a flat
+                # exchange, so no overlay input is kept: build_report skips the overlay (a 200, not a 500).
+                exchange, closed_entry_orders = None, None
+                overlay_inputs_partial = historic_read
+                overlay_inputs_missing = not historic_read
+            finally:
+                if live_task is not None:
+                    if not live_task.done():
+                        live_task.cancel()
+                    elif not live_task.cancelled():
+                        live_task.exception()  # mark a failure retrieved when the gather raised first
+                record_report_stage(
+                    "rounds",
+                    "live_closed_entry_order_ids",
+                    monotonic() - live_started,
+                    source=source,
+                    scope=scope,
+                )
+                record_report_stage(
+                    "rounds",
+                    "round_overlay_snapshot",
+                    monotonic() - overlay_started,
+                    source=source,
+                    scope=scope,
+                )
+    if overlay_possible and exchange is None and not overlay_inputs_partial:
         exchange, closed_entry_orders = {"as_of_ms": None, "rows": []}, set()
-    compute_started = monotonic()
-    report = await _run_heavy(
-        build_report,
-        rows,
-        window_days=window_days,
-        exchange=exchange,
-        closed_entry_orders=closed_entry_orders,
-        apply_overlay=mode == "apply",
-        exchange_history=exchange_history,
-    )
-    record_report_stage(
-        "rounds", "compute", monotonic() - compute_started, source=source
-    )
+    try:
+        compute_started = monotonic()
+        report = await _run_heavy(
+            build_report,
+            rows,
+            window_days=window_days,
+            exchange=exchange,
+            closed_entry_orders=closed_entry_orders,
+            apply_overlay=mode == "apply",
+            exchange_history=exchange_history,
+        )
+        record_report_stage(
+            "rounds",
+            "fifo_round_build",
+            monotonic() - compute_started,
+            source=source,
+            scope=scope,
+        )
+    finally:
+        record_report_stage(
+            "rounds",
+            "total",
+            monotonic() - total_started,
+            source=source,
+            scope=scope,
+        )
+    if overlay_inputs_partial:
+        report["status"] = "partial"
     if mode == "off":
         report["orphan_overlay"] = "off"
     elif overlay_cut or truncated:
         report["orphan_overlay"] = "disabled_truncated"
+    elif overlay_inputs_missing:
+        report["orphan_overlay"] = "missing"
+    elif overlay_inputs_partial:
+        report["orphan_overlay"] = "partial"
     if strategy_id and not (mode == "off" or overlay_cut):
         report = _slice_round_report(report, strategy_id)
     for owner, strategy in report["strategies"].items():
