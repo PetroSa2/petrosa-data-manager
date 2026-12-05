@@ -20,10 +20,12 @@ STRATEGY = "order_flow_imbalance"
 def _clean(monkeypatch):
     analysis._ROUND_SCOPED_CACHE.clear()
     analysis._ROUND_SCOPED_IN_FLIGHT.clear()
+    analysis._ROUND_SCOPED_PARTIAL_STREAK.clear()
     monkeypatch.setattr(analysis, "_ROUND_SCOPED_COLD_WAIT_SECONDS", 0.05)
     yield
     analysis._ROUND_SCOPED_CACHE.clear()
     analysis._ROUND_SCOPED_IN_FLIGHT.clear()
+    analysis._ROUND_SCOPED_PARTIAL_STREAK.clear()
 
 
 def _slow_compute(monkeypatch, delay, calls):
@@ -520,3 +522,278 @@ async def test_an_idle_warmed_entry_is_served_stale_with_no_compute_on_the_reque
 
 def test_the_scoped_max_age_is_24_hours_by_default():
     assert analysis._ROUND_SCOPED_MAX_AGE_SECONDS == 86_400.0
+
+
+def _status_compute(monkeypatch, statuses, calls):
+    async def compute(db_manager, strategy_id, window_days, **kwargs):
+        calls.append(1)
+        return {"status": statuses.pop(0), "orphan_overlay": "partial", "metadata": {}}
+
+    monkeypatch.setattr(analysis, "compute_closed_rounds", compute)
+    monkeypatch.setattr(api_module, "report_precomputer", None, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_a_partial_refresh_never_replaces_a_complete_entry(monkeypatch, caplog):
+    """#964: the complete entry is kept and served (stale-marked); the partial one is dropped and logged."""
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "marker": "complete", "metadata": {}},
+    )
+    with caplog.at_level(logging.WARNING):
+        body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+        await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["marker"] == "complete"
+    assert body["metadata"]["stale"] is True
+    assert "came back partial, keeping the complete entry" in caplog.text
+    # the retry waits one partial TTL: an immediate second read starts no compute
+    again = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert (
+        again["status"] == "ok"
+        and again["metadata"]["last_refresh"] == "partial_dropped"
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_complete_refresh_replaces_after_a_dropped_partial(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic() - 60, 1)
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert analysis._ROUND_SCOPED_CACHE[key][0] > monotonic() - 5
+    assert key not in analysis._ROUND_SCOPED_PARTIAL_STREAK
+
+
+@pytest.mark.asyncio
+async def test_a_lone_partial_entry_is_retried_after_the_partial_ttl(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 40,
+        {"status": "partial", "metadata": {}},
+    )
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert body["metadata"]["stale"] is True
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["status"] == "ok"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_partial_refresh_replaces_a_lone_partial_entry(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 40,
+        {"status": "partial", "metadata": {}},
+    )
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert analysis._ROUND_SCOPED_CACHE[key][0] > monotonic() - 5
+    assert analysis._ROUND_SCOPED_PARTIAL_STREAK[key][1] == 1
+
+
+@pytest.mark.parametrize(
+    "streak,delay",
+    [(1, 30.0), (2, 60.0), (3, 120.0), (4, 240.0), (5, 300.0), (9, 300.0)],
+)
+def test_the_partial_retry_delay_doubles_up_to_the_cap(streak, delay):
+    assert analysis._partial_retry_delay(streak) == delay
+
+
+async def _read_with_streak(monkeypatch, streak, since):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic() - since, streak)
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    return len(calls)
+
+
+@pytest.mark.asyncio
+async def test_the_first_retry_gate_is_30_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 1, 20) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_first_retry_runs_after_30_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 1, 35) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_third_retry_waits_120_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 3, 100) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_third_retry_runs_after_120_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 3, 125) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_partial_refreshes_count_the_streak(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial", "partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    for _ in range(2):
+        await analysis._refresh_scoped_rounds(key)
+    assert analysis._ROUND_SCOPED_PARTIAL_STREAK[key][1] == 2
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_cold_partial_refresh_is_stored_and_served(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert body["status"] == "partial"
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["status"] == "partial"
+    assert analysis._ROUND_SCOPED_PARTIAL_STREAK[key][1] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_streak_stores_the_time_of_each_partial_refresh(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial", "partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    before = monotonic()
+    await analysis._refresh_scoped_rounds(key)
+    first = analysis._ROUND_SCOPED_PARTIAL_STREAK[key]
+    assert before <= first[0] <= monotonic() and first[1] == 1
+    # an older stored time must move forward on the next partial refresh
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (first[0] - 1000, 1)
+    await analysis._refresh_scoped_rounds(key)
+    second = analysis._ROUND_SCOPED_PARTIAL_STREAK[key]
+    assert second[0] >= before and second[1] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_streak_time_blocks_an_immediate_retry(
+    monkeypatch,
+):
+    calls = []
+    _status_compute(monkeypatch, ["partial", "ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    await analysis._refresh_scoped_rounds(key)
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert analysis._ROUND_SCOPED_IN_FLIGHT == {} and len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_served_body_after_a_dropped_partial_is_the_complete_stale_entry(
+    monkeypatch,
+):
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "marker": "complete", "metadata": {}},
+    )
+    await analysis._refresh_scoped_rounds(key)
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    meta = body["metadata"]
+    assert body["status"] == "ok" and body["marker"] == "complete"
+    assert meta["stale"] is True
+    assert meta["age_seconds"] >= 400
+    assert meta["last_refresh"] == "partial_dropped"
+
+
+@pytest.mark.asyncio
+async def test_a_complete_entry_with_no_partial_streak_has_no_dropped_marker(
+    monkeypatch,
+):
+    calls = []
+    _status_compute(monkeypatch, [], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 5,
+        {"status": "ok", "metadata": {}},
+    )
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert body["metadata"]["stale"] is False
+    assert "last_refresh" not in body["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_served_entry_never_carries_the_dropped_marker(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, [], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 5,
+        {"status": "partial", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic(), 1)
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert "last_refresh" not in body["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_a_complete_refresh_clears_the_streak_and_the_marker(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic() - 1000, 3)
+    await analysis._refresh_scoped_rounds(key)
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert key not in analysis._ROUND_SCOPED_PARTIAL_STREAK
+    assert "last_refresh" not in body["metadata"]
+    assert body["metadata"]["stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_cap_gate_holds_a_ninth_streak_at_300_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 9, 290) == 0
+    analysis._ROUND_SCOPED_CACHE.clear()
+    analysis._ROUND_SCOPED_PARTIAL_STREAK.clear()
+    assert await _read_with_streak(monkeypatch, 9, 310) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_entry_past_the_max_age_drops_its_partial_streak(monkeypatch):
+    _slow_compute(monkeypatch, 0.3, [])
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - analysis._ROUND_SCOPED_MAX_AGE_SECONDS - 1,
+        {"status": "ok", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic(), 4)
+    with pytest.raises(HTTPException):
+        await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert key not in analysis._ROUND_SCOPED_PARTIAL_STREAK

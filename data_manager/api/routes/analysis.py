@@ -2448,6 +2448,18 @@ _ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS = 30.0
 _ROUND_SCOPED_WARM_MARGIN_SECONDS = 60.0
 _ROUND_SCOPED_CACHE: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
 _ROUND_SCOPED_IN_FLIGHT: dict[tuple[str, float], asyncio.Task[None]] = {}
+# Repeated partial refreshes per key (#964): (monotonic time of the last one, how many in a row). A partial
+# refresh never replaces a complete entry, and the next try waits a bounded exponential delay (30, 60, 120, 240,
+# then 300 s) so an overlay read that keeps timing out is not retried every partial TTL. Cleared on success.
+_ROUND_SCOPED_PARTIAL_BACKOFF_CAP_SECONDS = 300.0
+_ROUND_SCOPED_PARTIAL_STREAK: dict[tuple[str, float], tuple[float, int]] = {}
+
+
+def _partial_retry_delay(streak: int) -> float:
+    return min(
+        _ROUND_SCOPED_PARTIAL_TTL_SECONDS * 2 ** (streak - 1),
+        _ROUND_SCOPED_PARTIAL_BACKOFF_CAP_SECONDS,
+    )
 
 
 async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
@@ -2463,6 +2475,27 @@ async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
             exc,
         )
         return f"{type(exc).__name__}: {exc}"
+    kept = _ROUND_SCOPED_CACHE.get(key)
+    if report.get("status") == "partial":
+        streak = _ROUND_SCOPED_PARTIAL_STREAK.get(key, (0.0, 0))[1] + 1
+        _ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic(), streak)
+    else:
+        _ROUND_SCOPED_PARTIAL_STREAK.pop(key, None)
+    if (
+        report.get("status") == "partial"
+        and kept is not None
+        and kept[1].get("status") != "partial"
+    ):
+        # #964: a partial refresh (an overlay input timed out) never replaces the last complete report.
+        logger.warning(
+            "rounds: scoped refresh came back partial, keeping the complete entry strategy=%s window_days=%s "
+            "entry_age_seconds=%.0f orphan_overlay=%s",
+            key[0],
+            key[1],
+            monotonic() - kept[0],
+            report.get("orphan_overlay"),
+        )
+        return "partial: kept the last complete entry"
     if (
         key not in _ROUND_SCOPED_CACHE
         and len(_ROUND_SCOPED_CACHE) >= _ROUND_SCOPED_CACHE_MAX_ENTRIES
@@ -2499,6 +2532,7 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
             monotonic() - entry[0],
         )
         _ROUND_SCOPED_CACHE.pop(key, None)
+        _ROUND_SCOPED_PARTIAL_STREAK.pop(key, None)
         entry = None
     if entry is None:
         task = _start_scoped_refresh(key)
@@ -2522,7 +2556,11 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
         if entry[1].get("status") == "partial"
         else _ROUND_SCOPED_CACHE_TTL_SECONDS
     )
-    if age > ttl:
+    streak = _ROUND_SCOPED_PARTIAL_STREAK.get(key)
+    retry_due = streak is None or monotonic() - streak[0] > _partial_retry_delay(
+        streak[1]
+    )
+    if age > ttl and retry_due:
         _start_scoped_refresh(key)
     body = dict(entry[1])
     body["metadata"] = {
@@ -2530,6 +2568,8 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
         "age_seconds": age,
         "stale": age > ttl,
     }
+    if streak is not None and entry[1].get("status") != "partial":
+        body["metadata"]["last_refresh"] = "partial_dropped"
     return body
 
 
