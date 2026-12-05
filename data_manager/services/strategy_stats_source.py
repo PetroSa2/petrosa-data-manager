@@ -200,6 +200,9 @@ def performance_from_snapshot(
             ),
             "snapshot_computed_at": _iso(snapshot.get("computed_at")),
             "snapshot_refresh_seconds": REFRESH_INTERVAL_SECONDS,
+            # Additive (#962): "last_good" = built from a retained copy of the position rows this old.
+            "position_rows_source": snapshot.get("position_rows_source", "fresh"),
+            "position_rows_age_seconds": snapshot.get("position_rows_age_seconds", 0.0),
         },
     }
 
