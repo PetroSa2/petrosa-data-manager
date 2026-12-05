@@ -2448,6 +2448,9 @@ _ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS = 30.0
 _ROUND_SCOPED_WARM_MARGIN_SECONDS = 60.0
 _ROUND_SCOPED_CACHE: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
 _ROUND_SCOPED_IN_FLIGHT: dict[tuple[str, float], asyncio.Task[None]] = {}
+# When a refresh last came back partial and was dropped for a complete entry (#964): the next try waits one
+# partial TTL, so a read never starts a 23 s compute per request.
+_ROUND_SCOPED_PARTIAL_DROPPED_AT: dict[tuple[str, float], float] = {}
 
 
 async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
@@ -2463,6 +2466,24 @@ async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
             exc,
         )
         return f"{type(exc).__name__}: {exc}"
+    kept = _ROUND_SCOPED_CACHE.get(key)
+    if (
+        report.get("status") == "partial"
+        and kept is not None
+        and kept[1].get("status") != "partial"
+    ):
+        # #964: a partial refresh (an overlay input timed out) never replaces the last complete report.
+        _ROUND_SCOPED_PARTIAL_DROPPED_AT[key] = monotonic()
+        logger.warning(
+            "rounds: scoped refresh came back partial, keeping the complete entry strategy=%s window_days=%s "
+            "entry_age_seconds=%.0f orphan_overlay=%s",
+            key[0],
+            key[1],
+            monotonic() - kept[0],
+            report.get("orphan_overlay"),
+        )
+        return "partial: kept the last complete entry"
+    _ROUND_SCOPED_PARTIAL_DROPPED_AT.pop(key, None)
     if (
         key not in _ROUND_SCOPED_CACHE
         and len(_ROUND_SCOPED_CACHE) >= _ROUND_SCOPED_CACHE_MAX_ENTRIES
@@ -2499,6 +2520,7 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
             monotonic() - entry[0],
         )
         _ROUND_SCOPED_CACHE.pop(key, None)
+        _ROUND_SCOPED_PARTIAL_DROPPED_AT.pop(key, None)
         entry = None
     if entry is None:
         task = _start_scoped_refresh(key)
@@ -2522,7 +2544,12 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
         if entry[1].get("status") == "partial"
         else _ROUND_SCOPED_CACHE_TTL_SECONDS
     )
-    if age > ttl:
+    dropped_at = _ROUND_SCOPED_PARTIAL_DROPPED_AT.get(key)
+    retry_due = (
+        dropped_at is None
+        or monotonic() - dropped_at > _ROUND_SCOPED_PARTIAL_TTL_SECONDS
+    )
+    if age > ttl and retry_due:
         _start_scoped_refresh(key)
     body = dict(entry[1])
     body["metadata"] = {
@@ -2530,6 +2557,8 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
         "age_seconds": age,
         "stale": age > ttl,
     }
+    if dropped_at is not None:
+        body["metadata"]["last_refresh"] = "partial_dropped"
     return body
 
 

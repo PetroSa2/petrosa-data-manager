@@ -20,10 +20,12 @@ STRATEGY = "order_flow_imbalance"
 def _clean(monkeypatch):
     analysis._ROUND_SCOPED_CACHE.clear()
     analysis._ROUND_SCOPED_IN_FLIGHT.clear()
+    analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT.clear()
     monkeypatch.setattr(analysis, "_ROUND_SCOPED_COLD_WAIT_SECONDS", 0.05)
     yield
     analysis._ROUND_SCOPED_CACHE.clear()
     analysis._ROUND_SCOPED_IN_FLIGHT.clear()
+    analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT.clear()
 
 
 def _slow_compute(monkeypatch, delay, calls):
@@ -520,3 +522,84 @@ async def test_an_idle_warmed_entry_is_served_stale_with_no_compute_on_the_reque
 
 def test_the_scoped_max_age_is_24_hours_by_default():
     assert analysis._ROUND_SCOPED_MAX_AGE_SECONDS == 86_400.0
+
+
+def _status_compute(monkeypatch, statuses, calls):
+    async def compute(db_manager, strategy_id, window_days, **kwargs):
+        calls.append(1)
+        return {"status": statuses.pop(0), "orphan_overlay": "partial", "metadata": {}}
+
+    monkeypatch.setattr(analysis, "compute_closed_rounds", compute)
+    monkeypatch.setattr(api_module, "report_precomputer", None, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_a_partial_refresh_never_replaces_a_complete_entry(monkeypatch, caplog):
+    """#964: the complete entry is kept and served (stale-marked); the partial one is dropped and logged."""
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "marker": "complete", "metadata": {}},
+    )
+    with caplog.at_level(logging.WARNING):
+        body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+        await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["marker"] == "complete"
+    assert body["metadata"]["stale"] is True
+    assert "came back partial, keeping the complete entry" in caplog.text
+    # the retry waits one partial TTL: an immediate second read starts no compute
+    again = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert (
+        again["status"] == "ok"
+        and again["metadata"]["last_refresh"] == "partial_dropped"
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_complete_refresh_replaces_after_a_dropped_partial(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT[key] = monotonic() - 60
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert analysis._ROUND_SCOPED_CACHE[key][0] > monotonic() - 5
+    assert key not in analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT
+
+
+@pytest.mark.asyncio
+async def test_a_lone_partial_entry_is_retried_after_the_partial_ttl(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 40,
+        {"status": "partial", "metadata": {}},
+    )
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert body["metadata"]["stale"] is True
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["status"] == "ok"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_partial_refresh_replaces_a_lone_partial_entry(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 40,
+        {"status": "partial", "metadata": {}},
+    )
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert analysis._ROUND_SCOPED_CACHE[key][0] > monotonic() - 5
+    assert key not in analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT
