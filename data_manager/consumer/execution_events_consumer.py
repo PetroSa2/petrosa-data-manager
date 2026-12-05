@@ -658,6 +658,10 @@ class _KeyedExecutionEvent(ExecutionEvent):
     event_key: str
 
 
+class MySqlRejectedRows(RuntimeError):
+    """MySQL answered and rejected rows (as opposed to being unreachable)."""
+
+
 async def copy_events_to_mysql(
     db_manager: Any, keyed_events: list[tuple[str, ExecutionEvent]]
 ) -> int:
@@ -679,7 +683,7 @@ async def copy_events_to_mysql(
         natural_key="event_key",
     )
     if getattr(result, "failed", 0):
-        raise RuntimeError(f"MySQL write failed for {result.failed} rows")
+        raise MySqlRejectedRows(f"MySQL write failed for {result.failed} rows")
     adapter = getattr(db_manager, "mongodb_adapter", None)
     if adapter is not None and getattr(adapter, "db", None) is not None:
         await adapter.db[EXECUTION_EVENTS_COLLECTION].update_many(
@@ -700,6 +704,31 @@ RECOPY_BATCH = int(os.getenv("EXECUTION_EVENTS_RECOPY_BATCH", "200"))
 RECOPY_GRACE_SECONDS = float(os.getenv("EXECUTION_EVENTS_RECOPY_GRACE_SECONDS", "300"))
 _RECOPY_MAX_TIME_MS = 10_000
 _RECOPY_MAX_SKIPPED = 1000
+#: A full batch means a backlog: the next run starts after this pause instead of the interval.
+RECOPY_BACKLOG_PAUSE_SECONDS = float(
+    os.getenv("EXECUTION_EVENTS_RECOPY_BACKLOG_PAUSE_SECONDS", "5")
+)
+#: Covers the unstamped scan. A partial index cannot (Mongo allows only `$exists: true` in a partial filter),
+#: so a missing `mysql_copied_at` is the index's null key and the read is [null] x [received_at < cutoff].
+RECOPY_INDEX_NAME = "mysql_copied_at_received_at"
+RECOPY_INDEX_KEYS = [("mysql_copied_at", 1), ("received_at", 1)]
+
+
+async def ensure_recopy_index(db_manager: Any) -> None:
+    """Create the re-copy scan index on its own. A failure is an ERROR naming it and never raises."""
+    try:
+        collection = db_manager.mongodb_adapter.db[EXECUTION_EVENTS_COLLECTION]
+        await collection.create_index(
+            RECOPY_INDEX_KEYS, name=RECOPY_INDEX_NAME, background=True
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to ensure index %s on %s: %s: %s",
+            RECOPY_INDEX_NAME,
+            EXECUTION_EVENTS_COLLECTION,
+            type(exc).__name__,
+            exc,
+        )
 
 
 class ExecutionEventsRecopy:
@@ -707,9 +736,11 @@ class ExecutionEventsRecopy:
 
     MySQL is the permanent lake: rows are only inserted, never updated or deleted. A run reads at
     most `RECOPY_BATCH` documents older than the grace period (so the live dual-write is not raced),
-    oldest first, with no lower age limit.
-    shortcut: the filter on a missing `mysql_copied_at` cannot use an index, so the read walks the
-    timestamp index from the oldest; move to a partial or sparse flag if the scan gets slow.
+    oldest `received_at` first, through the `RECOPY_INDEX_NAME` index, with no lower age limit.
+    A document MySQL permanently rejects is logged once at ERROR, counted, and skipped for the life of
+    the process; the Mongo document is not changed.
+    shortcut: the skip set is in memory and capped at `_RECOPY_MAX_SKIPPED`, so a restart retries each
+    poison row once; move to a Mongo failure mark if poison rows become common.
     """
 
     def __init__(self, db_manager: Any, leader_election: Any = None) -> None:
@@ -717,11 +748,49 @@ class ExecutionEventsRecopy:
         self.leader_election = leader_election
         self.running = False
         self._skipped: set[str] = set()
+        self._last_read = 0
 
     def _is_leader(self) -> bool:
         if not self.leader_election:
             return True
         return bool(getattr(self.leader_election, "is_leader", False))
+
+    def _skip(self, key: str, reason: str, exc: Exception) -> None:
+        # Left unstamped and skipped from now on, so it cannot block the oldest-first batch.
+        if len(self._skipped) < _RECOPY_MAX_SKIPPED:
+            self._skipped.add(key)
+        metrics.EXECUTION_EVENTS_RECOPY_SKIPPED.labels(reason=reason).inc()
+        logger.error(
+            "execution_events recopy skipped %s (%s): %s: %s",
+            key,
+            reason,
+            type(exc).__name__,
+            exc,
+        )
+
+    async def _copy(self, keyed: list[tuple[str, ExecutionEvent]]) -> int:
+        """Copy a batch. On failure, copy row by row to isolate rows MySQL rejects for good.
+
+        When no row of a batch copies, MySQL is down and the first error is raised (nothing is skipped).
+        A single row is skipped only when MySQL answered that it rejected it.
+        """
+        try:
+            return await copy_events_to_mysql(self.db_manager, keyed)
+        except Exception as batch_exc:
+            if len(keyed) == 1 and not isinstance(batch_exc, MySqlRejectedRows):
+                raise
+            copied = 0
+            failures: list[tuple[str, Exception]] = []
+            for item in keyed:
+                try:
+                    copied += await copy_events_to_mysql(self.db_manager, [item])
+                except Exception as row_exc:
+                    failures.append((item[0], row_exc))
+            if not copied and len(keyed) > 1:
+                raise batch_exc
+            for key, row_exc in failures:
+                self._skip(key, "mysql_rejected", row_exc)
+            return copied
 
     async def run_once(self, now: datetime | None = None) -> int:
         mongodb = self.db_manager.mongodb_adapter
@@ -740,10 +809,12 @@ class ExecutionEventsRecopy:
         documents = await (
             mongodb.db[EXECUTION_EVENTS_COLLECTION]
             .find(query, max_time_ms=_RECOPY_MAX_TIME_MS)
-            .sort("timestamp", 1)
+            .sort("received_at", 1)
+            .batch_size(RECOPY_BATCH)
             .limit(RECOPY_BATCH)
             .to_list(length=RECOPY_BATCH)
         )
+        self._last_read = len(documents)
         keyed: list[tuple[str, ExecutionEvent]] = []
         for document in documents:
             key = str(document["_id"])
@@ -755,21 +826,14 @@ class ExecutionEventsRecopy:
                 }
                 keyed.append((key, ExecutionEvent(**fields)))
             except Exception as exc:
-                # Left unstamped and skipped from now on, so it cannot block the oldest-first batch.
-                if len(self._skipped) < _RECOPY_MAX_SKIPPED:
-                    self._skipped.add(key)
-                logger.error(
-                    "execution_events recopy skipped %s: %s: %s",
-                    key,
-                    type(exc).__name__,
-                    exc,
-                )
+                self._skip(key, "invalid_document", exc)
         if not keyed:
             return 0
-        return await copy_events_to_mysql(self.db_manager, keyed)
+        return await self._copy(keyed)
 
     async def start(self) -> None:
         self.running = True
+        await ensure_recopy_index(self.db_manager)
         while self.running:
             if self._is_leader():
                 try:
@@ -785,4 +849,8 @@ class ExecutionEventsRecopy:
                         type(exc).__name__,
                         exc,
                     )
-            await asyncio.sleep(RECOPY_INTERVAL_SECONDS)
+            await asyncio.sleep(
+                RECOPY_BACKLOG_PAUSE_SECONDS
+                if self._last_read >= RECOPY_BATCH
+                else RECOPY_INTERVAL_SECONDS
+            )

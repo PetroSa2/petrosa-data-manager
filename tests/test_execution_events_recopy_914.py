@@ -1,5 +1,6 @@
 """Re-copy of Mongo execution_events without mysql_copied_at, insert-only on event_key (#914)."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -24,11 +25,17 @@ class FakeMysql:
         self.fail = fail
         self.fail_rows = fail_rows
         self.calls = 0
+        self.reject: set[str] = set()
+        self.reject_as_failed = False
 
     def write(self, events, collection, insert_only=False, natural_key=None):
         self.calls += 1
         if self.fail:
             raise ConnectionError("mysql is down")
+        if any(e.event_key in self.reject for e in events):
+            if self.reject_as_failed:
+                return SimpleNamespace(inserted=0, duplicates=0, failed=len(events))
+            raise ValueError("Data too long for column 'event_key'")
         assert insert_only and natural_key == "event_key"
         assert collection == "execution_events"
         inserted = 0
@@ -45,6 +52,14 @@ class FakeCollection:
     def __init__(self, documents):
         self.documents = documents
         self.queries = []
+        self.cursors = []
+        self.indexes = []
+        self.index_error = None
+
+    async def create_index(self, keys, **kwargs):
+        if self.index_error:
+            raise self.index_error
+        self.indexes.append((keys, kwargs))
 
     def find(self, query, **kwargs):
         self.queries.append(query)
@@ -57,8 +72,9 @@ class FakeCollection:
             and d["received_at"] < cutoff
             and d["_id"] not in skipped
         ]
-        found.sort(key=lambda d: d["timestamp"])
-        return _Cursor(found)
+        cursor = _Cursor(found)
+        self.cursors.append(cursor)
+        return cursor
 
     async def update_many(self, query, update):
         for document in self.documents:
@@ -73,7 +89,13 @@ class _Cursor:
     def __init__(self, found):
         self.found = found
 
-    def sort(self, *_):
+    def sort(self, field, direction=1):
+        self.sort_args = (field, direction)
+        self.found.sort(key=lambda d: d[field], reverse=direction < 0)
+        return self
+
+    def batch_size(self, n):
+        self.batch = n
         return self
 
     def limit(self, n):
@@ -188,8 +210,7 @@ async def test_failed_rows_in_the_write_result_are_not_stamped():
     doc = _document("o1:filled", 3600)
     manager, _ = _manager([doc], FakeMysql(fail_rows=1))
 
-    with pytest.raises(RuntimeError):
-        await ExecutionEventsRecopy(manager).run_once(now=NOW)
+    assert await ExecutionEventsRecopy(manager).run_once(now=NOW) == 0
     assert "mysql_copied_at" not in doc
 
 
@@ -287,3 +308,207 @@ async def test_without_mysql_nothing_runs_and_the_skipped_ids_are_excluded_next_
     )
     await ExecutionEventsConsumer(db_manager=manager)._dual_write_mysql(event)
     assert len(collection.queries) == 2
+
+
+def _recopy_counter(reason):
+    return mod.metrics.EXECUTION_EVENTS_RECOPY_SKIPPED.labels(
+        reason=reason
+    )._value.get()
+
+
+@pytest.mark.asyncio
+async def test_oldest_received_first_even_when_event_time_order_differs(monkeypatch):
+    monkeypatch.setattr(mod, "RECOPY_BATCH", 2)
+    docs = [_document(f"o{i}:filled", 4000 - i * 100) for i in range(4)]
+    docs[0]["timestamp"] = NOW  # newest event time, oldest receipt
+    docs.reverse()
+    mysql = FakeMysql()
+    manager, collection = _manager(docs, mysql)
+
+    assert await ExecutionEventsRecopy(manager).run_once(now=NOW) == 2
+    assert list(mysql.rows) == ["o0:filled", "o1:filled"]
+    cursor = collection.cursors[0]
+    assert cursor.sort_args == ("received_at", 1)
+    assert cursor.batch == 2
+
+
+@pytest.mark.asyncio
+async def test_event_key_of_a_persisted_event_is_what_recopy_and_dual_write_use():
+    stored = []
+
+    class Coll:
+        async def insert_one(self, doc):
+            stored.append(doc)
+
+    mysql = FakeMysql()
+    manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(
+            db={"execution_events": Coll()}, _prepare_for_bson=lambda d: d
+        ),
+        mysql_adapter=mysql,
+    )
+    consumer = ExecutionEventsConsumer(db_manager=manager)
+    with_order = ExecutionEvent(
+        decision_id="d",
+        strategy_id="s",
+        order_id="o9",
+        event_type="filled",
+        timestamp=NOW,
+    )
+    no_order = ExecutionEvent(
+        decision_id="d",
+        strategy_id="s",
+        order_id="",
+        event_type="rejected",
+        timestamp=NOW,
+        reason="why",
+        payload={},
+    )
+    assert await consumer._persist(with_order) is True
+    assert await consumer._persist(no_order) is True
+    await asyncio.gather(*consumer._mysql_persist_tasks)
+
+    assert [d["_id"] for d in stored] == [
+        "o9:filled",
+        f"s:rejected:{NOW.isoformat()}:why:rejected",
+    ]
+    assert list(mysql.rows) == [d["_id"] for d in stored]
+
+
+@pytest.mark.asyncio
+async def test_a_row_mysql_rejects_is_skipped_once_and_the_rest_are_copied(caplog):
+    before = _recopy_counter("mysql_rejected")
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(3)]
+    mysql = FakeMysql()
+    mysql.reject = {"o0:filled"}
+    manager, collection = _manager(docs, mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    with caplog.at_level(logging.ERROR):
+        assert await job.run_once(now=NOW) == 2
+    assert sorted(mysql.rows) == ["o1:filled", "o2:filled"]
+    assert "mysql_copied_at" not in docs[0] and "mysql_copied_at" in docs[1]
+    errors = [r for r in caplog.records if "o0:filled" in r.getMessage()]
+    assert len(errors) == 1 and "ValueError" in errors[0].getMessage()
+    assert "Data too long" in errors[0].getMessage()
+    assert _recopy_counter("mysql_rejected") == before + 1
+
+    caplog.clear()
+    assert await job.run_once(now=NOW) == 0
+    assert collection.queries[-1]["_id"] == {"$nin": ["o0:filled"]}
+    assert not caplog.records
+    assert docs[0] == {k: v for k, v in docs[0].items() if k != "mysql_copied_at"}
+
+
+@pytest.mark.asyncio
+async def test_a_row_reported_as_failed_by_the_write_is_skipped_too():
+    docs = [_document("a:filled", 4000), _document("b:filled", 3000)]
+    mysql = FakeMysql()
+    mysql.reject, mysql.reject_as_failed = {"a:filled"}, True
+    manager, _ = _manager(docs, mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    assert await job.run_once(now=NOW) == 1
+    assert job._skipped == {"a:filled"}
+    assert list(mysql.rows) == ["b:filled"]
+
+
+@pytest.mark.asyncio
+async def test_a_lone_rejected_row_is_skipped_but_a_lone_outage_error_is_not():
+    doc = _document("a:filled", 4000)
+    mysql = FakeMysql()
+    mysql.reject, mysql.reject_as_failed = {"a:filled"}, True
+    manager, _ = _manager([doc], mysql)
+    job = ExecutionEventsRecopy(manager)
+    assert await job.run_once(now=NOW) == 0
+    assert job._skipped == {"a:filled"}
+
+    down = FakeMysql(fail=True)
+    manager, _ = _manager([_document("b:filled", 4000)], down)
+    job = ExecutionEventsRecopy(manager)
+    with pytest.raises(ConnectionError):
+        await job.run_once(now=NOW)
+    assert job._skipped == set()
+
+
+@pytest.mark.asyncio
+async def test_mysql_down_for_a_whole_batch_skips_nothing():
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(3)]
+    manager, _ = _manager(docs, FakeMysql(fail=True))
+    job = ExecutionEventsRecopy(manager)
+
+    with pytest.raises(ConnectionError):
+        await job.run_once(now=NOW)
+    assert job._skipped == set()
+
+
+@pytest.mark.asyncio
+async def test_skip_set_is_bounded(monkeypatch):
+    monkeypatch.setattr(mod, "_RECOPY_MAX_SKIPPED", 1)
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(3)]
+    mysql = FakeMysql()
+    mysql.reject = {"o0:filled", "o1:filled"}
+    manager, _ = _manager(docs, mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    await job.run_once(now=NOW)
+    assert job._skipped == {"o0:filled"}
+
+
+@pytest.mark.asyncio
+async def test_invalid_document_is_counted():
+    before = _recopy_counter("invalid_document")
+    bad = _document("bad:filled", 7000)
+    del bad["strategy_id"]
+    manager, _ = _manager([bad], FakeMysql())
+    await ExecutionEventsRecopy(manager).run_once(now=NOW)
+    assert _recopy_counter("invalid_document") == before + 1
+
+
+@pytest.mark.asyncio
+async def test_index_is_ensured_at_start_and_a_failure_logs_error_and_does_not_block(
+    monkeypatch, caplog
+):
+    manager, collection = _manager([], FakeMysql())
+    job = ExecutionEventsRecopy(manager)
+    collection.index_error = RuntimeError("atlas says no")
+
+    async def stop(_):
+        job.running = False
+
+    monkeypatch.setattr(mod.asyncio, "sleep", stop)
+    with caplog.at_level(logging.ERROR):
+        await job.start()
+    assert any(
+        r.levelno == logging.ERROR
+        and mod.RECOPY_INDEX_NAME in r.getMessage()
+        and "RuntimeError: atlas says no" in r.getMessage()
+        for r in caplog.records
+    )
+
+    collection.index_error = None
+    await mod.ensure_recopy_index(manager)
+    assert collection.indexes == [
+        (
+            [("mysql_copied_at", 1), ("received_at", 1)],
+            {"name": "mysql_copied_at_received_at", "background": True},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_full_batch_shortens_the_wait_before_the_next_run(monkeypatch):
+    monkeypatch.setattr(mod, "RECOPY_BATCH", 2)
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(2)]
+    manager, _ = _manager(docs, FakeMysql())
+    job = ExecutionEventsRecopy(manager)
+    waits = []
+
+    async def stop(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            job.running = False
+
+    monkeypatch.setattr(mod.asyncio, "sleep", stop)
+    await job.start()
+    assert waits == [mod.RECOPY_BACKLOG_PAUSE_SECONDS, mod.RECOPY_INTERVAL_SECONDS]
