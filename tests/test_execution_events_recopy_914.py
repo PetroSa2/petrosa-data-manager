@@ -30,9 +30,18 @@ class FakeMysql:
         self.reject: set[str] = set()
         self.reject_as_failed = False
         self.outage: set[str] = set()
+        self.spare_flags: list[bool] = []
 
-    def write(self, events, collection, insert_only=False, natural_key=None):
+    def write(
+        self,
+        events,
+        collection,
+        insert_only=False,
+        natural_key=None,
+        data_errors_spare_breaker=False,
+    ):
         self.calls += 1
+        self.spare_flags.append(data_errors_spare_breaker)
         if self.fail:
             raise ConnectionError("mysql is down")
         if any(e.event_key in self.reject for e in events):
@@ -289,6 +298,8 @@ async def test_redelivered_event_does_not_overwrite_the_mysql_row():
     await consumer._dual_write_mysql(again, "o1:filled")
 
     assert len(mysql.rows) == 1
+    # the live writer keeps the breaker's normal accounting
+    assert mysql.spare_flags == [False, False]
     assert mysql.rows["o1:filled"].price == 1.0
 
 
@@ -543,6 +554,12 @@ async def test_a_deadlock_on_the_first_row_poisons_nothing():
     assert not any("mysql_copied_at" in d for d in docs)
 
 
+def _driver_error(kind, code):
+    import pymysql.err
+
+    return kind("INSERT", {}, pymysql.err.OperationalError(code, f"mysql {code}"))
+
+
 @pytest.mark.parametrize(
     ("exc", "permanent"),
     [
@@ -558,6 +575,14 @@ async def test_a_deadlock_on_the_first_row_poisons_nothing():
         (OperationalError("INSERT", {}, Exception("1205 lock wait timeout")), False),
         (OperationalError("INSERT", {}, Exception("1040 too many connections")), False),
         (OperationalError("INSERT", {}, Exception("2006 server has gone away")), False),
+        (_driver_error(OperationalError, 1292), True),
+        (_driver_error(OperationalError, 1411), True),
+        (_driver_error(OperationalError, 1264), True),
+        (_driver_error(OperationalError, 1265), True),
+        (_driver_error(OperationalError, 1406), True),
+        (_driver_error(OperationalError, 1366), True),
+        (_driver_error(OperationalError, 1213), False),
+        (_driver_error(OperationalError, 9999), False),
     ],
 )
 def test_error_classification(exc, permanent):
@@ -634,3 +659,135 @@ async def test_a_full_batch_shortens_the_wait_before_the_next_run(monkeypatch):
     monkeypatch.setattr(mod.asyncio, "sleep", stop)
     await job.start()
     assert waits == [mod.RECOPY_BACKLOG_PAUSE_SECONDS, mod.RECOPY_INTERVAL_SECONDS]
+
+
+class _RealAdapterEngine:
+    """Engine for a real MySQLAdapter: the key count answers 0, the insert fails per row key."""
+
+    def __init__(self, poison, transient=()):
+        self.poison, self.transient, self.inserted = poison, set(transient), []
+
+    def connect(self):
+        return self
+
+    def begin(self):
+        return self
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def execute(self, stmt, records=None):
+        if records is None:
+            return SimpleNamespace(scalar=lambda: 0)
+        keys = {r["event_key"] for r in records}
+        if keys & self.transient:
+            raise _driver_error(OperationalError, 2013)
+        if keys & self.poison:
+            raise _driver_error(OperationalError, 1292)
+        self.inserted.extend(sorted(keys))
+        return SimpleNamespace(rowcount=len(records))
+
+
+def _real_adapter(engine):
+    from data_manager.db.mysql_adapter import MySQLAdapter
+
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
+    adapter._connected = True
+    adapter._ensure_connected = lambda: engine
+    adapter._get_table = lambda _collection: _EXECUTION_TABLE
+    return adapter
+
+
+def _execution_table():
+    import sqlalchemy as sa
+
+    meta = sa.MetaData()
+    return sa.Table(
+        "execution_events",
+        meta,
+        sa.Column("id", sa.String(36), primary_key=True),
+        sa.Column("event_key", sa.String(64)),
+        sa.Column("decision_id", sa.String(64)),
+        sa.Column("strategy_id", sa.String(64)),
+        sa.Column("order_id", sa.String(64)),
+        sa.Column("event_type", sa.String(64)),
+        sa.Column("timestamp", sa.DateTime()),
+        sa.Column("payload", sa.JSON()),
+        sa.Column("received_at", sa.DateTime()),
+    )
+
+
+_EXECUTION_TABLE = _execution_table()
+
+
+@pytest.mark.asyncio
+async def test_ten_poison_rows_in_a_row_leave_the_shared_breaker_closed(monkeypatch):
+    from data_manager.utils.circuit_breaker import CircuitBreakerState
+
+    monkeypatch.setattr(mod, "RECOPY_BATCH", 50)
+    docs = [_document("good:filled", 9000)] + [
+        _document(f"p{i}:filled", 8000 - i) for i in range(10)
+    ]
+    engine = _RealAdapterEngine(poison={f"p{i}:filled" for i in range(10)})
+    adapter = _real_adapter(engine)
+    manager, _ = _manager(docs, adapter)
+    live = _document("live:filled", 1)
+    breaker = adapter.circuit_breaker
+
+    assert await ExecutionEventsRecopy(manager).run_once(now=NOW) == 1
+    assert engine.inserted == ["good:filled"]
+    assert breaker.state is CircuitBreakerState.CLOSED
+    assert breaker.failure_count == 0
+    # a live write right after still goes through
+    event = ExecutionEvent(
+        **{k: v for k, v in live.items() if k in ExecutionEvent.model_fields}
+    )
+    result = adapter.write(
+        [event], "execution_events", insert_only=True, natural_key="event_key"
+    )
+    assert result.inserted == 1
+
+
+@pytest.mark.asyncio
+async def test_a_transient_error_still_counts_toward_the_shared_breaker():
+    engine = _RealAdapterEngine(poison=set(), transient={"t:filled"})
+    adapter = _real_adapter(engine)
+    manager, _ = _manager([_document("t:filled", 5000)], adapter)
+    with pytest.raises(DatabaseError):
+        await ExecutionEventsRecopy(manager).run_once(now=NOW)
+    assert adapter.circuit_breaker.failure_count == 1
+
+
+def test_live_write_data_errors_still_count_toward_the_breaker():
+    engine = _RealAdapterEngine(poison={"p:filled"})
+    adapter = _real_adapter(engine)
+    event = ExecutionEvent(
+        **{
+            k: v
+            for k, v in _document("p:filled", 5).items()
+            if k in ExecutionEvent.model_fields
+        }
+    )
+    for _ in range(5):
+        with pytest.raises(DatabaseError):
+            adapter.write(
+                [event], "execution_events", insert_only=True, natural_key="event_key"
+            )
+    assert adapter.circuit_breaker.state.value == "open"
+
+
+@pytest.mark.asyncio
+async def test_the_recopy_job_asks_the_adapter_to_spare_the_breaker():
+    mysql = FakeMysql()
+    manager, _ = _manager([_document("a:filled", 5000)], mysql)
+    await ExecutionEventsRecopy(manager).run_once(now=NOW)
+    assert mysql.spare_flags == [True]

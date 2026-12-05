@@ -10,10 +10,6 @@ from typing import Any
 
 from opentelemetry import trace
 from pymongo.errors import PyMongoError
-from sqlalchemy.exc import (
-    DataError as SQLDataError,
-    IntegrityError as SQLIntegrityError,
-)
 
 try:
     from petrosa_otel import (
@@ -44,6 +40,7 @@ from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
+from data_manager.utils.retry import is_permanent_data_error
 
 logger = logging.getLogger(__name__)
 
@@ -678,23 +675,23 @@ def is_permanent_row_error(exc: BaseException) -> bool:
     cause: BaseException | None = exc
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
-        if isinstance(
-            cause,
-            MySqlRejectedRows | TemporalValueError | SQLDataError | SQLIntegrityError,
-        ):
+        if isinstance(cause, MySqlRejectedRows | TemporalValueError):
             return True
         cause = cause.__cause__
-    return False
+    return is_permanent_data_error(exc)
 
 
 async def copy_events_to_mysql(
-    db_manager: Any, keyed_events: list[tuple[str, ExecutionEvent]]
+    db_manager: Any,
+    keyed_events: list[tuple[str, ExecutionEvent]],
+    recopy: bool = False,
 ) -> int:
     """Insert-only MySQL write on `event_key`, then stamp `mysql_copied_at` in Mongo.
 
     An existing MySQL row is never changed. The stamp is set only after the MySQL write
     returns without failures; it is kept if already present, so two pods can run this.
-    Raises when MySQL fails: nothing is stamped then.
+    Raises when MySQL fails: nothing is stamped then. `recopy=True` (the re-copy job only) keeps
+    row-data errors out of the shared MySQL circuit breaker, which the live writers also use.
     """
     rows = [
         _KeyedExecutionEvent(**event.model_dump(), event_key=key)
@@ -706,6 +703,7 @@ async def copy_events_to_mysql(
         EXECUTION_EVENTS_COLLECTION,
         insert_only=True,
         natural_key="event_key",
+        **({"data_errors_spare_breaker": True} if recopy else {}),
     )
     if getattr(result, "failed", 0):
         raise MySqlRejectedRows(f"MySQL write failed for {result.failed} rows")
@@ -815,14 +813,16 @@ class ExecutionEventsRecopy:
         (see `is_permanent_row_error`) makes it poison.
         """
         try:
-            return await copy_events_to_mysql(self.db_manager, keyed)
+            return await copy_events_to_mysql(self.db_manager, keyed, recopy=True)
         except Exception as batch_exc:
             if not is_permanent_row_error(batch_exc):
                 raise
             copied = 0
             for item in keyed:
                 try:
-                    copied += await copy_events_to_mysql(self.db_manager, [item])
+                    copied += await copy_events_to_mysql(
+                        self.db_manager, [item], recopy=True
+                    )
                 except Exception as row_exc:
                     if not is_permanent_row_error(row_exc):
                         self._commit_poison()
