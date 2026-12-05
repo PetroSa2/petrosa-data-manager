@@ -6,12 +6,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from data_manager.consumer import execution_events_consumer as mod
 from data_manager.consumer.execution_events_consumer import (
     ExecutionEventsConsumer,
     ExecutionEventsRecopy,
 )
+from data_manager.db.base_adapter import DatabaseError
 from data_manager.models.execution_event import ExecutionEvent
 
 NOW = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
@@ -27,6 +29,7 @@ class FakeMysql:
         self.calls = 0
         self.reject: set[str] = set()
         self.reject_as_failed = False
+        self.outage: set[str] = set()
 
     def write(self, events, collection, insert_only=False, natural_key=None):
         self.calls += 1
@@ -35,7 +38,13 @@ class FakeMysql:
         if any(e.event_key in self.reject for e in events):
             if self.reject_as_failed:
                 return SimpleNamespace(inserted=0, duplicates=0, failed=len(events))
-            raise ValueError("Data too long for column 'event_key'")
+            raise DatabaseError("Error in MySQL write: Data too long") from DataError(
+                "INSERT", {}, Exception("1406 Data too long for column 'event_key'")
+            )
+        if any(e.event_key in self.outage for e in events):
+            raise DatabaseError("Error in MySQL write: lost connection") from (
+                OperationalError("INSERT", {}, Exception("2013 lost connection"))
+            )
         assert insert_only and natural_key == "event_key"
         assert collection == "execution_events"
         inserted = 0
@@ -65,12 +74,14 @@ class FakeCollection:
         self.queries.append(query)
         cutoff = query["received_at"]["$lt"]
         skipped = set(query.get("_id", {}).get("$nin", []))
+        floor = query["received_at"].get("$gte")
         found = [
             d
             for d in self.documents
             if "mysql_copied_at" not in d
             and d["received_at"] < cutoff
             and d["_id"] not in skipped
+            and (floor is None or d["received_at"] >= floor)
         ]
         cursor = _Cursor(found)
         self.cursors.append(cursor)
@@ -78,9 +89,9 @@ class FakeCollection:
 
     async def update_many(self, query, update):
         for document in self.documents:
-            if (
-                document["_id"] in query["_id"]["$in"]
-                and "mysql_copied_at" not in document
+            unstamped_only = query.get("mysql_copied_at") == {"$exists": False}
+            if document["_id"] in query["_id"]["$in"] and (
+                not unstamped_only or "mysql_copied_at" not in document
             ):
                 document.update(update["$set"])
 
@@ -167,6 +178,18 @@ async def test_two_runs_on_two_pods_leave_one_row_and_keep_first_stamp():
 
     assert len(mysql.rows) == 1
     assert doc["mysql_copied_at"] >= first
+
+
+@pytest.mark.asyncio
+async def test_a_copy_keeps_an_existing_stamp():
+    first = NOW - timedelta(days=1)
+    doc = _document("o1:filled", 3600, mysql_copied_at=first)
+    manager, _ = _manager([doc], FakeMysql())
+    event = ExecutionEvent(
+        strategy_id="s", order_id="o1", event_type="filled", timestamp=NOW
+    )
+    await mod.copy_events_to_mysql(manager, [("o1:filled", event)])
+    assert doc["mysql_copied_at"] == first
 
 
 @pytest.mark.asyncio
@@ -389,12 +412,13 @@ async def test_a_row_mysql_rejects_is_skipped_once_and_the_rest_are_copied(caplo
     assert sorted(mysql.rows) == ["o1:filled", "o2:filled"]
     assert "mysql_copied_at" not in docs[0] and "mysql_copied_at" in docs[1]
     errors = [r for r in caplog.records if "o0:filled" in r.getMessage()]
-    assert len(errors) == 1 and "ValueError" in errors[0].getMessage()
+    assert len(errors) == 1 and "DatabaseError" in errors[0].getMessage()
     assert "Data too long" in errors[0].getMessage()
     assert _recopy_counter("mysql_rejected") == before + 1
 
     caplog.clear()
     assert await job.run_once(now=NOW) == 0
+    assert collection.queries[-1]["received_at"]["$gte"] == docs[0]["received_at"]
     assert collection.queries[-1]["_id"] == {"$nin": ["o0:filled"]}
     assert not caplog.records
     assert docs[0] == {k: v for k, v in docs[0].items() if k != "mysql_copied_at"}
@@ -409,7 +433,7 @@ async def test_a_row_reported_as_failed_by_the_write_is_skipped_too():
     job = ExecutionEventsRecopy(manager)
 
     assert await job.run_once(now=NOW) == 1
-    assert job._skipped == {"a:filled"}
+    assert job._cursor_ids == {"a:filled"}
     assert list(mysql.rows) == ["b:filled"]
 
 
@@ -421,38 +445,136 @@ async def test_a_lone_rejected_row_is_skipped_but_a_lone_outage_error_is_not():
     manager, _ = _manager([doc], mysql)
     job = ExecutionEventsRecopy(manager)
     assert await job.run_once(now=NOW) == 0
-    assert job._skipped == {"a:filled"}
+    assert job._cursor_ids == {"a:filled"}
 
     down = FakeMysql(fail=True)
     manager, _ = _manager([_document("b:filled", 4000)], down)
     job = ExecutionEventsRecopy(manager)
     with pytest.raises(ConnectionError):
         await job.run_once(now=NOW)
-    assert job._skipped == set()
+    assert job._cursor is None
 
 
 @pytest.mark.asyncio
 async def test_mysql_down_for_a_whole_batch_skips_nothing():
     docs = [_document(f"o{i}:filled", 4000 - i) for i in range(3)]
-    manager, _ = _manager(docs, FakeMysql(fail=True))
+    mysql = FakeMysql(fail=True)
+    manager, _ = _manager(docs, mysql)
     job = ExecutionEventsRecopy(manager)
 
     with pytest.raises(ConnectionError):
         await job.run_once(now=NOW)
-    assert job._skipped == set()
+    assert job._cursor is None
+    assert mysql.calls == 1
 
 
 @pytest.mark.asyncio
-async def test_skip_set_is_bounded(monkeypatch):
-    monkeypatch.setattr(mod, "_RECOPY_MAX_SKIPPED", 1)
-    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(3)]
+async def test_a_tail_of_several_poison_rows_is_skipped_and_logged_once(caplog):
+    docs = [_document("good:filled", 5000)] + [
+        _document(f"p{i}:filled", 4000 - i) for i in range(5)
+    ]
     mysql = FakeMysql()
-    mysql.reject = {"o0:filled", "o1:filled"}
+    mysql.reject = {f"p{i}:filled" for i in range(5)}
+    manager, collection = _manager(docs, mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    with caplog.at_level(logging.ERROR):
+        assert await job.run_once(now=NOW) == 1
+        assert len(caplog.records) == 5
+        caplog.clear()
+        assert await job.run_once(now=NOW) == 0
+        assert await job.run_once(now=NOW) == 0
+    assert not caplog.records
+    assert job._cursor == docs[5]["received_at"]
+    assert job._cursor_ids == {"p4:filled"}
+    assert collection.cursors[-1].found == []
+    assert [d["_id"] for d in docs if "mysql_copied_at" not in d] == [
+        f"p{i}:filled" for i in range(5)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_more_poison_rows_than_one_batch_do_not_block_later_rows(monkeypatch):
+    monkeypatch.setattr(mod, "RECOPY_BATCH", 2)
+    docs = [_document(f"p{i}:filled", 6000 - i) for i in range(5)]
+    docs.append(_document("good:filled", 1000))
+    mysql = FakeMysql()
+    mysql.reject = {f"p{i}:filled" for i in range(5)}
     manager, _ = _manager(docs, mysql)
     job = ExecutionEventsRecopy(manager)
 
-    await job.run_once(now=NOW)
-    assert job._skipped == {"o0:filled"}
+    for _ in range(4):
+        await job.run_once(now=NOW)
+    assert list(mysql.rows) == ["good:filled"]
+
+
+@pytest.mark.asyncio
+async def test_a_mid_batch_outage_poisons_nothing_and_stamps_nothing_past_it(caplog):
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(4)]
+    docs[0]["_id"] = "o0:filled"
+    mysql = FakeMysql()
+    mysql.reject = {"o0:filled"}
+    mysql.outage = {"o1:filled"}
+    manager, _ = _manager(docs, mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    with pytest.raises(DatabaseError, match="lost connection"):
+        await job.run_once(now=NOW)
+    assert [("mysql_copied_at" in d) for d in docs] == [False, False, False, False]
+    assert job._cursor == docs[0]["received_at"] and job._cursor_ids == {"o0:filled"}
+    assert "o1:filled" not in job._cursor_ids
+
+    mysql.outage = set()
+    assert await job.run_once(now=NOW) == 3
+    assert [("mysql_copied_at" in d) for d in docs] == [False, True, True, True]
+
+
+@pytest.mark.asyncio
+async def test_a_deadlock_on_the_first_row_poisons_nothing():
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(3)]
+    mysql = FakeMysql()
+    mysql.outage = {"o0:filled"}
+    manager, _ = _manager(docs, mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    with pytest.raises(DatabaseError):
+        await job.run_once(now=NOW)
+    assert job._cursor is None and job._cursor_ids == set()
+    assert not any("mysql_copied_at" in d for d in docs)
+
+
+@pytest.mark.parametrize(
+    ("exc", "permanent"),
+    [
+        (ConnectionError("down"), False),
+        (TimeoutError("slow"), False),
+        (ValueError("config"), False),
+        (DatabaseError("wrapped"), False),
+        (mod.MySqlRejectedRows("rejected"), True),
+        (mod.TemporalValueError("bad time"), True),
+        (DataError("INSERT", {}, Exception("1366 incorrect value")), True),
+        (IntegrityError("INSERT", {}, Exception("1048 column cannot be null")), True),
+        (OperationalError("INSERT", {}, Exception("1213 deadlock")), False),
+        (OperationalError("INSERT", {}, Exception("1205 lock wait timeout")), False),
+        (OperationalError("INSERT", {}, Exception("1040 too many connections")), False),
+        (OperationalError("INSERT", {}, Exception("2006 server has gone away")), False),
+    ],
+)
+def test_error_classification(exc, permanent):
+    assert mod.is_permanent_row_error(exc) is permanent
+
+
+def test_a_wrapped_driver_error_is_classified_by_its_cause():
+    def wrapped(cause):
+        try:
+            raise DatabaseError("Error in MySQL write") from cause
+        except DatabaseError as exc:
+            return exc
+
+    data = DataError("INSERT", {}, Exception("1406 data too long"))
+    gone = OperationalError("INSERT", {}, Exception("2013 lost connection"))
+    assert mod.is_permanent_row_error(wrapped(data)) is True
+    assert mod.is_permanent_row_error(wrapped(gone)) is False
 
 
 @pytest.mark.asyncio

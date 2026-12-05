@@ -10,6 +10,10 @@ from typing import Any
 
 from opentelemetry import trace
 from pymongo.errors import PyMongoError
+from sqlalchemy.exc import (
+    DataError as SQLDataError,
+    IntegrityError as SQLIntegrityError,
+)
 
 try:
     from petrosa_otel import (
@@ -34,6 +38,7 @@ import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
 from data_manager.consumer.nats_metrics import record_latency, record_received
+from data_manager.db.base_adapter import TemporalValueError
 from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
@@ -662,6 +667,26 @@ class MySqlRejectedRows(RuntimeError):
     """MySQL answered and rejected rows (as opposed to being unreachable)."""
 
 
+def is_permanent_row_error(exc: BaseException) -> bool:
+    """True only for an error caused by the row's own data (rejected, bad value, data error).
+
+    Everything else is transient or unknown (OperationalError, timeouts, lost connection, deadlock,
+    lock wait, too many connections, open circuit breaker) and must never mark a row poison. The
+    MySQL adapter wraps driver errors in DatabaseError `from` the original, so the cause chain is read.
+    """
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(
+            cause,
+            MySqlRejectedRows | TemporalValueError | SQLDataError | SQLIntegrityError,
+        ):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 async def copy_events_to_mysql(
     db_manager: Any, keyed_events: list[tuple[str, ExecutionEvent]]
 ) -> int:
@@ -703,7 +728,6 @@ RECOPY_INTERVAL_SECONDS = float(
 RECOPY_BATCH = int(os.getenv("EXECUTION_EVENTS_RECOPY_BATCH", "200"))
 RECOPY_GRACE_SECONDS = float(os.getenv("EXECUTION_EVENTS_RECOPY_GRACE_SECONDS", "300"))
 _RECOPY_MAX_TIME_MS = 10_000
-_RECOPY_MAX_SKIPPED = 1000
 #: A full batch means a backlog: the next run starts after this pause instead of the interval.
 RECOPY_BACKLOG_PAUSE_SECONDS = float(
     os.getenv("EXECUTION_EVENTS_RECOPY_BACKLOG_PAUSE_SECONDS", "5")
@@ -737,17 +761,23 @@ class ExecutionEventsRecopy:
     MySQL is the permanent lake: rows are only inserted, never updated or deleted. A run reads at
     most `RECOPY_BATCH` documents older than the grace period (so the live dual-write is not raced),
     oldest `received_at` first, through the `RECOPY_INDEX_NAME` index, with no lower age limit.
-    A document MySQL permanently rejects is logged once at ERROR, counted, and skipped for the life of
-    the process; the Mongo document is not changed.
-    shortcut: the skip set is in memory and capped at `_RECOPY_MAX_SKIPPED`, so a restart retries each
-    poison row once; move to a Mongo failure mark if poison rows become common.
+    A document MySQL permanently rejects (a data error on that row) is logged once at ERROR, counted, and
+    passed by a keyset cursor, however many there are; the Mongo document is not changed. A transient
+    MySQL error aborts the run without marking any row.
+    shortcut: the cursor is in memory, so a restart retries each poison row once; move to a Mongo
+    failure mark if poison rows become common.
     """
 
     def __init__(self, db_manager: Any, leader_election: Any = None) -> None:
         self.db_manager = db_manager
         self.leader_election = leader_election
         self.running = False
-        self._skipped: set[str] = set()
+        # Keyset cursor: every row with received_at below it is copied or poison; `_cursor_ids` are the
+        # poison rows at exactly that time. Lost on restart, so a poison row is retried once then.
+        self._cursor: datetime | None = None
+        self._cursor_ids: set[str] = set()
+        self._pending_poison: list[tuple[str, Any, str, Exception]] = []
+        self._received_at: dict[str, Any] = {}
         self._last_read = 0
 
     def _is_leader(self) -> bool:
@@ -755,41 +785,49 @@ class ExecutionEventsRecopy:
             return True
         return bool(getattr(self.leader_election, "is_leader", False))
 
-    def _skip(self, key: str, reason: str, exc: Exception) -> None:
-        # Left unstamped and skipped from now on, so it cannot block the oldest-first batch.
-        if len(self._skipped) < _RECOPY_MAX_SKIPPED:
-            self._skipped.add(key)
-        metrics.EXECUTION_EVENTS_RECOPY_SKIPPED.labels(reason=reason).inc()
-        logger.error(
-            "execution_events recopy skipped %s (%s): %s: %s",
-            key,
-            reason,
-            type(exc).__name__,
-            exc,
-        )
+    def _poison(self, key: str, reason: str, exc: Exception) -> None:
+        # Left unstamped; the cursor moves past it when the run ends, so it is logged once.
+        self._pending_poison.append((key, self._received_at.get(key), reason, exc))
+
+    def _commit_poison(self) -> None:
+        """Move the keyset cursor past the poison rows found in order, log each once, count it."""
+        pending, self._pending_poison = self._pending_poison, []
+        for key, received_at, reason, exc in pending:
+            if received_at is not None:
+                if self._cursor is None or received_at > self._cursor:
+                    self._cursor, self._cursor_ids = received_at, set()
+                if received_at == self._cursor:
+                    self._cursor_ids.add(key)
+            metrics.EXECUTION_EVENTS_RECOPY_SKIPPED.labels(reason=reason).inc()
+            logger.error(
+                "execution_events recopy skipped %s (%s): %s: %s",
+                key,
+                reason,
+                type(exc).__name__,
+                exc,
+            )
 
     async def _copy(self, keyed: list[tuple[str, ExecutionEvent]]) -> int:
-        """Copy a batch. On failure, copy row by row to isolate rows MySQL rejects for good.
+        """Copy a batch; on a permanent data error copy row by row to find the rows MySQL rejects.
 
-        When no row of a batch copies, MySQL is down and the first error is raised (nothing is skipped).
-        A single row is skipped only when MySQL answered that it rejected it.
+        A transient error (connection lost, timeout, deadlock, ...) aborts the run at once: no row is
+        marked poison and nothing past the failure is stamped. Only a permanent error on one row
+        (see `is_permanent_row_error`) makes it poison.
         """
         try:
             return await copy_events_to_mysql(self.db_manager, keyed)
         except Exception as batch_exc:
-            if len(keyed) == 1 and not isinstance(batch_exc, MySqlRejectedRows):
+            if not is_permanent_row_error(batch_exc):
                 raise
             copied = 0
-            failures: list[tuple[str, Exception]] = []
             for item in keyed:
                 try:
                     copied += await copy_events_to_mysql(self.db_manager, [item])
                 except Exception as row_exc:
-                    failures.append((item[0], row_exc))
-            if not copied and len(keyed) > 1:
-                raise batch_exc
-            for key, row_exc in failures:
-                self._skip(key, "mysql_rejected", row_exc)
+                    if not is_permanent_row_error(row_exc):
+                        self._commit_poison()
+                        raise
+                    self._poison(item[0], "mysql_rejected", row_exc)
             return copied
 
     async def run_once(self, now: datetime | None = None) -> int:
@@ -800,12 +838,15 @@ class ExecutionEventsRecopy:
         ):
             return 0
         cutoff = (now or datetime.now(UTC)) - timedelta(seconds=RECOPY_GRACE_SECONDS)
+        received_at: dict[str, Any] = {"$lt": cutoff}
         query: dict[str, Any] = {
             "mysql_copied_at": {"$exists": False},
-            "received_at": {"$lt": cutoff},
+            "received_at": received_at,
         }
-        if self._skipped:
-            query["_id"] = {"$nin": list(self._skipped)}
+        if self._cursor is not None:
+            received_at["$gte"] = self._cursor
+            if self._cursor_ids:
+                query["_id"] = {"$nin": list(self._cursor_ids)}
         documents = await (
             mongodb.db[EXECUTION_EVENTS_COLLECTION]
             .find(query, max_time_ms=_RECOPY_MAX_TIME_MS)
@@ -815,7 +856,9 @@ class ExecutionEventsRecopy:
             .to_list(length=RECOPY_BATCH)
         )
         self._last_read = len(documents)
+        self._received_at = {str(d["_id"]): d.get("received_at") for d in documents}
         keyed: list[tuple[str, ExecutionEvent]] = []
+        invalid: list[tuple[str, Exception]] = []
         for document in documents:
             key = str(document["_id"])
             try:
@@ -826,10 +869,12 @@ class ExecutionEventsRecopy:
                 }
                 keyed.append((key, ExecutionEvent(**fields)))
             except Exception as exc:
-                self._skip(key, "invalid_document", exc)
-        if not keyed:
-            return 0
-        return await self._copy(keyed)
+                invalid.append((key, exc))
+        copied = await self._copy(keyed) if keyed else 0
+        for key, exc in invalid:
+            self._poison(key, "invalid_document", exc)
+        self._commit_poison()
+        return copied
 
     async def start(self) -> None:
         self.running = True
