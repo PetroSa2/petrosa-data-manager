@@ -1676,12 +1676,15 @@ class _StatusFilteringCollection:
     def __init__(self, rows):
         self.rows = rows
         self.calls = []
+        self.cursors = []
 
     def find(self, query, projection=None):
         self.calls.append((query, projection))
-        return _FakeCursor(
+        cursor = _FakeCursor(
             [row for row in self.rows if row.get("status") == query["status"]]
         )
+        self.cursors.append(cursor)
+        return cursor
 
 
 @pytest.mark.asyncio
@@ -2244,3 +2247,32 @@ def test_independent_fifo_model_matches_monotonic_snapshot_exits():
         )
         assert actual == pytest.approx(expected)
         assert book.report(now=T0 + timedelta(days=1))["accounted"] is True
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_limit_counts_rows_across_statuses(
+    monkeypatch,
+):
+    """#955: two reads per store (one per status) share one row cap, so splitting by status cannot lift it."""
+    from data_manager.db.repositories import ledger_repository
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    monkeypatch.setattr(ledger_repository, "LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT", 3)
+    positions = _StatusFilteringCollection(
+        [
+            {"status": "closed_externally", "entry_order_id": "a"},
+            {"status": "closed_externally", "entry_order_id": "b"},
+            {"status": "reconciled_to_exchange", "entry_order_id": "c"},
+            {"status": "reconciled_to_exchange", "entry_order_id": "d"},
+        ]
+    )
+    repo = LedgerRepository(
+        None,
+        SimpleNamespace(
+            db={"positions": positions, "strategy_positions": _FakeCollection([])}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="exceeded 3 rows"):
+        await repo.live_closed_entry_order_ids()
+    # The second read asks for no more than what is left of the cap, plus the sentinel row.
+    assert positions.cursors[1].limit_value == 2

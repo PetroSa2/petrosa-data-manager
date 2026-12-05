@@ -36,6 +36,10 @@ from data_manager.persistence_registry import ttl_policy_for_collection
 
 logger = logging.getLogger(__name__)
 
+#: Collections read by the rounds overlay's live closed-entry-order ids read (#955), and the index that covers it.
+OVERLAY_INDEX_COLLECTIONS = ("positions", "strategy_positions")
+OVERLAY_INDEX_NAME = "status_entry_order_id"
+
 # Matches a numeric UTC offset immediately followed by a literal "Z", e.g.
 # "2026-08-24T00:00:00+00:00Z" — the malformed double-suffix case from #263.
 _DOUBLE_TZ_SUFFIX_RE = re.compile(r"([+-]\d{2}:\d{2})Z$")
@@ -863,11 +867,6 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("status", ASCENDING), ("symbol", ASCENDING)]),
                     IndexModel([("strategy_id", ASCENDING), ("status", ASCENDING)]),
                     IndexModel([("entry_time", DESCENDING)]),
-                    # Covers the live closed-entry-order read of the rounds overlay (#955).
-                    IndexModel(
-                        [("status", ASCENDING), ("entry_order_id", ASCENDING)],
-                        name="status_entry_order_id",
-                    ),
                     IndexModel(
                         [
                             ("_mysql_copy_pending", ASCENDING),
@@ -882,10 +881,6 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("timestamp", ASCENDING)]),
                     IndexModel([("symbol", ASCENDING), ("timestamp", ASCENDING)]),
                     IndexModel([("_updated_at", ASCENDING)], name="updated_at_asc"),
-                    IndexModel(
-                        [("status", ASCENDING), ("entry_order_id", ASCENDING)],
-                        name="status_entry_order_id",
-                    ),
                 ]
             elif collection == "daily_pnl":
                 indexes = [
@@ -1281,6 +1276,30 @@ class MongoDBAdapter(BaseAdapter):
                         collection,
                         ttl_error,
                     )
+        finally:
+            await self._ensure_overlay_index(collection, coll)
+
+    async def _ensure_overlay_index(self, collection: str, coll: Any) -> None:
+        """Ensure the index behind the live closed-entry-order read (#955), on its own.
+
+        It is not part of the batch above: a failing sibling index must not skip it. A failure is an ERROR with the
+        index name and never raises, so startup goes on (the read is then only slower).
+        """
+        if collection not in OVERLAY_INDEX_COLLECTIONS or coll is None:
+            return
+        try:
+            await coll.create_index(
+                [("status", ASCENDING), ("entry_order_id", ASCENDING)],
+                name=OVERLAY_INDEX_NAME,
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to ensure index %s on %s: %s: %s",
+                OVERLAY_INDEX_NAME,
+                collection,
+                type(exc).__name__,
+                exc,
+            )
 
     async def delete_range(
         self,

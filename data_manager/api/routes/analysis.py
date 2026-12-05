@@ -105,9 +105,11 @@ _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS = 1.0
 _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
 )
-# shortcut: the live positions read has no per-stage p95 in production yet (the stage histogram is not deployed; the
-# whole-request p95 of the positions endpoints, 9.5 s, is a coarse top-bucket value from a handful of requests). 1.0 s
-# is the labelled FALLBACK; set DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS from the measured stage p95 when it has data.
+# shortcut: the live closed ids read has no measured p95 yet: the stage histogram had no series in production on
+# 2026-12-05 (scripts/prom-query.sh, report="rounds"). The read is the one that times out: its failure logs a bare
+# TimeoutError (asyncio.wait_for on this budget), where the MySQL and Mongo reads raise errors with a message. 1.0 s is
+# the FALLBACK budget of the request wait; the read itself now runs on and is timed as the stage
+# live_closed_entry_order_ids_read, so set DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS from that p95 once it has data.
 _LIVE_CLOSED_IDS_P95_SECONDS = float(
     os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS", "1.0")
 )
@@ -118,18 +120,22 @@ _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
     )
 )
 # The last live closed-entry ids read in full (#955). A refresh that times out is finished in the background and a
-# failed one falls back to this copy while it is younger than the max age, so one slow Atlas read no longer drops the
+# failed one falls back to this copy while it is younger than the max age (a lot closed since then looks orphaned for
+# at most that long, and the response says so: overlay_source and overlay_age_seconds), so one slow Atlas read no longer drops the
 # overlay (status partial). shortcut: process-local, so each pod warms its own copy; upgrade to a shared cache if
 # pods multiply.
-_LIVE_CLOSED_IDS_MAX_AGE_SECONDS = 3600.0
+_LIVE_CLOSED_IDS_MAX_AGE_SECONDS = 600.0
 _live_closed_last_good: tuple[float, set[str]] | None = None
 
 
-def _remember_live_closed(task: "asyncio.Task[set[str]]") -> None:
+def _remember_live_closed(task: "asyncio.Task[set[str]]", started: float) -> None:
     global _live_closed_last_good
     if task.cancelled() or task.exception() is not None:
         return
-    _live_closed_last_good = (monotonic(), task.result())
+    now = monotonic()
+    # The read's own duration, finished or not within the request budget: the p95 to size that budget from.
+    record_report_stage("rounds", "live_closed_entry_order_ids_read", now - started)
+    _live_closed_last_good = (now, task.result())
 
 
 def _execution_events_timeout() -> float:
@@ -2199,6 +2205,7 @@ async def compute_closed_rounds(
     exchange_history: dict[str, Any] | None = None
     overlay_inputs_partial = False
     overlay_inputs_missing = False
+    overlay_last_good_age: float | None = None
     live_read = None
     mysql = getattr(db_manager, "mysql_adapter", None)
     global_read = not (own_query and mode == "off") and not overlay_cut
@@ -2230,7 +2237,9 @@ async def compute_closed_rounds(
                 live_task = None
             else:
                 live_task = asyncio.create_task(live_read)
-                live_task.add_done_callback(_remember_live_closed)
+                live_task.add_done_callback(
+                    partial(_remember_live_closed, started=live_started)
+                )
             historic_read = False
             historic_closed_entry_orders: set[str] = set()
             try:
@@ -2268,6 +2277,7 @@ async def compute_closed_rounds(
                         exc,
                     )
                     closed_entry_orders = historic_closed_entry_orders | last_good[1]
+                    overlay_last_good_age = monotonic() - last_good[0]
                 else:
                     logger.warning(
                         "rounds: orphan overlay inputs unavailable: %s: %s",
@@ -2332,6 +2342,10 @@ async def compute_closed_rounds(
         )
     if overlay_inputs_partial:
         report["status"] = "partial"
+    if overlay_last_good_age is not None:
+        # Additive: absent means the live read was fresh.
+        report["overlay_source"] = "last_good"
+        report["overlay_age_seconds"] = round(overlay_last_good_age, 1)
     if mode == "off":
         report["orphan_overlay"] = "off"
     elif overlay_cut or truncated:

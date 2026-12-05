@@ -872,12 +872,14 @@ class TestEnsureIndexes:
 
         await adapter.ensure_indexes("positions")
 
-        coll.create_index.assert_awaited_once_with(
+        # The TTL retry, then the overlay index on its own (#955).
+        coll.create_index.assert_any_await(
             [("_ttl_expires_at", 1)],
             expireAfterSeconds=30 * 86400,
             name="application_ttl",
             partialFilterExpression={"_ttl_expires_at": {"$exists": True}},
         )
+        assert coll.create_index.await_count == 2
 
     @pytest.mark.asyncio
     async def test_ttl_retry_error_is_swallowed(self, adapter):
@@ -889,7 +891,8 @@ class TestEnsureIndexes:
 
         await adapter.ensure_indexes("positions")
 
-        coll.create_index.assert_awaited_once()
+        # The TTL retry and the overlay index both fail and both are swallowed.
+        assert coll.create_index.await_count == 2
 
     @pytest.mark.asyncio
     async def test_strategy_lifecycle_states_index_supports_live_reads(self, adapter):
