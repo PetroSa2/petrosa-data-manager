@@ -10,12 +10,14 @@ from data_manager.analytics.correlation import CorrelationCalculator
 from data_manager.analytics.deviation import DeviationCalculator
 from data_manager.analytics.regime import RegimeClassifier
 from data_manager.analytics.seasonality import SeasonalityCalculator
-from data_manager.analytics.trend import TrendCalculator
+from data_manager.analytics.trend import MIN_TREND_CANDLES, TrendCalculator
 from data_manager.analytics.volatility import VolatilityCalculator
-from data_manager.analytics.volume import VolumeCalculator
+from data_manager.analytics.volume import MIN_VOLUME_CANDLES, VolumeCalculator
 from data_manager.db.database_manager import DatabaseManager
 
 logger = logging.getLogger(__name__)
+
+DAILY_WINDOW_MARGIN_DAYS = 2
 
 
 class AnalyticsScheduler:
@@ -97,8 +99,19 @@ class AnalyticsScheduler:
                 # Focus on higher timeframes for analytics (1h, 1d)
                 for timeframe in ["1h", "1d"]:
                     try:
-                        volume_window_hours = 24 * 6 if timeframe == "1d" else 24
-                        trend_window_days = 51 if timeframe == "1d" else 30
+                        # 1d: the window returns two candles fewer than its days
+                        # (the open current day and the partial oldest day), so
+                        # add DAILY_WINDOW_MARGIN_DAYS to the calculator minimum.
+                        volume_window_hours = (
+                            24 * (MIN_VOLUME_CANDLES + DAILY_WINDOW_MARGIN_DAYS)
+                            if timeframe == "1d"
+                            else 24
+                        )
+                        trend_window_days = (
+                            MIN_TREND_CANDLES + DAILY_WINDOW_MARGIN_DAYS
+                            if timeframe == "1d"
+                            else 30
+                        )
 
                         # Calculate volatility
                         volatility = await self.volatility_calc.calculate_volatility(
