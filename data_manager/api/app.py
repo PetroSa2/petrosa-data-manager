@@ -181,6 +181,10 @@ async def _configured_strategy_ids() -> list[str]:
     return list(dict.fromkeys(s for s in strategy_ids if s))
 
 
+#: How long the start-up rounds warm-up waits for the database to be published before giving up.
+_ROUNDS_WARMUP_DB_WAIT_SECONDS = 600.0
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
@@ -233,12 +237,29 @@ async def lifespan(app: FastAPI):
             netting_is_fallback_only,
         )
     )
+
+    async def warm_rounds() -> None:
+        from data_manager.api.routes.analysis import warm_scoped_rounds
+
+        try:
+            # The API starts before the database is published, so wait (bounded) for the handle.
+            await asyncio.wait_for(wait_for_database(), _ROUNDS_WARMUP_DB_WAIT_SECONDS)
+            await warm_scoped_rounds(await _configured_strategy_ids())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "rounds: scoped warm-up failed: %s: %s", type(exc).__name__, exc
+            )
+
+    rounds_warmup = asyncio.create_task(warm_rounds())
     try:
         yield
     finally:
         worker.cancel()
         snapshots.cancel()
-        await asyncio.gather(worker, snapshots, return_exceptions=True)
+        rounds_warmup.cancel()
+        await asyncio.gather(worker, snapshots, rounds_warmup, return_exceptions=True)
         logger.info("Shutting down Data Manager API")
 
 

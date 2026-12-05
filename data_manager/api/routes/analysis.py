@@ -2218,7 +2218,11 @@ async def compute_closed_rounds(
                     historic_closed_entry_orders | live_closed_entry_orders
                 )
             except Exception as exc:
-                logger.warning("rounds: orphan overlay inputs unavailable: %s", exc)
+                logger.warning(
+                    "rounds: orphan overlay inputs unavailable: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
                 # Without the live closures a lot closed only in the live store would look orphaned against a flat
                 # exchange, so no overlay input is kept: build_report skips the overlay (a 200, not a 500).
                 exchange, closed_entry_orders = None, None
@@ -2337,7 +2341,166 @@ async def get_closed_rounds(
             detail="report_warming",
             headers={"Retry-After": "15"},
         )
+    if strategy_id is not None and window_days > _ROUND_SCOPED_CACHE_MIN_DAYS:
+        return await _scoped_rounds_cached(strategy_id, window_days)
     return await compute_closed_rounds(api_module.db_manager, strategy_id, window_days)
+
+
+# petrosa-data-manager#953: a strategy window above 30 days takes about 23 s to compute (fills read, exchange
+# history, replay), so a request never waits for it. Each (strategy, window) report is kept in process and served
+# at once; an old one is served while one background task replaces it; a cold key waits at most the budget and
+# then answers 503 report_warming (the contract of the 30-day global report).
+# shortcut: per-process cache (each replica warms its own), bounded by entry count; move to the report
+# precomputer's Mongo cache if replicas multiply or the first read after a restart must not warm.
+_ROUND_SCOPED_CACHE_MIN_DAYS = 30.0
+_ROUND_SCOPED_CACHE_TTL_SECONDS = float(
+    os.getenv("DATA_MANAGER_ROUNDS_SCOPED_CACHE_TTL_SECONDS", "300")
+)
+_ROUND_SCOPED_COLD_WAIT_SECONDS = float(
+    os.getenv("DATA_MANAGER_ROUNDS_SCOPED_COLD_WAIT_SECONDS", "1.5")
+)
+_ROUND_SCOPED_PARTIAL_TTL_SECONDS = 30.0  # a partial report is retried sooner
+_ROUND_SCOPED_CACHE_MAX_ENTRIES = 32
+# An entry older than this is never served (a stale one is only served up to here); the read waits like a cold key.
+_ROUND_SCOPED_MAX_AGE_SECONDS = float(
+    os.getenv("DATA_MANAGER_ROUNDS_SCOPED_MAX_AGE_SECONDS", "3600")
+)
+# Computes running at once. A strategy_id or window outside the warmed set cannot fan out more than this many
+# 23 s computes: the extra cold key answers 429 and is not computed.
+_ROUND_SCOPED_MAX_IN_FLIGHT = 4
+_ROUND_SCOPED_WARM_WINDOW_DAYS = 90.0
+# Start-up warm-up covers every configured strategy, one compute at a time, in the order given (the sorted
+# configured ids). Bound = strategies x per-strategy seconds + margin: the measured 90-day compute is 20.7-25.8 s,
+# so 30 s per strategy; 19 strategies -> 19 x 30 + 60 = 630 s. A strategy that does not finish in its 30 s keeps
+# computing in the background and the warm-up moves on.
+_ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS = 30.0
+_ROUND_SCOPED_WARM_MARGIN_SECONDS = 60.0
+_ROUND_SCOPED_CACHE: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
+_ROUND_SCOPED_IN_FLIGHT: dict[tuple[str, float], asyncio.Task[None]] = {}
+
+
+async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
+    """Replace one cache entry; return None on success or "Type: message" on failure."""
+    try:
+        report = await compute_closed_rounds(api_module.db_manager, key[0], key[1])
+    except Exception as exc:
+        logger.warning(
+            "rounds: scoped refresh failed strategy=%s window_days=%s: %s: %s",
+            key[0],
+            key[1],
+            type(exc).__name__,
+            exc,
+        )
+        return f"{type(exc).__name__}: {exc}"
+    if (
+        key not in _ROUND_SCOPED_CACHE
+        and len(_ROUND_SCOPED_CACHE) >= _ROUND_SCOPED_CACHE_MAX_ENTRIES
+    ):
+        _ROUND_SCOPED_CACHE.pop(
+            min(_ROUND_SCOPED_CACHE, key=lambda k: _ROUND_SCOPED_CACHE[k][0])
+        )
+    _ROUND_SCOPED_CACHE[key] = (monotonic(), report)
+    return None
+
+
+def _start_scoped_refresh(key: tuple[str, float]) -> asyncio.Task[None] | None:
+    task = _ROUND_SCOPED_IN_FLIGHT.get(key)
+    if task is None or task.done():
+        if len(_ROUND_SCOPED_IN_FLIGHT) >= _ROUND_SCOPED_MAX_IN_FLIGHT:
+            return None
+        task = asyncio.create_task(_refresh_scoped_rounds(key))
+        _ROUND_SCOPED_IN_FLIGHT[key] = task
+        task.add_done_callback(
+            lambda done, k=key: _ROUND_SCOPED_IN_FLIGHT.get(k) is done
+            and _ROUND_SCOPED_IN_FLIGHT.pop(k, None)
+        )
+    return task
+
+
+async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[str, Any]:
+    key = (strategy_id, window_days)
+    entry = _ROUND_SCOPED_CACHE.get(key)
+    if entry is not None and monotonic() - entry[0] > _ROUND_SCOPED_MAX_AGE_SECONDS:
+        logger.warning(
+            "rounds: scoped entry too old to serve strategy=%s window_days=%s age_seconds=%.0f",
+            strategy_id,
+            window_days,
+            monotonic() - entry[0],
+        )
+        _ROUND_SCOPED_CACHE.pop(key, None)
+        entry = None
+    if entry is None:
+        task = _start_scoped_refresh(key)
+        if task is None:
+            raise HTTPException(
+                status_code=429,
+                detail="rounds_compute_capacity",
+                headers={"Retry-After": "30"},
+            )
+        await asyncio.wait({task}, timeout=_ROUND_SCOPED_COLD_WAIT_SECONDS)
+        entry = _ROUND_SCOPED_CACHE.get(key)
+        if entry is None:
+            raise HTTPException(
+                status_code=503,
+                detail="report_warming",
+                headers={"Retry-After": "15"},
+            )
+    age = monotonic() - entry[0]
+    ttl = (
+        _ROUND_SCOPED_PARTIAL_TTL_SECONDS
+        if entry[1].get("status") == "partial"
+        else _ROUND_SCOPED_CACHE_TTL_SECONDS
+    )
+    if age > ttl:
+        _start_scoped_refresh(key)
+    body = dict(entry[1])
+    body["metadata"] = {
+        **body.get("metadata", {}),
+        "age_seconds": age,
+        "stale": age > ttl,
+    }
+    return body
+
+
+async def warm_scoped_rounds(strategy_ids: list[str]) -> int:
+    """Start-up warm-up (#953): fill the cache for every given strategy, one compute at a time.
+
+    Returns how many were warmed. It runs as a background task, so readiness never waits for it.
+    """
+    warmed = 0
+    failed: list[str] = []
+    started = monotonic()
+    total = (
+        len(strategy_ids) * _ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS
+        + _ROUND_SCOPED_WARM_MARGIN_SECONDS
+    )
+    for strategy_id in strategy_ids:
+        key = (strategy_id, _ROUND_SCOPED_WARM_WINDOW_DAYS)
+        left = min(
+            _ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS, total - (monotonic() - started)
+        )
+        task = _start_scoped_refresh(key) if left > 0 else None
+        if task is None:
+            failed.append(f"{strategy_id} (not started)")
+            continue
+        done, _ = await asyncio.wait({task}, timeout=left)
+        if not done:
+            failed.append(f"{strategy_id} (TimeoutError: not done in {left:.0f}s)")
+        elif task.cancelled():
+            failed.append(f"{strategy_id} (cancelled)")
+        elif task.result() is not None:
+            failed.append(f"{strategy_id} ({task.result()})")
+        else:
+            warmed += 1
+    logger.info(
+        "rounds: scoped warm-up done warmed=%s of %s seconds=%.1f bound=%.0f failed=%s",
+        warmed,
+        len(strategy_ids),
+        monotonic() - started,
+        total,
+        failed or "none",
+    )
+    return warmed
 
 
 @router.get("/rounds/orphaned")
