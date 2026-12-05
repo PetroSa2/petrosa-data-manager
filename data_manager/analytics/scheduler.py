@@ -10,7 +10,6 @@ from data_manager.analytics.correlation import CorrelationCalculator
 from data_manager.analytics.deviation import DeviationCalculator
 from data_manager.analytics.regime import RegimeClassifier
 from data_manager.analytics.seasonality import SeasonalityCalculator
-from data_manager.analytics.spread import SpreadCalculator
 from data_manager.analytics.trend import TrendCalculator
 from data_manager.analytics.volatility import VolatilityCalculator
 from data_manager.analytics.volume import VolumeCalculator
@@ -38,7 +37,6 @@ class AnalyticsScheduler:
         self.backfill_trigger = backfill_trigger
         self.volatility_calc = VolatilityCalculator(db_manager)
         self.volume_calc = VolumeCalculator(db_manager)
-        self.spread_calc = SpreadCalculator(db_manager)
         self.trend_calc = TrendCalculator(db_manager)
         self.deviation_calc = DeviationCalculator(db_manager)
         self.seasonality_calc = SeasonalityCalculator(db_manager)
@@ -67,6 +65,9 @@ class AnalyticsScheduler:
         await asyncio.sleep(constants.INITIAL_STARTUP_DELAY)
 
         logger.info("Analytics scheduler active")
+        # Depth snapshots are not persisted (message_handler._handle_depth), so
+        # spread analytics have no input and are not scheduled.
+        logger.info("Spread analytics not scheduled: depth snapshots are not stored")
 
         while self.running:
             try:
@@ -141,14 +142,6 @@ class AnalyticsScheduler:
                         logger.warning(
                             f"Error calculating analytics for {symbol} {timeframe}: {e}"
                         )
-
-                # Calculate spread (uses latest depth, not timeframe-specific)
-                try:
-                    spread = await self.spread_calc.calculate_spread(symbol)
-                    if spread:
-                        count += 1
-                except Exception as e:
-                    logger.warning(f"Error calculating spread for {symbol}: {e}")
 
                 # Classify market regime (uses computed metrics)
                 try:
