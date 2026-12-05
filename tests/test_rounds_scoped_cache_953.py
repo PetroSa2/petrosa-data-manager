@@ -20,12 +20,12 @@ STRATEGY = "order_flow_imbalance"
 def _clean(monkeypatch):
     analysis._ROUND_SCOPED_CACHE.clear()
     analysis._ROUND_SCOPED_IN_FLIGHT.clear()
-    analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT.clear()
+    analysis._ROUND_SCOPED_PARTIAL_STREAK.clear()
     monkeypatch.setattr(analysis, "_ROUND_SCOPED_COLD_WAIT_SECONDS", 0.05)
     yield
     analysis._ROUND_SCOPED_CACHE.clear()
     analysis._ROUND_SCOPED_IN_FLIGHT.clear()
-    analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT.clear()
+    analysis._ROUND_SCOPED_PARTIAL_STREAK.clear()
 
 
 def _slow_compute(monkeypatch, delay, calls):
@@ -567,11 +567,11 @@ async def test_a_complete_refresh_replaces_after_a_dropped_partial(monkeypatch):
         monotonic() - 400,
         {"status": "ok", "metadata": {}},
     )
-    analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT[key] = monotonic() - 60
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic() - 60, 1)
     await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
     await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
     assert analysis._ROUND_SCOPED_CACHE[key][0] > monotonic() - 5
-    assert key not in analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT
+    assert key not in analysis._ROUND_SCOPED_PARTIAL_STREAK
 
 
 @pytest.mark.asyncio
@@ -602,4 +602,73 @@ async def test_a_partial_refresh_replaces_a_lone_partial_entry(monkeypatch):
     await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
     await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
     assert analysis._ROUND_SCOPED_CACHE[key][0] > monotonic() - 5
-    assert key not in analysis._ROUND_SCOPED_PARTIAL_DROPPED_AT
+    assert analysis._ROUND_SCOPED_PARTIAL_STREAK[key][1] == 1
+
+
+@pytest.mark.parametrize(
+    "streak,delay",
+    [(1, 30.0), (2, 60.0), (3, 120.0), (4, 240.0), (5, 300.0), (9, 300.0)],
+)
+def test_the_partial_retry_delay_doubles_up_to_the_cap(streak, delay):
+    assert analysis._partial_retry_delay(streak) == delay
+
+
+async def _read_with_streak(monkeypatch, streak, since):
+    calls = []
+    _status_compute(monkeypatch, ["ok"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    analysis._ROUND_SCOPED_PARTIAL_STREAK[key] = (monotonic() - since, streak)
+    await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    return len(calls)
+
+
+@pytest.mark.asyncio
+async def test_the_first_retry_gate_is_30_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 1, 20) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_first_retry_runs_after_30_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 1, 35) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_third_retry_waits_120_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 3, 100) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_third_retry_runs_after_120_seconds(monkeypatch):
+    assert await _read_with_streak(monkeypatch, 3, 125) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_partial_refreshes_count_the_streak(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial", "partial"], calls)
+    key = (STRATEGY, 90.0)
+    analysis._ROUND_SCOPED_CACHE[key] = (
+        monotonic() - 400,
+        {"status": "ok", "metadata": {}},
+    )
+    for _ in range(2):
+        await analysis._refresh_scoped_rounds(key)
+    assert analysis._ROUND_SCOPED_PARTIAL_STREAK[key][1] == 2
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_cold_partial_refresh_is_stored_and_served(monkeypatch):
+    calls = []
+    _status_compute(monkeypatch, ["partial"], calls)
+    key = (STRATEGY, 90.0)
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert body["status"] == "partial"
+    assert analysis._ROUND_SCOPED_CACHE[key][1]["status"] == "partial"
+    assert analysis._ROUND_SCOPED_PARTIAL_STREAK[key][1] == 1
