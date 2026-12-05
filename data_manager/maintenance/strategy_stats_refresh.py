@@ -28,7 +28,11 @@ from prometheus_client import Counter, Gauge
 
 import constants
 from data_manager.observability_metrics import STRATEGY_PNL
-from data_manager.services.strategy_stats_exchange import RULE, build_strategy_stats
+from data_manager.services.strategy_stats_exchange import (
+    RULE,
+    build_strategy_stats,
+    compact_episodes,
+)
 from data_manager.services.strategy_stats_snapshot_store import (
     REFRESH_INTERVAL_SECONDS,
     StrategyStatsSnapshotStore,
@@ -165,6 +169,7 @@ class StrategyStatsRefresh:
             "strategies": strategies,
             "reconciliation": ground_truth.get("reconciliation"),
             "unmatched_headline": ground_truth.get("unmatched_headline"),
+            "episodes_compact": compact_episodes(ground_truth),
             "source": metadata.get("source"),
             # Additive (#962): "last_good" means the position rows are a retained copy that is this old.
             "position_rows_source": metadata.get("position_rows_source", "fresh"),

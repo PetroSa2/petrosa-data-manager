@@ -14,7 +14,10 @@ import data_manager.api.app as api_module
 from data_manager.models.execution_event import KNOWN_EVENT_TYPES
 from data_manager.services import strategy_stats_source
 from data_manager.services.strategy_performance import build_strategy_performance
-from data_manager.services.strategy_stats_exchange import strategy_pnl_report
+from data_manager.services.strategy_stats_exchange import (
+    WindowNotServed,
+    strategy_pnl_report,
+)
 from data_manager.services.strategy_stats_snapshot_store import (
     StrategyStatsSnapshotStore,
     is_stale,
@@ -58,7 +61,10 @@ async def get_strategy_performance(
             raise HTTPException(
                 status_code=503, detail="exchange-truth strategy snapshot unavailable"
             )
-        return strategy_pnl_report(snapshot, requested_from=from_, requested_to=to)
+        try:
+            return strategy_pnl_report(snapshot, requested_from=from_, requested_to=to)
+        except WindowNotServed as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not api_module.db_manager:
         raise HTTPException(status_code=503, detail="Database not available")
     from data_manager.services.historic_analytics import get_mysql_adapter
