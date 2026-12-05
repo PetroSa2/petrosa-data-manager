@@ -432,11 +432,16 @@ async def test_persist_returns_false_when_mongo_fails(
 async def test_persist_dual_writes_to_mysql(execution_events_consumer, mock_db_manager):
     event = ExecutionEvent.from_nats_message(_exec_payload())
     assert event is not None
+    mock_db_manager.mysql_adapter.write.return_value.failed = 0
     assert await execution_events_consumer._persist(event) is True
     await _drain_mysql_tasks(execution_events_consumer)
-    mock_db_manager.mysql_adapter.write.assert_called_once_with(
-        [event], EXECUTION_EVENTS_COLLECTION
-    )
+    args, kwargs = mock_db_manager.mysql_adapter.write.call_args
+    assert [e.model_dump(exclude={"event_key"}) for e in args[0]] == [
+        event.model_dump()
+    ]
+    assert args[0][0].event_key == f"{event.order_id}:{event.event_type}"
+    assert args[1] == EXECUTION_EVENTS_COLLECTION
+    assert kwargs == {"insert_only": True, "natural_key": "event_key"}
 
 
 @pytest.mark.asyncio

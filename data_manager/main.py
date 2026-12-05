@@ -789,6 +789,7 @@ class DataManagerApp:
         asyncio.create_task(self._run_candle_warmup_scheduler())
         asyncio.create_task(self._run_strategy_stats_refresh())
         asyncio.create_task(self._run_llm_call_records_copy())
+        asyncio.create_task(self._run_execution_events_recopy())
         asyncio.create_task(self._run_ledger_tieout_scheduler())
 
         self.running = True
@@ -1722,6 +1723,23 @@ class DataManagerApp:
             logger.error(f"Error in strategy stats refresh: {e}", exc_info=True)
         finally:
             self._component_up("strategy_stats_refresh", False)
+
+    async def _run_execution_events_recopy(self) -> None:
+        """Leader-only MySQL re-copy of execution_events without mysql_copied_at (petrosa-data-manager#914)."""
+        if not await self._wait_for_database("execution_events_recopy"):
+            return
+
+        from data_manager.consumer.execution_events_consumer import (
+            ExecutionEventsRecopy,
+        )
+
+        try:
+            self.execution_events_recopy = ExecutionEventsRecopy(
+                self.db_manager, leader_election=self.leader_election
+            )
+            await self.execution_events_recopy.start()
+        except Exception as e:
+            logger.error(f"Error in execution events recopy: {e}", exc_info=True)
 
     async def _run_llm_call_records_copy(self) -> None:
         """Leader-only MySQL historic copy of LLM gateway call records (petrosa-data-manager#841)."""

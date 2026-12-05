@@ -557,7 +557,7 @@ class ExecutionEventsConsumer:
             try:
                 await adapter.db[EXECUTION_EVENTS_COLLECTION].insert_one(doc)
                 self._last_persist_was_insert = True
-                self._schedule_mysql_persist(event)
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
                 self._last_persist_was_insert = False
@@ -565,7 +565,7 @@ class ExecutionEventsConsumer:
                     "execution_event_already_persisted",
                     extra={"order_id": event.order_id, "event_type": event.event_type},
                 )
-                self._schedule_mysql_persist(event)
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
         except Exception as e:
             logger.error(
@@ -612,37 +612,34 @@ class ExecutionEventsConsumer:
                         )
             await asyncio.sleep(900)
 
-    def _schedule_mysql_persist(self, event: ExecutionEvent) -> None:
+    def _schedule_mysql_persist(
+        self, event: ExecutionEvent, event_key: str | None = None
+    ) -> None:
         if (
             os.environ.get(
                 "PETROSA_EXECUTION_EVENTS_MYSQL_PERSIST_ENABLED", "true"
             ).lower()
             == "true"
         ):
-            task = asyncio.create_task(self._dual_write_mysql(event))
+            task = asyncio.create_task(self._dual_write_mysql(event, event_key))
             self._mysql_persist_tasks.add(task)
             task.add_done_callback(self._mysql_persist_tasks.discard)
 
-    async def _dual_write_mysql(self, event: ExecutionEvent) -> None:
-        mysql_adapter = (
-            getattr(self.db_manager, "mysql_adapter", None) if self.db_manager else None
-        )
-        if mysql_adapter is None:
+    async def _dual_write_mysql(
+        self, event: ExecutionEvent, event_key: str | None = None
+    ) -> None:
+        """Copy one event to MySQL insert-only on `event_key` (the Mongo `_id`), then stamp it.
+
+        A failure leaves the document unstamped; `ExecutionEventsRecopy` retries it (#914).
+        """
+        if (
+            self.db_manager is None
+            or getattr(self.db_manager, "mysql_adapter", None) is None
+        ):
             return
+        key = event_key or f"{event.order_id}:{event.event_type}"
         try:
-            await asyncio.to_thread(
-                mysql_adapter.write, [event], EXECUTION_EVENTS_COLLECTION
-            )
-            adapter = (
-                getattr(self.db_manager, "mongodb_adapter", None)
-                if self.db_manager
-                else None
-            )
-            if adapter is not None and getattr(adapter, "db", None) is not None:
-                await adapter.db[EXECUTION_EVENTS_COLLECTION].update_one(
-                    {"_id": f"{event.order_id}:{event.event_type}"},
-                    {"$set": {"mysql_copied_at": datetime.now(UTC)}},
-                )
+            await copy_events_to_mysql(self.db_manager, [(key, event)])
         except Exception:
             metrics.MYSQL_PERSIST_FAILURES.labels(
                 collection=EXECUTION_EVENTS_COLLECTION
@@ -653,3 +650,139 @@ class ExecutionEventsConsumer:
                 event.event_type,
                 exc_info=True,
             )
+
+
+class _KeyedExecutionEvent(ExecutionEvent):
+    """An event carrying the Mongo `_id`, so MySQL `event_key` equals it."""
+
+    event_key: str
+
+
+async def copy_events_to_mysql(
+    db_manager: Any, keyed_events: list[tuple[str, ExecutionEvent]]
+) -> int:
+    """Insert-only MySQL write on `event_key`, then stamp `mysql_copied_at` in Mongo.
+
+    An existing MySQL row is never changed. The stamp is set only after the MySQL write
+    returns without failures; it is kept if already present, so two pods can run this.
+    Raises when MySQL fails: nothing is stamped then.
+    """
+    rows = [
+        _KeyedExecutionEvent(**event.model_dump(), event_key=key)
+        for key, event in keyed_events
+    ]
+    result = await asyncio.to_thread(
+        db_manager.mysql_adapter.write,
+        rows,
+        EXECUTION_EVENTS_COLLECTION,
+        insert_only=True,
+        natural_key="event_key",
+    )
+    if getattr(result, "failed", 0):
+        raise RuntimeError(f"MySQL write failed for {result.failed} rows")
+    adapter = getattr(db_manager, "mongodb_adapter", None)
+    if adapter is not None and getattr(adapter, "db", None) is not None:
+        await adapter.db[EXECUTION_EVENTS_COLLECTION].update_many(
+            {
+                "_id": {"$in": [key for key, _ in keyed_events]},
+                "mysql_copied_at": {"$exists": False},
+            },
+            {"$set": {"mysql_copied_at": datetime.now(UTC)}},
+        )
+    return len(rows)
+
+
+#: Labelled fallbacks, overridable by environment (#914).
+RECOPY_INTERVAL_SECONDS = float(
+    os.getenv("EXECUTION_EVENTS_RECOPY_INTERVAL_SECONDS", "300")
+)
+RECOPY_BATCH = int(os.getenv("EXECUTION_EVENTS_RECOPY_BATCH", "200"))
+RECOPY_GRACE_SECONDS = float(os.getenv("EXECUTION_EVENTS_RECOPY_GRACE_SECONDS", "300"))
+_RECOPY_MAX_TIME_MS = 10_000
+_RECOPY_MAX_SKIPPED = 1000
+
+
+class ExecutionEventsRecopy:
+    """Leader-only: copies Mongo `execution_events` without `mysql_copied_at` to MySQL (#914).
+
+    MySQL is the permanent lake: rows are only inserted, never updated or deleted. A run reads at
+    most `RECOPY_BATCH` documents older than the grace period (so the live dual-write is not raced),
+    oldest first, with no lower age limit.
+    shortcut: the filter on a missing `mysql_copied_at` cannot use an index, so the read walks the
+    timestamp index from the oldest; move to a partial or sparse flag if the scan gets slow.
+    """
+
+    def __init__(self, db_manager: Any, leader_election: Any = None) -> None:
+        self.db_manager = db_manager
+        self.leader_election = leader_election
+        self.running = False
+        self._skipped: set[str] = set()
+
+    def _is_leader(self) -> bool:
+        if not self.leader_election:
+            return True
+        return bool(getattr(self.leader_election, "is_leader", False))
+
+    async def run_once(self, now: datetime | None = None) -> int:
+        mongodb = self.db_manager.mongodb_adapter
+        if (
+            self.db_manager.mysql_adapter is None
+            or getattr(mongodb, "db", None) is None
+        ):
+            return 0
+        cutoff = (now or datetime.now(UTC)) - timedelta(seconds=RECOPY_GRACE_SECONDS)
+        query: dict[str, Any] = {
+            "mysql_copied_at": {"$exists": False},
+            "received_at": {"$lt": cutoff},
+        }
+        if self._skipped:
+            query["_id"] = {"$nin": list(self._skipped)}
+        documents = await (
+            mongodb.db[EXECUTION_EVENTS_COLLECTION]
+            .find(query, max_time_ms=_RECOPY_MAX_TIME_MS)
+            .sort("timestamp", 1)
+            .limit(RECOPY_BATCH)
+            .to_list(length=RECOPY_BATCH)
+        )
+        keyed: list[tuple[str, ExecutionEvent]] = []
+        for document in documents:
+            key = str(document["_id"])
+            try:
+                fields = {
+                    k: v
+                    for k, v in document.items()
+                    if k in ExecutionEvent.model_fields
+                }
+                keyed.append((key, ExecutionEvent(**fields)))
+            except Exception as exc:
+                # Left unstamped and skipped from now on, so it cannot block the oldest-first batch.
+                if len(self._skipped) < _RECOPY_MAX_SKIPPED:
+                    self._skipped.add(key)
+                logger.error(
+                    "execution_events recopy skipped %s: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
+        if not keyed:
+            return 0
+        return await copy_events_to_mysql(self.db_manager, keyed)
+
+    async def start(self) -> None:
+        self.running = True
+        while self.running:
+            if self._is_leader():
+                try:
+                    await self.run_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    metrics.MYSQL_PERSIST_FAILURES.labels(
+                        collection=EXECUTION_EVENTS_COLLECTION
+                    ).inc()
+                    logger.error(
+                        "execution_events recopy failed: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+            await asyncio.sleep(RECOPY_INTERVAL_SECONDS)
