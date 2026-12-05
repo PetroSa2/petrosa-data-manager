@@ -2429,9 +2429,12 @@ _ROUND_SCOPED_COLD_WAIT_SECONDS = float(
 )
 _ROUND_SCOPED_PARTIAL_TTL_SECONDS = 30.0  # a partial report is retried sooner
 _ROUND_SCOPED_CACHE_MAX_ENTRIES = 32
-# An entry older than this is never served (a stale one is only served up to here); the read waits like a cold key.
+# An entry older than this is never served; the read waits like a cold key. Up to here a stale entry is served at
+# once (metadata.stale and metadata.age_seconds say so) and one background task replaces it, so a warmed entry that
+# nobody read for hours (#964: 1 h made the first read after an idle hour take 17 s and come back partial) never
+# computes on the request path. 24 h bounds how old a served report can be.
 _ROUND_SCOPED_MAX_AGE_SECONDS = float(
-    os.getenv("DATA_MANAGER_ROUNDS_SCOPED_MAX_AGE_SECONDS", "3600")
+    os.getenv("DATA_MANAGER_ROUNDS_SCOPED_MAX_AGE_SECONDS", "86400")
 )
 # Computes running at once. A strategy_id or window outside the warmed set cannot fan out more than this many
 # 23 s computes: the extra cold key answers 429 and is not computed.

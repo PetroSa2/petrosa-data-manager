@@ -488,3 +488,35 @@ async def test_leaving_the_lifespan_cancels_a_running_warm_up(monkeypatch, unpub
         await asyncio.sleep(0.1)
         assert state == {"started": True}
     assert state.get("cancelled") is True
+
+
+@pytest.mark.asyncio
+async def test_an_idle_warmed_entry_is_served_stale_with_no_compute_on_the_request_path(
+    monkeypatch, caplog
+):
+    """dm#964: an entry nobody read for 2 h (past the old 1 h age) is served at once, then refreshed."""
+    calls = []
+    _slow_compute(monkeypatch, 0.3, calls)
+    analysis._ROUND_SCOPED_CACHE[(STRATEGY, 90.0)] = (
+        monotonic() - 7_200,
+        {"status": "ok", "strategies": {"old": {}}, "metadata": {}},
+    )
+    started = monotonic()
+    with caplog.at_level(logging.WARNING):
+        body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert monotonic() - started < 0.1
+    assert body["strategies"] == {"old": {}}
+    assert body.get("status") == "ok"
+    assert body["metadata"]["stale"] is True
+    assert body["metadata"]["age_seconds"] >= 7_200
+    assert not any("too old to serve" in r.getMessage() for r in caplog.records)
+    assert len(analysis._ROUND_SCOPED_IN_FLIGHT) == 1  # one background refresh
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert calls == [(STRATEGY, 90.0)]
+    fresh = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert fresh["strategies"] == {STRATEGY: {}}
+    assert fresh["metadata"]["stale"] is False
+
+
+def test_the_scoped_max_age_is_24_hours_by_default():
+    assert analysis._ROUND_SCOPED_MAX_AGE_SECONDS == 86_400.0
