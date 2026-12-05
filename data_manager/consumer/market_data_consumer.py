@@ -184,9 +184,8 @@ class MarketDataConsumer:
         while self.running:
             try:
                 # Get message from queue with timeout
-                msg, receipt = await asyncio.wait_for(
-                    self._message_queue.get(), timeout=1.0
-                )
+                async with asyncio.timeout(1.0):
+                    msg, receipt = await self._message_queue.get()
                 await self._process_message(msg, receipt)
             except TimeoutError:
                 # No message available, continue
