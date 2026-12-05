@@ -221,6 +221,7 @@ def _db(fills, regimes):
     def collection(name):
         cursor = MagicMock()
         cursor.sort.return_value = cursor
+        cursor.batch_size.return_value = cursor
         cursor.to_list = AsyncMock(
             return_value=fills if name == "execution_events" else regimes.get(name, [])
         )

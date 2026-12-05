@@ -139,6 +139,9 @@ async def test_regime_refresh_populates_cache_off_the_fill_path(monkeypatch):
         def sort(self, *args):
             return self
 
+        def batch_size(self, size):
+            return self
+
         def limit(self, *args):
             return self
 
@@ -236,6 +239,9 @@ async def test_slippage_projection_preserves_telemetry_and_regime_time_fields():
         def sort(self, *args):
             return self
 
+        def batch_size(self, size):
+            return self
+
         async def to_list(self, length=None):
             return []
 
@@ -266,6 +272,9 @@ async def test_regime_docs_use_the_shared_projection_and_rounds_stay_unprojected
 
     class Cursor:
         def sort(self, *args):
+            return self
+
+        def batch_size(self, size):
             return self
 
         async def to_list(self, length=None):
@@ -330,6 +339,9 @@ async def test_regime_bound_keeps_latest_anchor_before_oldest_unstamped_fill():
             self.rows = rows
 
         def sort(self, *args):
+            return self
+
+        def batch_size(self, size):
             return self
 
         async def to_list(self, length=None):
@@ -476,6 +488,9 @@ async def test_leader_run_refreshes_every_report_without_mocked_compute(monkeypa
             self.rows = rows
 
         def sort(self, *args):
+            return self
+
+        def batch_size(self, size):
             return self
 
         async def to_list(self, length=None):
@@ -675,6 +690,9 @@ async def test_real_refresh_is_served_by_each_default_route(monkeypatch):
             self.rows = rows
 
         def sort(self, *args):
+            return self
+
+        def batch_size(self, size):
             return self
 
         async def to_list(self, length=None):
