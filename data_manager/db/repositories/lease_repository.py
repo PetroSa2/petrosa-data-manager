@@ -13,6 +13,7 @@ from data_manager.db.repositories.base_repository import BaseRepository
 from data_manager.observability.write_metrics import SUMMARY, record_write
 
 LEASES_COLLECTION = "service_leases"
+LEASE_RELEASE_GRACE = timedelta(milliseconds=1)
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -107,8 +108,12 @@ class LeaseRepository(BaseRepository):
     async def release(self, name: str, owner: str) -> bool:
         """Release a lease only when the caller still owns it."""
         started = time.monotonic()
-        result = await self._collection().delete_one({"name": name, "owner": owner})
-        released = bool(result.deleted_count)
+        now = datetime.now(UTC)
+        result = await self._collection().update_one(
+            {"name": name, "owner": owner},
+            {"$set": {"owner": None, "expires_at": now - LEASE_RELEASE_GRACE}},
+        )
+        released = bool(result.modified_count)
         SUMMARY.lease("released" if released else "not_owner")
         record_write(
             LEASES_COLLECTION,
