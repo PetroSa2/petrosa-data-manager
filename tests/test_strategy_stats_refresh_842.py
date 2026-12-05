@@ -135,3 +135,34 @@ async def test_disabled_does_nothing(monkeypatch):
     await job.start()
     store.save.assert_not_awaited()
     assert active == []
+
+
+async def test_snapshot_carries_the_position_rows_marker_962():
+    job, store, _ = _refresh()
+    fresh = await job.run_once()
+    assert fresh["position_rows_source"] == "fresh"
+    assert fresh["position_rows_age_seconds"] == 0.0
+    stale_gt = {
+        **GROUND_TRUTH,
+        "metadata": {
+            **GROUND_TRUTH["metadata"],
+            "position_rows_source": "last_good",
+            "position_rows_age_seconds": 321.0,
+        },
+    }
+    job, store, _ = _refresh(compute=AsyncMock(return_value=stale_gt))
+    snapshot = await job.run_once()
+    saved = store.save.await_args.args[0]
+    assert saved["position_rows_source"] == "last_good"
+    assert saved["position_rows_age_seconds"] == 321.0
+    # and the served performance metadata shows it, for the CIO consumer
+    from data_manager.services.strategy_stats_source import performance_from_snapshot
+
+    served = performance_from_snapshot(snapshot, "iceberg")
+    assert served["metadata"]["position_rows_source"] == "last_good"
+    assert served["metadata"]["position_rows_age_seconds"] == 321.0
+    old = {k: v for k, v in snapshot.items() if not k.startswith("position_rows")}
+    assert (
+        performance_from_snapshot(old, "iceberg")["metadata"]["position_rows_source"]
+        == "fresh"
+    )

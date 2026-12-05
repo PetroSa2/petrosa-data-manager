@@ -218,3 +218,206 @@ async def test_windows_are_cached_separately_and_bounded(clock):
         got, _ = await cache.read(mongo, T0 - timedelta(days=days), T0)
         assert len(got) == 1 or days == 1
     assert len(cache._copies) == module.MAX_CACHED_WINDOWS
+
+
+def _fetch_spy(monkeypatch):
+    queries = []
+    real = module._fetch_rows
+
+    async def spy(mongodb, query, fields):
+        queries.append(query)
+        return await real(mongodb, query, fields)
+
+    monkeypatch.setattr(module, "_fetch_rows", spy)
+    return queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("elapsed", "mode_full"),
+    [
+        (module.FULL_REREAD_INTERVAL - timedelta(seconds=1), False),
+        (module.FULL_REREAD_INTERVAL, True),
+    ],
+)
+async def test_full_reread_happens_at_the_interval(
+    clock, monkeypatch, elapsed, mode_full
+):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+    # A later read in between must not reset the full-read clock.
+    clock.now = T0 + timedelta(minutes=1)
+    await cache.read(mongo, clock.now - SPAN, clock.now)
+    queries = _fetch_spy(monkeypatch)
+    clock.now = T0 + elapsed
+    await cache.read(mongo, clock.now - SPAN, clock.now)
+    is_full = queries[0] == module._window_prefilter(clock.now - SPAN, clock.now)
+    assert is_full is mode_full
+
+
+@pytest.mark.asyncio
+async def test_earlier_end_forces_a_full_read(clock, monkeypatch):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=5), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+    queries = _fetch_spy(monkeypatch)
+    end = T0 - timedelta(days=2)  # a report for an earlier window of the same length
+    got, _ = await cache.read(mongo, end - SPAN, end)
+    assert queries == [module._window_prefilter(end - SPAN, end)]
+    assert [r["strategy_position_id"] for r in got] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_unchanged_row_ages_out_of_the_window(clock):
+    db, mongo = _setup()
+    entry = T0 - SPAN + timedelta(minutes=30)  # leaves the window within the hour
+    await db.strategy_positions.insert_one(
+        _row("aging", entry, stamp=entry, exit_=entry + timedelta(minutes=10))
+    )
+    cache = module.PositionRowCache()
+    got, _ = await cache.read(mongo, T0 - SPAN, T0)
+    assert len(got) == 1
+    clock.now = T0 + timedelta(
+        hours=2
+    )  # untouched, now older than the window, no full re-read yet
+    got = await _equal_to_full(cache, mongo, clock.now - SPAN, clock.now)
+    assert got == []
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_is_served_at_exactly_24h(clock, monkeypatch):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+
+    async def boom(*_a, **_k):
+        raise TimeoutError("atlas")
+
+    monkeypatch.setattr(module, "_fetch_rows", boom)
+    clock.now = T0 + timedelta(hours=24)
+    got, info = await cache.read(mongo, clock.now - SPAN, clock.now)
+    assert len(got) == 1 and info["source"] == "last_good"
+    assert info["age_seconds"] == 24 * 3600.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lag_seconds", "seen"), [(59, True), (61, False)])
+async def test_incremental_cut_overlaps_the_previous_read_by_the_margin(
+    clock, lag_seconds, seen
+):
+    db, mongo = _setup()
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+    # Written with a stamp that lags the previous read start (a pod clock behind this one).
+    stamp = T0 - timedelta(seconds=lag_seconds)
+    await db.strategy_positions.insert_one(
+        _row("skewed", T0 - timedelta(days=1), stamp=stamp)
+    )
+    clock.now = T0 + timedelta(minutes=1)
+    got, _ = await cache.read(mongo, clock.now - SPAN, clock.now)
+    assert ("skewed" in {r["strategy_position_id"] for r in got}) is seen
+
+
+@pytest.mark.asyncio
+async def test_row_cap_is_exact_on_full_and_incremental_reads(clock, monkeypatch):
+    db, mongo = _setup()
+    monkeypatch.setattr(module, "MAX_POSITION_ROWS", 3)
+    t = T0 - timedelta(days=1)
+    await db.strategy_positions.insert_many(
+        [_row(f"r{i}", t, stamp=t) for i in range(3)]
+    )
+    cache = module.PositionRowCache()
+    got, _ = await cache.read(mongo, T0 - SPAN, T0)  # exactly the cap is fine
+    assert len(got) == 3
+    await db.strategy_positions.insert_one(_row("r3", t, stamp=T0))
+    clock.now = T0 + timedelta(minutes=1)
+    with pytest.raises(module.GroundTruthInputError):
+        await cache.read(mongo, clock.now - SPAN, clock.now)  # merged = 4
+    with pytest.raises(module.GroundTruthInputError):
+        await module.PositionRowCache().read(
+            mongo, clock.now - SPAN, clock.now
+        )  # full = 4
+
+
+@pytest.mark.asyncio
+async def test_row_cap_applies_to_the_fetch_itself(clock, monkeypatch):
+    db, mongo = _setup()
+    monkeypatch.setattr(module, "MAX_POSITION_ROWS", 2)
+    t = T0 - timedelta(days=1)
+    await db.strategy_positions.insert_many(
+        [_row(f"r{i}", t, stamp=t) for i in range(3)]
+    )
+    with pytest.raises(module.GroundTruthInputError):
+        await module._fetch_rows(mongo, {}, {"_id": 1})
+    monkeypatch.setattr(module, "MAX_POSITION_ROWS", 3)
+    assert len(await module._fetch_rows(mongo, {}, {"_id": 1})) == 3
+
+
+@pytest.mark.asyncio
+async def test_pinned_window_is_not_evicted_by_other_windows(clock):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    for days in (30, 1, 5, 10, 20, 7, 3):
+        await cache.read(mongo, T0 - timedelta(days=days), T0)
+    keys = set(cache._copies)
+    assert module.PINNED_WINDOW_SECONDS in keys
+    assert len(keys) == module.MAX_CACHED_WINDOWS
+    # The others are dropped least recently refreshed first.
+    assert keys == {30 * 86400.0, 7 * 86400.0, 3 * 86400.0}
+
+
+@pytest.mark.asyncio
+async def test_refreshed_window_is_kept_over_a_staler_one(clock):
+    db, mongo = _setup()
+    cache = module.PositionRowCache()
+    for days in (1, 5, 10):
+        await cache.read(mongo, T0 - timedelta(days=days), T0)
+    await cache.read(mongo, T0 - timedelta(days=1), T0)  # 1 is now the freshest
+    await cache.read(mongo, T0 - timedelta(days=20), T0)  # evicts 5, the stalest
+    assert set(cache._copies) == {86400.0, 10 * 86400.0, 20 * 86400.0}
+
+
+@pytest.mark.asyncio
+async def test_compute_ground_truth_reports_a_last_good_marker(monkeypatch):
+    class _Cache:
+        async def read(self, *_a):
+            return [], {"source": "last_good", "age_seconds": 120.0}
+
+    monkeypatch.setattr(module, "POSITION_CACHE", _Cache())
+    monkeypatch.setattr(
+        module,
+        "read_order_journal",
+        lambda *_a: ({}, {}, set(), []),
+    )
+
+    class _Client:
+        async def fills(self, *_a):
+            return []
+
+        async def orders(self, *_a):
+            return []
+
+    db_manager = SimpleNamespace(mongodb_adapter=object(), mysql_adapter=object())
+    report = await module.compute_ground_truth(db_manager, 30.0, client=_Client())
+    assert report["metadata"]["position_rows_source"] == "last_good"
+    assert report["metadata"]["position_rows_age_seconds"] == 120.0
+
+
+@pytest.mark.asyncio
+async def test_fresh_report_has_no_marker(monkeypatch):
+    class _Cache:
+        async def read(self, *_a):
+            return [], {"source": "fresh", "age_seconds": 0.0}
+
+    monkeypatch.setattr(module, "POSITION_CACHE", _Cache())
+    monkeypatch.setattr(module, "read_order_journal", lambda *_a: ({}, {}, set(), []))
+    db_manager = SimpleNamespace(mongodb_adapter=object(), mysql_adapter=object())
+    report = await module.compute_ground_truth(
+        db_manager, 30.0, client=SimpleNamespace()
+    )
+    assert "position_rows_source" not in report["metadata"]

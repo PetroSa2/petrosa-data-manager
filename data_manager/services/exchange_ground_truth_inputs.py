@@ -155,8 +155,11 @@ async def read_position_rows(
 INCREMENTAL_MARGIN = timedelta(seconds=60)
 FULL_REREAD_INTERVAL = timedelta(hours=6)
 MAX_STALE_AGE = timedelta(hours=24)
-# One copy per window length (the stats refresh and the report routes use different ones); the oldest is dropped.
+# One copy per window length (the stats refresh and the report routes use different ones). The bound counts the
+# pinned window too. Over the bound, the least recently refreshed copy of another window is dropped first: the
+# copy of the production window (the stats refresh, 30 days) is never evicted by other window lengths.
 MAX_CACHED_WINDOWS = 3
+PINNED_WINDOW_SECONDS = 30 * 86400.0
 
 position_read_total = Counter(
     "data_manager_ground_truth_position_read_total",
@@ -197,7 +200,9 @@ class PositionRowCache:
 
     The rows returned equal ``read_position_rows`` for the same window: same ids, same values. Documents
     deleted from the collection leave the copy when they fall out of the window or at the next full re-read
-    (at most ``FULL_REREAD_INTERVAL``). Each pod holds its own copy.
+    (at most ``FULL_REREAD_INTERVAL``). Known limits: a delete is visible only after that full re-read, and a
+    write whose ``_updated_at`` lags the previous read start by more than ``INCREMENTAL_MARGIN`` (clock skew)
+    is missed until then. Each pod holds its own copy.
     """
 
     def __init__(self) -> None:
@@ -292,9 +297,14 @@ class PositionRowCache:
         new = _WindowCopy()
         new.rows, new.read_started, new.end = merged, now, end
         new.full_started = now if full or copy is None else copy.full_started
+        self._copies.pop(
+            span, None
+        )  # re-insert last: the dict order is least recently refreshed first
         self._copies[span] = new
         while len(self._copies) > MAX_CACHED_WINDOWS:
-            self._copies.pop(next(iter(self._copies)))
+            # More than one over the bound cannot happen, so a non-pinned copy always exists.
+            victim = next(k for k in self._copies if k != PINNED_WINDOW_SECONDS)
+            del self._copies[victim]
         position_cache_rows.labels(f"{span / 86400:g}").set(len(merged))
         return list(merged.values())
 

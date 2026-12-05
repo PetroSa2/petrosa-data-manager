@@ -166,6 +166,9 @@ class StrategyStatsRefresh:
             "reconciliation": ground_truth.get("reconciliation"),
             "unmatched_headline": ground_truth.get("unmatched_headline"),
             "source": metadata.get("source"),
+            # Additive (#962): "last_good" means the position rows are a retained copy that is this old.
+            "position_rows_source": metadata.get("position_rows_source", "fresh"),
+            "position_rows_age_seconds": metadata.get("position_rows_age_seconds", 0.0),
             "duration_seconds": duration,
         }
         await store.save(snapshot)
