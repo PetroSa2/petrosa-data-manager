@@ -245,11 +245,11 @@ class TestAnalyticsScheduler:
             scheduler.correlation_calc.calculate_correlation.assert_called()
             assert scheduler.volume_calc.calculate_volume.call_args_list == [
                 call("BTCUSDT", "1h", window_hours=24),
-                call("BTCUSDT", "1d", window_hours=144),
+                call("BTCUSDT", "1d", window_hours=168),
             ]
             assert scheduler.trend_calc.calculate_trend.call_args_list == [
                 call("BTCUSDT", "1h", window_days=30),
-                call("BTCUSDT", "1d", window_days=51),
+                call("BTCUSDT", "1d", window_days=52),
             ]
 
     def test_spread_not_scheduled_without_depth(self, scheduler):
@@ -325,3 +325,75 @@ class TestAuditorNatsWiring:
         stub_consumer = MagicMock(spec=[])  # no nats_client attribute
         stub_consumer.nats_client = None
         assert _resolve_auditor_nats_client(stub_consumer) is None
+
+
+class TestAnalyticsScheduler1dWindows:
+    """dm#959: the 1d windows must cover the calculators' minimum candles."""
+
+    @pytest.mark.asyncio
+    async def test_minimum_closed_1d_candles_yield_volume_and_trend(self):
+        from datetime import UTC, datetime, timedelta
+        from decimal import Decimal
+
+        from data_manager.analytics.scheduler import AnalyticsScheduler
+        from data_manager.analytics.trend import MIN_TREND_CANDLES
+        from data_manager.analytics.volume import MIN_VOLUME_CANDLES
+
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+        def make_repo(count):
+            # Newest stored 1d candle is the day before yesterday, the shape seen
+            # in production (a 6 day window returned 4 candles, 51 returned 49).
+            rows = [
+                {
+                    "symbol": "BTCUSDT",
+                    "timestamp": midnight - timedelta(days=2 + i),
+                    "open": Decimal("100"),
+                    "high": Decimal("110"),
+                    "low": Decimal("90"),
+                    "close": Decimal(100 + (i % 7)),
+                    "volume": Decimal(1000 + i),
+                }
+                for i in range(count)
+            ]
+
+            async def get_range(symbol, timeframe, start, end, **kw):
+                return [r for r in rows if start <= r["timestamp"] <= end]
+
+            return get_range
+
+        scheduler = AnalyticsScheduler(MagicMock())
+        scheduler.volume_calc.candle_repo.get_range = make_repo(MIN_VOLUME_CANDLES)
+        scheduler.trend_calc.candle_repo.get_range = make_repo(MIN_TREND_CANDLES)
+        scheduler.volume_calc._insufficient_data = AsyncMock()
+        scheduler.trend_calc._insufficient_data = AsyncMock()
+        for name in ("volume_calc", "trend_calc"):
+            getattr(scheduler, name).db_manager.mongodb_adapter.write = AsyncMock()
+        for name in (
+            "volatility_calc",
+            "deviation_calc",
+            "seasonality_calc",
+            "regime_classifier",
+            "correlation_calc",
+        ):
+            for attr in dir(getattr(scheduler, name)):
+                if attr.startswith("calculate_") or attr == "classify_regime":
+                    setattr(
+                        getattr(scheduler, name), attr, AsyncMock(return_value=None)
+                    )
+
+        with patch("data_manager.analytics.scheduler.constants") as mock_constants:
+            mock_constants.SUPPORTED_PAIRS = ["BTCUSDT"]
+            mock_constants.MAX_CONCURRENT_TASKS = 2
+            await scheduler.run_analytics_cycle()
+
+        # 1h has no candles in this fixture; only 1d must not report a shortfall.
+        for calc in (scheduler.volume_calc, scheduler.trend_calc):
+            assert [
+                c for c in calc._insufficient_data.call_args_list if c.args[1] == "1d"
+            ] == []
+        writes = scheduler.volume_calc.db_manager.mongodb_adapter.write.call_args_list
+        assert sorted(w.args[1] for w in writes) == [
+            "analytics_BTCUSDT_trend",
+            "analytics_BTCUSDT_volume",
+        ]

@@ -28,6 +28,9 @@ from data_manager.models.analytics import MetricMetadata, TrendMetrics
 
 logger = logging.getLogger(__name__)
 
+# Fewest candles a trend calculation accepts (scheduler window sizing uses it).
+MIN_TREND_CANDLES = 50
+
 
 def _required_decimal(value: object, context: str) -> Decimal:
     """safe_decimal wrapper for TrendMetrics' non-Optional Decimal fields."""
@@ -73,12 +76,12 @@ class TrendCalculator(BaseCalculator):
             candles = await self.candle_repo.get_range(symbol, timeframe, start, end)
             candles = deduplicate_candles(candles, symbol)
 
-            if len(candles) < 50:  # Need minimum data points
+            if len(candles) < MIN_TREND_CANDLES:  # Need minimum data points
                 await self._insufficient_data(
                     symbol,
                     timeframe,
                     len(candles),
-                    50,
+                    MIN_TREND_CANDLES,
                     window_days,
                     calculator_name="trend",
                 )
