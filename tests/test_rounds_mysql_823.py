@@ -519,3 +519,89 @@ async def test_fills_read_timeout_still_records_the_total_stage(monkeypatch):
 
     assert report["status"] == "partial"
     assert ("total", "strategy") in stages
+
+
+class _SlowLiveMongo:
+    """The live position stores as the real repository reads them: flat status queries, delayed reads."""
+
+    def __init__(self, delays):
+        self.delays = delays
+        self.queries = []
+        self.db = {
+            "positions": self._collection("positions"),
+            "strategy_positions": self._collection("strategy_positions"),
+        }
+
+    def _collection(self, name):
+        mongo = self
+
+        class _Cursor:
+            def __init__(self, delay):
+                self.delay = delay
+
+            def limit(self, _value):
+                return self
+
+            def batch_size(self, _value):
+                return self
+
+            async def to_list(self, length=None):
+                await asyncio.sleep(self.delay)
+                return [{"entry_order_id": "o1"}]
+
+        class _Collection:
+            def find(self, query, projection=None):
+                mongo.queries.append((name, query))
+                return _Cursor(mongo.delays.pop(0) if mongo.delays else 0.0)
+
+        return _Collection()
+
+
+@pytest.mark.asyncio
+async def test_slow_live_refresh_serves_the_last_good_ids_and_refreshes_in_background(
+    monkeypatch,
+):
+    """#955: a refresh past its budget (real query shape) keeps the overlay enabled from the last good copy."""
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    # 4 reads per call (2 stores x 2 statuses): the first call is fast, the second has one slow read.
+    mongo = _SlowLiveMongo([0.0] * 4 + [0.3])
+
+    class Repo(LedgerRepository):
+        def __init__(self, mysql, mongodb):
+            super().__init__(None, mongo)
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return _fresh_snapshot()
+
+        def closed_entry_order_ids(self):
+            return {"o1"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", Repo
+    )
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+
+    first = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    assert first["orphan_overlay"] == "enabled"
+    refreshed_at = analysis._live_closed_last_good[0]
+
+    second = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    assert second["orphan_overlay"] == "enabled"
+    assert second.get("status") != "partial"
+    assert all(
+        q["status"] in ("closed_externally", "reconciled_to_exchange")
+        for _name, q in mongo.queries
+    )
+
+    await asyncio.sleep(0.5)
+    assert analysis._live_closed_last_good[0] > refreshed_at

@@ -20,6 +20,9 @@ class _LoopBoundCursor:
     def limit(self, _n):
         return self
 
+    def batch_size(self, _n):
+        return self
+
     async def to_list(self, length):
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError("got Future attached to a different loop")

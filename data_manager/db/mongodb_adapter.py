@@ -863,6 +863,11 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("status", ASCENDING), ("symbol", ASCENDING)]),
                     IndexModel([("strategy_id", ASCENDING), ("status", ASCENDING)]),
                     IndexModel([("entry_time", DESCENDING)]),
+                    # Covers the live closed-entry-order read of the rounds overlay (#955).
+                    IndexModel(
+                        [("status", ASCENDING), ("entry_order_id", ASCENDING)],
+                        name="status_entry_order_id",
+                    ),
                     IndexModel(
                         [
                             ("_mysql_copy_pending", ASCENDING),
@@ -877,6 +882,10 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("timestamp", ASCENDING)]),
                     IndexModel([("symbol", ASCENDING), ("timestamp", ASCENDING)]),
                     IndexModel([("_updated_at", ASCENDING)], name="updated_at_asc"),
+                    IndexModel(
+                        [("status", ASCENDING), ("entry_order_id", ASCENDING)],
+                        name="status_entry_order_id",
+                    ),
                 ]
             elif collection == "daily_pnl":
                 indexes = [

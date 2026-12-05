@@ -117,6 +117,19 @@ _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
         str(_LIVE_CLOSED_IDS_P95_SECONDS),
     )
 )
+# The last live closed-entry ids read in full (#955). A refresh that times out is finished in the background and a
+# failed one falls back to this copy while it is younger than the max age, so one slow Atlas read no longer drops the
+# overlay (status partial). shortcut: process-local, so each pod warms its own copy; upgrade to a shared cache if
+# pods multiply.
+_LIVE_CLOSED_IDS_MAX_AGE_SECONDS = 3600.0
+_live_closed_last_good: tuple[float, set[str]] | None = None
+
+
+def _remember_live_closed(task: "asyncio.Task[set[str]]") -> None:
+    global _live_closed_last_good
+    if task.cancelled() or task.exception() is not None:
+        return
+    _live_closed_last_good = (monotonic(), task.result())
 
 
 def _execution_events_timeout() -> float:
@@ -2217,7 +2230,9 @@ async def compute_closed_rounds(
                 live_task = None
             else:
                 live_task = asyncio.create_task(live_read)
+                live_task.add_done_callback(_remember_live_closed)
             historic_read = False
+            historic_closed_entry_orders: set[str] = set()
             try:
                 exchange, historic_closed_entry_orders = await asyncio.gather(
                     _run_heavy(repo.round_overlay_snapshot),
@@ -2228,8 +2243,9 @@ async def compute_closed_rounds(
                     live_closed_entry_orders = live_read
                 else:
                     # One budget from the start of the live read, which runs beside the historic reads.
+                    # shield: a timeout leaves the read running so it still refreshes the last-good copy.
                     live_closed_entry_orders = await asyncio.wait_for(
-                        live_task,
+                        asyncio.shield(live_task),
                         timeout=max(
                             0.0,
                             _LIVE_CLOSED_IDS_TIMEOUT_SECONDS
@@ -2240,20 +2256,36 @@ async def compute_closed_rounds(
                     historic_closed_entry_orders | live_closed_entry_orders
                 )
             except Exception as exc:
-                logger.warning(
-                    "rounds: orphan overlay inputs unavailable: %s: %s",
-                    type(exc).__name__,
-                    exc,
-                )
-                # Without the live closures a lot closed only in the live store would look orphaned against a flat
-                # exchange, so no overlay input is kept: build_report skips the overlay (a 200, not a 500).
-                exchange, closed_entry_orders = None, None
-                overlay_inputs_partial = historic_read
-                overlay_inputs_missing = not historic_read
+                last_good = _live_closed_last_good
+                if (
+                    historic_read
+                    and last_good is not None
+                    and monotonic() - last_good[0] <= _LIVE_CLOSED_IDS_MAX_AGE_SECONDS
+                ):
+                    logger.warning(
+                        "rounds: live closed ids refresh failed (%s: %s), serving the last good copy",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    closed_entry_orders = historic_closed_entry_orders | last_good[1]
+                else:
+                    logger.warning(
+                        "rounds: orphan overlay inputs unavailable: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    # Without the live closures a lot closed only in the live store would look orphaned against a flat
+                    # exchange, so no overlay input is kept: build_report skips the overlay (a 200, not a 500).
+                    exchange, closed_entry_orders = None, None
+                    overlay_inputs_partial = historic_read
+                    overlay_inputs_missing = not historic_read
             finally:
                 if live_task is not None:
                     if not live_task.done():
-                        live_task.cancel()
+                        # A live read that only ran past its budget keeps running to refresh the last-good copy;
+                        # one whose sibling reads failed is of no use.
+                        if not historic_read:
+                            live_task.cancel()
                     elif not live_task.cancelled():
                         live_task.exception()  # mark a failure retrieved when the gather raised first
                 record_report_stage(

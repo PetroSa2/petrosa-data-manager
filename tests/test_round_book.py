@@ -1644,9 +1644,14 @@ class _FakeCursor:
     def __init__(self, rows):
         self.rows = rows
         self.limit_value = None
+        self.batch_size_value = None
 
     def limit(self, value):
         self.limit_value = value
+        return self
+
+    def batch_size(self, value):
+        self.batch_size_value = value
         return self
 
     async def to_list(self, length=None):
@@ -1674,8 +1679,9 @@ class _StatusFilteringCollection:
 
     def find(self, query, projection=None):
         self.calls.append((query, projection))
-        allowed = set(query["status"]["$in"])
-        return _FakeCursor([row for row in self.rows if row.get("status") in allowed])
+        return _FakeCursor(
+            [row for row in self.rows if row.get("status") == query["status"]]
+        )
 
 
 @pytest.mark.asyncio
@@ -1703,13 +1709,14 @@ async def test_live_closed_entry_order_ids_read_both_mongo_position_stores():
     )
     assert "closed" not in EXTERNAL_CLOSE_POSITION_STATUSES
     for collection in (positions, strategy_positions):
-        ((query, projection),) = collection.calls
-        assert query == {
-            "status": {"$in": list(EXTERNAL_CLOSE_POSITION_STATUSES)},
-            "entry_order_id": {"$ne": None},
-        }
-        assert projection == {"entry_order_id": 1, "_id": 0}
-        assert collection.cursor.limit_value == LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
+        # One flat equality per status, never a $in (#955).
+        assert [query for query, _ in collection.calls] == [
+            {"status": status, "entry_order_id": {"$ne": None}}
+            for status in EXTERNAL_CLOSE_POSITION_STATUSES
+        ]
+        assert all(p == {"entry_order_id": 1, "_id": 0} for _, p in collection.calls)
+        assert collection.cursor.limit_value <= LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
+        assert collection.cursor.batch_size_value == 400
 
 
 @pytest.mark.asyncio

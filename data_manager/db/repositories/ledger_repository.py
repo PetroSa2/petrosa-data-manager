@@ -43,6 +43,7 @@ CLOSED_POSITION_STATUSES = ("closed", "closed_externally", "reconciled_to_exchan
 EXTERNAL_CLOSE_POSITION_STATUSES = ("closed_externally", "reconciled_to_exchange")
 # Bound the live overlay read and leave one sentinel row to detect truncation.
 LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT = 100_000
+LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 400
 #: Open row quantity and exchange quantity are tied within this difference.
 QUANTITY_TOLERANCE = Decimal("0.000000001")
 
@@ -782,22 +783,28 @@ class LedgerRepository(BaseRepository):
         ids: set[str] = set()
         read_limit = LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
         for collection in ("positions", "strategy_positions"):
-            cursor = self.mongodb.db[collection].find(
-                {
-                    "status": {"$in": list(EXTERNAL_CLOSE_POSITION_STATUSES)},
-                    "entry_order_id": {"$ne": None},
-                },
-                {"entry_order_id": 1, "_id": 0},
-            )
-            rows = await cursor.limit(read_limit).to_list(length=read_limit)
-            if len(rows) > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
-                raise RuntimeError(
-                    f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"
+            # One flat equality per status (a prefix of the (status, entry_order_id) index, so the read is covered
+            # by the index), not a $in: a $in over an unindexed field scanned the whole collection (#955).
+            collected = 0
+            for status in EXTERNAL_CLOSE_POSITION_STATUSES:
+                cursor = self.mongodb.db[collection].find(
+                    {"status": status, "entry_order_id": {"$ne": None}},
+                    {"entry_order_id": 1, "_id": 0},
                 )
-            for row in rows:
-                entry_order_id = row.get("entry_order_id")
-                if entry_order_id is not None:
-                    ids.add(str(entry_order_id))
+                rows = await (
+                    cursor.limit(read_limit - collected)
+                    .batch_size(LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE)
+                    .to_list(length=read_limit - collected)
+                )
+                collected += len(rows)
+                if collected > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
+                    raise RuntimeError(
+                        f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"
+                    )
+                for row in rows:
+                    entry_order_id = row.get("entry_order_id")
+                    if entry_order_id is not None:
+                        ids.add(str(entry_order_id))
         return ids
 
     def closed_entry_order_ids(self) -> set[str]:
