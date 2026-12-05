@@ -173,7 +173,7 @@ class ReportPrecomputer:
                 params = {"window_days": 30}
             await self._put(report, body, source=source, **params)
         except Exception:
-            logger.exception("report refresh failed", extra={"report": report})
+            logger.exception("report refresh failed: report=%s", report)
 
     async def _run(self) -> None:
         from data_manager.api.routes.analysis import (

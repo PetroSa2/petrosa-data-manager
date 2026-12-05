@@ -62,6 +62,8 @@ def _analytics_database(mongodb: Any) -> Any:
 
 
 _SLIPPAGE_MAX_FILLS = 50_000
+#: Documents per getMore on the slippage reads: one 16 MB default batch can outlast the 5 s socket timeout.
+_SLIPPAGE_BATCH_SIZE = 400
 _REGIME_MAX_DOCS = 20_000
 _ROUND_MAX_FILLS = 50_000
 ROUND_BOOK_PROJECTION: dict[str, int] = {
@@ -840,6 +842,15 @@ async def _load_execution_events_once(
     return all_fills, latest_fill_id
 
 
+def _log_execution_events_failure(task: asyncio.Future[Any]) -> None:
+    """Retrieve the shared fills-read exception so a cancelled waiter never leaves it unretrieved."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("execution_events read failed: %s: %s", type(exc).__name__, exc)
+
+
 async def _load_execution_events(
     mongodb: Any,
     strategy_id: str | None = None,
@@ -872,6 +883,7 @@ async def _load_execution_events(
                     _EXECUTION_EVENTS_IN_FLIGHT.pop(key, None)
 
         task = asyncio.create_task(load_and_clear())
+        task.add_done_callback(_log_execution_events_failure)
         _EXECUTION_EVENTS_IN_FLIGHT[key] = task
     rows, latest_fill_id = await asyncio.shield(task)
     if source_wide and strategy_id is not None:
@@ -1767,6 +1779,7 @@ async def compute_slippage_by_regime(
             await _analytics_database(mongodb)["execution_events"]
             .find(query, SLIPPAGE_FILL_PROJECTION)
             .sort("timestamp", 1)
+            .batch_size(_SLIPPAGE_BATCH_SIZE)
             .to_list(length=_SLIPPAGE_MAX_FILLS)
         )
         regimes: dict[str, list[dict[str, Any]]] = {}
@@ -1796,9 +1809,13 @@ async def compute_slippage_by_regime(
                 .sort("timestamp", -1)
                 .to_list(length=1)
             )
-            bounded = await collection.find(
-                {"timestamp": {"$gte": regime_since}}, REGIME_DOC_PROJECTION
-            ).to_list(length=_REGIME_MAX_DOCS)
+            bounded = (
+                await collection.find(
+                    {"timestamp": {"$gte": regime_since}}, REGIME_DOC_PROJECTION
+                )
+                .batch_size(_SLIPPAGE_BATCH_SIZE)
+                .to_list(length=_REGIME_MAX_DOCS)
+            )
             regimes[pair] = anchor + bounded
         record_report_stage(
             "slippage_by_regime",
@@ -1809,7 +1826,12 @@ async def compute_slippage_by_regime(
         fills = list(fills)
         regimes = {pair: list(rows) for pair, rows in regimes.items()}
     except Exception as exc:
-        logger.error("slippage-by-regime: read failed: %s", exc, exc_info=True)
+        logger.error(
+            "slippage-by-regime: read failed: %s: %s",
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     compute_started = monotonic()
     report = await _run_heavy(build_report, fills, regimes, role=role)
