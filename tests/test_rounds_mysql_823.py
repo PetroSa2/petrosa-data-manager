@@ -722,3 +722,55 @@ async def test_background_read_records_its_own_duration_stage(monkeypatch):
     await asyncio.sleep(0)
 
     assert "live_closed_entry_order_ids_read" in stages
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_keeps_the_historic_ids_next_to_the_last_good_ones(
+    monkeypatch,
+):
+    """#955: serving the last-good live ids must not drop the historic (MySQL) closed ids."""
+
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_with_live(live, closed={"h1"}),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    analysis._live_closed_last_good = (analysis.monotonic(), {"o1"})
+    mysql = FakeMySQL(
+        [
+            _mysql_row("o1", "BUY", 0.01, 50000, 120),
+            _mysql_row("h1", "BUY", 0.01, 50000, 121),
+        ]
+    )
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["overlay_source"] == "last_good"
+    lots = report["strategies"]["order_flow_imbalance"]["legs"]["BTCUSDT"]["LONG"]
+    assert {lot["order_id"] for lot in lots["ledger_closed"]} == {"o1", "h1"}
+
+
+@pytest.mark.asyncio
+async def test_last_good_age_is_the_exact_elapsed_time(monkeypatch):
+    """#955: overlay_age_seconds is now minus the copy's time, rounded to 0.1 s."""
+
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_with_live(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    monkeypatch.setattr(analysis, "monotonic", lambda: 1042.54)
+    analysis._live_closed_last_good = (1000.0, {"o1"})
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["overlay_age_seconds"] == 42.5
