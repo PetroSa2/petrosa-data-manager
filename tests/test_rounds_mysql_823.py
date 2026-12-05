@@ -519,3 +519,258 @@ async def test_fills_read_timeout_still_records_the_total_stage(monkeypatch):
 
     assert report["status"] == "partial"
     assert ("total", "strategy") in stages
+
+
+class _SlowLiveMongo:
+    """The live position stores as the real repository reads them: flat status queries, delayed reads."""
+
+    def __init__(self, delays):
+        self.delays = delays
+        self.queries = []
+        self.db = {
+            "positions": self._collection("positions"),
+            "strategy_positions": self._collection("strategy_positions"),
+        }
+
+    def _collection(self, name):
+        mongo = self
+
+        class _Cursor:
+            def __init__(self, delay):
+                self.delay = delay
+
+            def limit(self, _value):
+                return self
+
+            def batch_size(self, _value):
+                return self
+
+            async def to_list(self, length=None):
+                await asyncio.sleep(self.delay)
+                return [{"entry_order_id": "o1"}]
+
+        class _Collection:
+            def find(self, query, projection=None):
+                mongo.queries.append((name, query))
+                return _Cursor(mongo.delays.pop(0) if mongo.delays else 0.0)
+
+        return _Collection()
+
+
+@pytest.mark.asyncio
+async def test_slow_live_refresh_serves_the_last_good_ids_and_refreshes_in_background(
+    monkeypatch,
+):
+    """#955: a refresh past its budget (real query shape) keeps the overlay enabled from the last good copy."""
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    # 4 reads per call (2 stores x 2 statuses): the first call is fast, the second has one slow read.
+    mongo = _SlowLiveMongo([0.0] * 4 + [0.3])
+
+    class Repo(LedgerRepository):
+        def __init__(self, mysql, mongodb):
+            super().__init__(None, mongo)
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return _fresh_snapshot()
+
+        def closed_entry_order_ids(self):
+            return {"o1"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", Repo
+    )
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+
+    first = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    assert first["orphan_overlay"] == "enabled"
+    refreshed_at = analysis._live_closed_last_good[0]
+
+    second = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    assert second["orphan_overlay"] == "enabled"
+    assert second.get("status") != "partial"
+    assert all(
+        q["status"] in ("closed_externally", "reconciled_to_exchange")
+        for _name, q in mongo.queries
+    )
+
+    await asyncio.sleep(0.5)
+    assert analysis._live_closed_last_good[0] > refreshed_at
+
+
+def _closed_only_in_live_repo(live):
+    """The id o1 is known only to the live read: the historic MySQL copy is empty."""
+    return _repo_with_live(live)
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_serves_the_last_good_ids_and_marks_the_copy(monkeypatch):
+    """#955: a failed refresh keeps the overlay, uses the copied ids, says so, and never overwrites the copy."""
+    reads = []
+
+    async def live(self):
+        reads.append(1)
+        if len(reads) == 1:
+            return {"o1"}
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _closed_only_in_live_repo(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+
+    first = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    assert first["orphan_overlay"] == "enabled"
+    assert "overlay_source" not in first
+    assert "overlay_age_seconds" not in first
+    kept = analysis._live_closed_last_good
+    assert kept[1] == {"o1"}
+
+    second = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+    assert second["orphan_overlay"] == "enabled"
+    assert second.get("status") != "partial"
+    assert second["strategies"]["order_flow_imbalance"]["ledger_closed_rounds"] == 1
+    assert second["overlay_source"] == "last_good"
+    assert 0 <= second["overlay_age_seconds"] < 5
+    assert analysis._live_closed_last_good is kept
+
+
+@pytest.mark.asyncio
+async def test_last_good_copy_older_than_the_max_age_is_not_served(monkeypatch):
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _closed_only_in_live_repo(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    analysis._live_closed_last_good = (
+        analysis.monotonic() - analysis._LIVE_CLOSED_IDS_MAX_AGE_SECONDS - 5,
+        {"o1"},
+    )
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert analysis._LIVE_CLOSED_IDS_MAX_AGE_SECONDS <= 900
+    assert report["orphan_overlay"] == "partial"
+    assert report["status"] == "partial"
+    assert "overlay_source" not in report
+
+
+@pytest.mark.asyncio
+async def test_last_good_copy_is_not_served_when_the_historic_read_failed(monkeypatch):
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    Repo = _closed_only_in_live_repo(live)
+
+    def broken(self):
+        raise RuntimeError("mysql down")
+
+    Repo.closed_entry_order_ids = broken
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", Repo
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    analysis._live_closed_last_good = (analysis.monotonic(), {"o1"})
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["orphan_overlay"] == "missing"
+    assert "overlay_source" not in report
+
+
+@pytest.mark.asyncio
+async def test_background_read_records_its_own_duration_stage(monkeypatch):
+    stages = []
+    monkeypatch.setattr(
+        analysis,
+        "record_report_stage",
+        lambda *args, **kwargs: stages.append(args[1]),
+    )
+
+    async def live(self):
+        return {"o1"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _closed_only_in_live_repo(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    await analysis.compute_closed_rounds(_manager(FakeCollection(), mysql), None, 30)
+    await asyncio.sleep(0)
+
+    assert "live_closed_entry_order_ids_read" in stages
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_keeps_the_historic_ids_next_to_the_last_good_ones(
+    monkeypatch,
+):
+    """#955: serving the last-good live ids must not drop the historic (MySQL) closed ids."""
+
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_with_live(live, closed={"h1"}),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    analysis._live_closed_last_good = (analysis.monotonic(), {"o1"})
+    mysql = FakeMySQL(
+        [
+            _mysql_row("o1", "BUY", 0.01, 50000, 120),
+            _mysql_row("h1", "BUY", 0.01, 50000, 121),
+        ]
+    )
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["overlay_source"] == "last_good"
+    lots = report["strategies"]["order_flow_imbalance"]["legs"]["BTCUSDT"]["LONG"]
+    assert {lot["order_id"] for lot in lots["ledger_closed"]} == {"o1", "h1"}
+
+
+@pytest.mark.asyncio
+async def test_last_good_age_is_the_exact_elapsed_time(monkeypatch):
+    """#955: overlay_age_seconds is now minus the copy's time, rounded to 0.1 s."""
+
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_with_live(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    monkeypatch.setattr(analysis, "monotonic", lambda: 1042.54)
+    analysis._live_closed_last_good = (1000.0, {"o1"})
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["overlay_age_seconds"] == 42.5
