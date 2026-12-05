@@ -228,7 +228,6 @@ class TestAnalyticsScheduler:
         scheduler.trend_calc.calculate_trend = AsyncMock(return_value="up")
         scheduler.deviation_calc.calculate_deviation = AsyncMock(return_value=0.1)
         scheduler.seasonality_calc.calculate_seasonality = AsyncMock(return_value={})
-        scheduler.spread_calc.calculate_spread = AsyncMock(return_value=0.01)
         scheduler.regime_classifier.classify_regime = AsyncMock(return_value="bullish")
         scheduler.correlation_calc.calculate_correlation = AsyncMock(
             return_value={"BTC/ETH": 0.8}
@@ -252,6 +251,10 @@ class TestAnalyticsScheduler:
                 call("BTCUSDT", "1h", window_days=30),
                 call("BTCUSDT", "1d", window_days=51),
             ]
+
+    def test_spread_not_scheduled_without_depth(self, scheduler):
+        """Depth is not stored, so the cycle must not run spread (dm#943)."""
+        assert not hasattr(scheduler, "spread_calc")
 
 
 class TestAuditorNatsWiring:
