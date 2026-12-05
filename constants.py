@@ -12,6 +12,7 @@ SERVICE_VERSION = "1.0.0"
 
 # Environment
 ENVIRONMENT = os.getenv("ENVIRONMENT", "production")
+DEPLOYMENT_TIER = os.getenv("DEPLOYMENT_TIER", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 # NATS Configuration

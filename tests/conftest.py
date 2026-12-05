@@ -6,6 +6,8 @@ import os
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock
 
+os.environ.setdefault("DEPLOYMENT_TIER", "qa")
+
 import pytest
 
 import constants
@@ -21,12 +23,14 @@ def pytest_configure(config):
     """Setup before any tests are run."""
     os.environ["OTEL_NO_AUTO_INIT"] = "1"
     os.environ["OTEL_SDK_DISABLED"] = "true"
+    os.environ["DEPLOYMENT_TIER"] = "qa"
 
 
 @pytest.fixture(autouse=True)
 def enable_legacy_mysql_writes_for_existing_route_tests(monkeypatch):
     """Keep pre-read-only route tests focused on their existing behavior."""
     monkeypatch.setattr(constants, "GENERIC_MYSQL_WRITES_ENABLED", True)
+    monkeypatch.setenv("DEPLOYMENT_TIER", "qa")
 
 
 @pytest.fixture(autouse=True)

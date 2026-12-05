@@ -22,6 +22,7 @@ import os
 from typing import Any
 
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.services import llm_call_records
 
 try:
@@ -81,34 +82,35 @@ class LlmCallRecordConsumer:
     # -- message handling ----------------------------------------------------------------------
     async def handle(self, msg: Any) -> str:
         """Process one message; returns the result label."""
-        delivered = int(
-            getattr(getattr(msg, "metadata", None), "num_delivered", 1) or 1
-        )
-        try:
-            record = llm_call_records.parse_record(msg.data)
-        except llm_call_records.InvalidLlmCallRecord as exc:
-            logger.warning("LLM_CALL_RECORD_INVALID: %s", str(exc)[:300])
-            await msg.term()
-            return self._count("invalid")
-        try:
-            stored = await self.store.save(record)  # type: ignore[union-attr]
-        except Exception as exc:
-            if delivered >= MAX_DELIVER:
-                logger.warning(
-                    "LLM_CALL_RECORD_DELIVERY_EXHAUSTED request_id=%s attempt_no=%s "
-                    "deliveries=%d: %s: %s",
-                    record.request_id,
-                    record.attempt_no,
-                    delivered,
-                    type(exc).__name__,
-                    exc,
-                )
+        with observe_message(msg, SUBJECT):
+            delivered = int(
+                getattr(getattr(msg, "metadata", None), "num_delivered", 1) or 1
+            )
+            try:
+                record = llm_call_records.parse_record(msg.data)
+            except llm_call_records.InvalidLlmCallRecord as exc:
+                logger.warning("LLM_CALL_RECORD_INVALID: %s", str(exc)[:300])
                 await msg.term()
-                return self._count("exhausted")
-            await msg.nak(delay=nak_delay(delivered))
-            return self._count("retry")
-        await msg.ack()
-        return self._count("stored" if stored else "duplicate")
+                return self._count("invalid")
+            try:
+                stored = await self.store.save(record)  # type: ignore[union-attr]
+            except Exception as exc:
+                if delivered >= MAX_DELIVER:
+                    logger.warning(
+                        "LLM_CALL_RECORD_DELIVERY_EXHAUSTED request_id=%s attempt_no=%s "
+                        "deliveries=%d: %s: %s",
+                        record.request_id,
+                        record.attempt_no,
+                        delivered,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    await msg.term()
+                    return self._count("exhausted")
+                await msg.nak(delay=nak_delay(delivered))
+                return self._count("retry")
+            await msg.ack()
+            return self._count("stored" if stored else "duplicate")
 
     @staticmethod
     def _count(result: str) -> str:

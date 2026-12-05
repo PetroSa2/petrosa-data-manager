@@ -64,6 +64,24 @@ class TestStreamingGapDetector:
         mock_nats_client.subscribe.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_callback_schedules_real_processing(self, detector, monkeypatch):
+        processed = asyncio.Event()
+
+        async def process(data):
+            await asyncio.sleep(0.01)
+            processed.set()
+
+        monkeypatch.setattr(detector, "_process_kline", process)
+        await detector._on_kline_event(
+            MagicMock(
+                subject="market.data",
+                data=json.dumps({"e": "kline", "k": {}}).encode(),
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert processed.is_set()
+
+    @pytest.mark.asyncio
     async def test_start_calls_connect_when_not_connected(
         self, mock_candle_repo, mock_backfill_orchestrator, mock_nats_client
     ):

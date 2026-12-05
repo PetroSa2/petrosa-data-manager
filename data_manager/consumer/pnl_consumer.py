@@ -43,6 +43,7 @@ except ImportError:
 import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.models.pnl_event import PnlEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -173,8 +174,10 @@ class PnlConsumer:
             logger.warning(f"Failed to ensure indexes for {PNL_EVENTS_COLLECTION}: {e}")
 
     async def _on_message(self, msg: Any) -> None:
+        subject = getattr(msg, "subject", self.subject)
+        receipt = record_received(msg, subject)
         try:
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
             logger.warning("Pnl queue full; dropping message")
             pnl_messages_failed.add(1, {**_METRIC_ATTRS, "error_type": "queue_full"})
@@ -184,11 +187,13 @@ class PnlConsumer:
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    msg, receipt = await asyncio.wait_for(
+                        self._message_queue.get(), timeout=1.0
+                    )
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(f"Error in pnl worker {worker_id}: {e}", exc_info=True)
                     pnl_messages_failed.add(
@@ -198,13 +203,15 @@ class PnlConsumer:
             pass
         logger.info(f"Pnl worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
-        # Use time.monotonic() instead of time.monotonic() — the
-        # latter is deprecated in modern asyncio and silently fragile under
-        # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
+        try:
+            await self._handle_message(msg, subject, start_time)
+        finally:
+            record_latency(start_time, subject)
 
+    async def _handle_message(self, msg: Any, subject: str, start_time: float) -> None:
         try:
             data = json.loads(msg.data.decode())
         except (json.JSONDecodeError, AttributeError) as e:
@@ -268,7 +275,7 @@ class PnlConsumer:
                 logger.warning("pnl_event_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-            pnl_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
+        pnl_processing_time.record(time.perf_counter() - start_time, _METRIC_ATTRS)
 
     async def _persist(self, event: PnlEvent) -> bool:
         adapter = (
