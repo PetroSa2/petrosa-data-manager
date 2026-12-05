@@ -256,6 +256,22 @@ class TestAnalyticsScheduler:
         """Depth is not stored, so the cycle must not run spread (dm#943)."""
         assert not hasattr(scheduler, "spread_calc")
 
+    @pytest.mark.asyncio
+    async def test_start_logs_spread_not_scheduled_once(self, scheduler, caplog):
+        """start() says once that spread analytics are off (dm#943)."""
+
+        async def stop_after_cycle():
+            scheduler.running = False
+
+        scheduler.run_analytics_cycle = AsyncMock(side_effect=stop_after_cycle)
+        with (
+            patch("data_manager.analytics.scheduler.asyncio.sleep", AsyncMock()),
+            caplog.at_level("INFO"),
+        ):
+            await scheduler.start()
+        msgs = [r.getMessage() for r in caplog.records]
+        assert sum("Spread analytics not scheduled" in m for m in msgs) == 1
+
 
 class TestAuditorNatsWiring:
     """Verify the NATS client injection choice in main.py.
