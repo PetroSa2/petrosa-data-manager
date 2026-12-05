@@ -211,50 +211,50 @@ class IntentConsumer:
                     span.set_attribute("messaging.destination", subject)
 
                     event = IntentEvent.from_nats_message(data, subject=subject)
-            if event is None:
-                span.set_attribute("message.invalid", True)
-                logger.warning(
-                    "invalid_intent_message_received",
-                    extra={"subject": subject, "raw_data": data},
-                )
-                intent_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
-                )
-                return
+                    if event is None:
+                        span.set_attribute("message.invalid", True)
+                        logger.warning(
+                            "invalid_intent_message_received",
+                            extra={"subject": subject, "raw_data": data},
+                        )
+                        intent_messages_failed.add(
+                            1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
+                        )
+                        return
 
-            decision_attrs: dict[str, Any] = {
-                "intent_id": event.intent_id,
-                "strategy_id": event.strategy_id,
-            }
-            if event.decision_id:
-                decision_attrs["decision_id"] = event.decision_id
-            if event.symbol:
-                decision_attrs["symbol"] = event.symbol
-            if event.action:
-                decision_attrs["action"] = event.action
-            embedded_ctx = extract_decision_context_from_nats(data)
-            for k, v in embedded_ctx.items():
-                decision_attrs.setdefault(k, v)
-            set_decision_context(span, **decision_attrs)
+                    decision_attrs: dict[str, Any] = {
+                        "intent_id": event.intent_id,
+                        "strategy_id": event.strategy_id,
+                    }
+                    if event.decision_id:
+                        decision_attrs["decision_id"] = event.decision_id
+                    if event.symbol:
+                        decision_attrs["symbol"] = event.symbol
+                    if event.action:
+                        decision_attrs["action"] = event.action
+                    embedded_ctx = extract_decision_context_from_nats(data)
+                    for k, v in embedded_ctx.items():
+                        decision_attrs.setdefault(k, v)
+                    set_decision_context(span, **decision_attrs)
 
-            log_extra = {
-                "subject": subject,
-                "decision_id": event.decision_id,
-                "intent_id": event.intent_id,
-                "strategy_id": event.strategy_id,
-            }
+                    log_extra = {
+                        "subject": subject,
+                        "decision_id": event.decision_id,
+                        "intent_id": event.intent_id,
+                        "strategy_id": event.strategy_id,
+                    }
 
-            persisted = await self._persist(event)
-            if persisted:
-                intent_messages_persisted.add(1, _METRIC_ATTRS)
-                logger.debug("intent_persisted", extra=log_extra)
-                span.set_status(trace.Status(trace.StatusCode.OK))
-            else:
-                intent_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "persistence"}
-                )
-                logger.warning("intent_persistence_skipped", extra=log_extra)
-                span.set_attribute("persistence.skipped", True)
+                    persisted = await self._persist(event)
+                    if persisted:
+                        intent_messages_persisted.add(1, _METRIC_ATTRS)
+                        logger.debug("intent_persisted", extra=log_extra)
+                        span.set_status(trace.Status(trace.StatusCode.OK))
+                    else:
+                        intent_messages_failed.add(
+                            1, {**_METRIC_ATTRS, "error_type": "persistence"}
+                        )
+                        logger.warning("intent_persistence_skipped", extra=log_extra)
+                        span.set_attribute("persistence.skipped", True)
 
         finally:
             intent_processing_time.record(

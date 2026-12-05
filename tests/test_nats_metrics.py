@@ -402,3 +402,30 @@ async def test_start_rejects_invalid_deployment_tier(monkeypatch, tier):
     monkeypatch.setattr(constants, "DEPLOYMENT_TIER", tier)
     with pytest.raises(ValueError, match="DEPLOYMENT_TIER"):
         await DataManagerApp().start()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["decision", "intent"])
+@pytest.mark.parametrize("persisted", [True, False])
+async def test_decision_intent_latency_includes_persistence(
+    nats_reader, monkeypatch, name, persisted
+):
+    reader, provider = nats_reader
+    consumer = _build(name)
+    calls = []
+
+    async def slow_persist(event):
+        calls.append(event)
+        await asyncio.sleep(0.3)
+        return persisted
+
+    monkeypatch.setattr(consumer, "_persist", slow_persist)
+    body = (
+        b'{"decision_id":"d1","intent_id":"i1","strategy_id":"s1",'
+        b'"timestamp":"2026-01-01T00:00:00Z"}'
+    )
+    msg = SimpleNamespace(subject="events.test", data=body)
+    await consumer._process_message(msg)
+    provider.force_flush()
+    assert len(calls) == 1
+    assert _latency_sum(reader) >= 0.3
