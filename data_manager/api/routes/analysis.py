@@ -2361,6 +2361,16 @@ _ROUND_SCOPED_COLD_WAIT_SECONDS = float(
 )
 _ROUND_SCOPED_PARTIAL_TTL_SECONDS = 30.0  # a partial report is retried sooner
 _ROUND_SCOPED_CACHE_MAX_ENTRIES = 32
+# An entry older than this is never served (a stale one is only served up to here); the read waits like a cold key.
+_ROUND_SCOPED_MAX_AGE_SECONDS = float(
+    os.getenv("DATA_MANAGER_ROUNDS_SCOPED_MAX_AGE_SECONDS", "3600")
+)
+# Computes running at once. A strategy_id or window outside the warmed set cannot fan out more than this many
+# 23 s computes: the extra cold key answers 429 and is not computed.
+_ROUND_SCOPED_MAX_IN_FLIGHT = 4
+_ROUND_SCOPED_WARM_WINDOW_DAYS = 90.0
+_ROUND_SCOPED_WARM_MAX_STRATEGIES = 8
+_ROUND_SCOPED_WARM_BUDGET_SECONDS = 300.0
 _ROUND_SCOPED_CACHE: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
 _ROUND_SCOPED_IN_FLIGHT: dict[tuple[str, float], asyncio.Task[None]] = {}
 
@@ -2377,16 +2387,21 @@ async def _refresh_scoped_rounds(key: tuple[str, float]) -> None:
             exc,
         )
         return
-    if len(_ROUND_SCOPED_CACHE) >= _ROUND_SCOPED_CACHE_MAX_ENTRIES:
+    if (
+        key not in _ROUND_SCOPED_CACHE
+        and len(_ROUND_SCOPED_CACHE) >= _ROUND_SCOPED_CACHE_MAX_ENTRIES
+    ):
         _ROUND_SCOPED_CACHE.pop(
             min(_ROUND_SCOPED_CACHE, key=lambda k: _ROUND_SCOPED_CACHE[k][0])
         )
     _ROUND_SCOPED_CACHE[key] = (monotonic(), report)
 
 
-def _start_scoped_refresh(key: tuple[str, float]) -> asyncio.Task[None]:
+def _start_scoped_refresh(key: tuple[str, float]) -> asyncio.Task[None] | None:
     task = _ROUND_SCOPED_IN_FLIGHT.get(key)
     if task is None or task.done():
+        if len(_ROUND_SCOPED_IN_FLIGHT) >= _ROUND_SCOPED_MAX_IN_FLIGHT:
+            return None
         task = asyncio.create_task(_refresh_scoped_rounds(key))
         _ROUND_SCOPED_IN_FLIGHT[key] = task
         task.add_done_callback(
@@ -2399,8 +2414,23 @@ def _start_scoped_refresh(key: tuple[str, float]) -> asyncio.Task[None]:
 async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[str, Any]:
     key = (strategy_id, window_days)
     entry = _ROUND_SCOPED_CACHE.get(key)
+    if entry is not None and monotonic() - entry[0] > _ROUND_SCOPED_MAX_AGE_SECONDS:
+        logger.warning(
+            "rounds: scoped entry too old to serve strategy=%s window_days=%s age_seconds=%.0f",
+            strategy_id,
+            window_days,
+            monotonic() - entry[0],
+        )
+        _ROUND_SCOPED_CACHE.pop(key, None)
+        entry = None
     if entry is None:
         task = _start_scoped_refresh(key)
+        if task is None:
+            raise HTTPException(
+                status_code=429,
+                detail="rounds_compute_capacity",
+                headers={"Retry-After": "30"},
+            )
         await asyncio.wait({task}, timeout=_ROUND_SCOPED_COLD_WAIT_SECONDS)
         entry = _ROUND_SCOPED_CACHE.get(key)
         if entry is None:
@@ -2424,6 +2454,31 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
         "stale": age > ttl,
     }
     return body
+
+
+async def warm_scoped_rounds(strategy_ids: list[str]) -> int:
+    """Start-up warm-up (#953): fill the cache for the known strategies, one compute at a time.
+
+    Returns how many keys were warmed. It runs as a background task, so readiness never waits for it.
+    """
+    warmed = 0
+    started = monotonic()
+    for strategy_id in strategy_ids[:_ROUND_SCOPED_WARM_MAX_STRATEGIES]:
+        key = (strategy_id, _ROUND_SCOPED_WARM_WINDOW_DAYS)
+        left = _ROUND_SCOPED_WARM_BUDGET_SECONDS - (monotonic() - started)
+        task = _start_scoped_refresh(key) if left > 0 else None
+        if task is None:
+            logger.warning("rounds: scoped warm-up stopped before %s", strategy_id)
+            break
+        await asyncio.wait({task}, timeout=left)
+        warmed += key in _ROUND_SCOPED_CACHE
+    logger.info(
+        "rounds: scoped warm-up done warmed=%s of %s seconds=%.1f",
+        warmed,
+        len(strategy_ids),
+        monotonic() - started,
+    )
+    return warmed
 
 
 @router.get("/rounds/orphaned")

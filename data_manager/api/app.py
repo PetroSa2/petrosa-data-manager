@@ -233,12 +233,25 @@ async def lifespan(app: FastAPI):
             netting_is_fallback_only,
         )
     )
+
+    async def warm_rounds() -> None:
+        from data_manager.api.routes.analysis import warm_scoped_rounds
+
+        try:
+            await warm_scoped_rounds(await _configured_strategy_ids())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("rounds: scoped warm-up failed: %s", type(exc).__name__)
+
+    rounds_warmup = asyncio.create_task(warm_rounds())
     try:
         yield
     finally:
         worker.cancel()
         snapshots.cancel()
-        await asyncio.gather(worker, snapshots, return_exceptions=True)
+        rounds_warmup.cancel()
+        await asyncio.gather(worker, snapshots, rounds_warmup, return_exceptions=True)
         logger.info("Shutting down Data Manager API")
 
 

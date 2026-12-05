@@ -65,7 +65,7 @@ async def test_a_stale_entry_is_served_at_once_and_refreshed_in_the_background(
     calls = []
     _slow_compute(monkeypatch, 0.2, calls)
     analysis._ROUND_SCOPED_CACHE[(STRATEGY, 90.0)] = (
-        monotonic() - 10_000,
+        monotonic() - 1_000,
         {"status": "ok", "strategies": {"old": {}}, "metadata": {}},
     )
     started = monotonic()
@@ -162,3 +162,201 @@ async def test_a_hung_live_read_logs_the_exception_type_and_the_request_returns(
         "orphan overlay inputs unavailable: TimeoutError:" in r.getMessage()
         for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_each_window_is_its_own_cache_key(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0, calls)
+    for window in (60.0, 90.0):
+        await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=window)
+        await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+        await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=window)
+    assert sorted(calls) == [(STRATEGY, 60.0), (STRATEGY, 90.0)]
+    assert set(analysis._ROUND_SCOPED_CACHE) == {(STRATEGY, 60.0), (STRATEGY, 90.0)}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_reads_share_one_compute(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0.2, calls)
+    results = await asyncio.gather(
+        *[
+            analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+            for _ in range(3)
+        ],
+        return_exceptions=True,
+    )
+    assert all(isinstance(r, HTTPException) and r.status_code == 503 for r in results)
+    assert calls == [(STRATEGY, 90.0)]
+
+
+@pytest.mark.asyncio
+async def test_the_entry_cap_evicts_the_oldest_entry(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0, calls)
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_CACHE_MAX_ENTRIES", 2)
+    now = monotonic()
+    analysis._ROUND_SCOPED_CACHE[("old", 90.0)] = (now - 20, {"metadata": {}})
+    analysis._ROUND_SCOPED_CACHE[("mid", 90.0)] = (now - 10, {"metadata": {}})
+    await analysis._refresh_scoped_rounds(("new", 90.0))
+    assert set(analysis._ROUND_SCOPED_CACHE) == {("mid", 90.0), ("new", 90.0)}
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_inside_a_full_cache_for_a_cached_key_keeps_other_entries(
+    monkeypatch,
+):
+    calls = []
+    _slow_compute(monkeypatch, 0, calls)
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_CACHE_MAX_ENTRIES", 2)
+    now = monotonic()
+    analysis._ROUND_SCOPED_CACHE[("a", 90.0)] = (now - 20, {"metadata": {}})
+    analysis._ROUND_SCOPED_CACHE[("b", 90.0)] = (now - 10, {"metadata": {}})
+    await analysis._refresh_scoped_rounds(("b", 90.0))
+    assert len(analysis._ROUND_SCOPED_CACHE) == 2
+    assert set(analysis._ROUND_SCOPED_CACHE) == {("a", 90.0), ("b", 90.0)}
+
+
+@pytest.mark.asyncio
+async def test_a_partial_report_is_stale_after_the_partial_ttl_not_the_full_ttl(
+    monkeypatch,
+):
+    calls = []
+    _slow_compute(monkeypatch, 0.05, calls)
+    for status, expected in (("partial", True), ("ok", False)):
+        analysis._ROUND_SCOPED_CACHE.clear()
+        analysis._ROUND_SCOPED_CACHE[(STRATEGY, 90.0)] = (
+            monotonic() - 100,  # past 30 s, inside 300 s
+            {"status": status, "metadata": {}},
+        )
+        body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+        assert body["metadata"]["stale"] is expected
+        await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    assert len(calls) == 1  # only the partial one was refreshed
+
+
+@pytest.mark.asyncio
+async def test_an_entry_past_the_max_age_is_not_served(monkeypatch, caplog):
+    calls = []
+    _slow_compute(monkeypatch, 0.3, calls)
+    analysis._ROUND_SCOPED_CACHE[(STRATEGY, 90.0)] = (
+        monotonic() - analysis._ROUND_SCOPED_MAX_AGE_SECONDS - 1,
+        {"status": "ok", "strategies": {"old": {}}, "metadata": {}},
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(HTTPException) as exc:
+            await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert exc.value.status_code == 503
+    assert calls == [(STRATEGY, 90.0)]
+    assert any("too old to serve" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_just_inside_the_max_age_is_served_stale(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0.05, calls)
+    analysis._ROUND_SCOPED_CACHE[(STRATEGY, 90.0)] = (
+        monotonic() - analysis._ROUND_SCOPED_MAX_AGE_SECONDS + 60,
+        {"status": "ok", "strategies": {"old": {}}, "metadata": {}},
+    )
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert body["strategies"] == {"old": {}}
+    assert body["metadata"]["stale"] is True
+    assert body["metadata"]["age_seconds"] > 3000
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+
+
+@pytest.mark.asyncio
+async def test_cold_keys_beyond_the_in_flight_cap_answer_429_and_are_not_computed(
+    monkeypatch,
+):
+    calls = []
+    _slow_compute(monkeypatch, 0.3, calls)
+    cap = analysis._ROUND_SCOPED_MAX_IN_FLIGHT
+    results = await asyncio.gather(
+        *[
+            analysis.get_closed_rounds(strategy_id=f"s{i}", window_days=90.0)
+            for i in range(cap + 3)
+        ],
+        return_exceptions=True,
+    )
+    codes = sorted(r.status_code for r in results)
+    assert codes == [429] * 3 + [503] * cap
+    assert len(calls) == cap
+    limited = next(r for r in results if r.status_code == 429)
+    assert limited.headers["Retry-After"] == "30"
+    # an already-running key is still joined, not rejected, while the cap is full
+    with pytest.raises(HTTPException) as again:
+        await analysis.get_closed_rounds(strategy_id="s0", window_days=90.0)
+    assert again.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_the_cap_does_not_stop_a_stale_entry_being_served(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0.2, calls)
+    for i in range(analysis._ROUND_SCOPED_MAX_IN_FLIGHT):
+        analysis._start_scoped_refresh((f"busy{i}", 90.0))
+    analysis._ROUND_SCOPED_CACHE[(STRATEGY, 90.0)] = (
+        monotonic() - 1000,
+        {"status": "ok", "strategies": {"old": {}}, "metadata": {}},
+    )
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert body["metadata"]["stale"] is True
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+
+
+@pytest.mark.asyncio
+async def test_warm_up_fills_the_cache_for_known_strategies_then_reads_hit(
+    monkeypatch, caplog
+):
+    calls = []
+    _slow_compute(monkeypatch, 0.01, calls)
+    with caplog.at_level(logging.INFO):
+        warmed = await analysis.warm_scoped_rounds(["a", "b"])
+    assert warmed == 2
+    assert calls == [("a", 90.0), ("b", 90.0)]
+    assert any("warm-up done warmed=2 of 2" in r.getMessage() for r in caplog.records)
+    body = await analysis.get_closed_rounds(strategy_id="a", window_days=90.0)
+    assert body["metadata"]["stale"] is False
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_warm_up_is_bounded_by_strategy_count_and_time(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0.2, calls)
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_MAX_STRATEGIES", 2)
+    assert await analysis.warm_scoped_rounds(["a", "b", "c"]) == 2
+    assert [c[0] for c in calls] == ["a", "b"]
+    calls.clear()
+    analysis._ROUND_SCOPED_CACHE.clear()
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_MAX_STRATEGIES", 8)
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_BUDGET_SECONDS", 0.05)
+    assert await analysis.warm_scoped_rounds(["a", "b"]) == 0
+    assert [c[0] for c in calls] == ["a"]  # budget spent: stops before b
+
+
+@pytest.mark.asyncio
+async def test_lifespan_warms_in_the_background_and_does_not_delay_startup(
+    monkeypatch,
+):
+    seen = []
+
+    async def seeds():
+        return ["a"]
+
+    async def slow_warm(ids):
+        seen.append(ids)
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(api_module, "_configured_strategy_ids", seeds)
+    monkeypatch.setattr(analysis, "warm_scoped_rounds", slow_warm)
+    started = monotonic()
+    async with api_module.lifespan(
+        api_module.app if hasattr(api_module, "app") else None
+    ):
+        assert monotonic() - started < 1
+        await asyncio.sleep(0.05)
+    assert seen == [["a"]]
