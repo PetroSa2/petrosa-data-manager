@@ -25,6 +25,7 @@ from data_manager.api.routes.analysis import (
     compute_calibration_confidence,
     get_calibration_confidence,
 )
+from data_manager.db.base_adapter import DatabaseError
 from data_manager.db.mongodb_adapter import MongoDBAdapter
 from data_manager.db.mysql_adapter import MySQLAdapter
 from data_manager.services.report_precompute import ReportPrecomputer
@@ -1011,3 +1012,162 @@ async def test_the_mongo_fallback_is_chronological_for_a_same_ms_close_then_reop
     report = await calibration.get_calibration_records(mongo, mysql_adapter=_mysql([]))
 
     assert [r["decision_id"] for r in report["records"]] == ["d1", "d2"]
+
+
+@pytest.mark.asyncio
+async def test_with_mysql_history_mongo_decisions_are_read_by_entry_id_only():
+    mongo = _mongo()
+    await _seed(
+        mongo,
+        _fills("d1", T0),
+        [_mongo_decision("d1"), _mongo_decision("unrelated")],
+    )
+    calls = []
+    real = mongo.find_filtered
+
+    async def spy(collection, **kwargs):
+        if collection == "cio_decisions":
+            calls.append(kwargs)
+        return await real(collection, **kwargs)
+
+    mongo.find_filtered = spy
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=SimpleNamespace(engine=_engine())
+    )
+    assert [r["decision_id"] for r in report["records"]] == ["d1"]
+    assert len(calls) == 1
+    assert calls[0]["filters"]["decision_id"] == {"$in": ["d1"]}
+    assert calls[0]["limit"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_mongo_decision_read_falls_to_mysql_not_an_error(caplog):
+    mongo = _mongo()
+    await _seed(mongo, _fills("d1", T0))
+    real = mongo.find_filtered
+
+    async def timing_out(collection, **kwargs):
+        if collection == "cio_decisions":
+            raise DatabaseError("The read operation timed out")
+        return await real(collection, **kwargs)
+
+    mongo.find_filtered = timing_out
+    with caplog.at_level(logging.WARNING):
+        report = await calibration.get_calibration_records(
+            mongo, mysql_adapter=SimpleNamespace(engine=_engine([_row("d1")]))
+        )
+    assert [r["decision_id"] for r in report["records"]] == ["d1"]
+    assert report["records"][0]["confidence"] == Decimal("0.71234")
+    assert "Mongo cio_decisions read failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_without_mysql_history_the_capped_newest_read_is_kept():
+    mongo = _mongo()
+    await _seed(mongo, _fills("d1", T0), [_mongo_decision("d1")])
+    calls = []
+    real = mongo.find_filtered
+
+    async def spy(collection, **kwargs):
+        if collection == "cio_decisions":
+            calls.append(kwargs)
+        return await real(collection, **kwargs)
+
+    mongo.find_filtered = spy
+    report = await calibration.get_calibration_records(mongo, strategy_id="s1")
+    assert len(report["records"]) == 1
+    assert calls[0]["limit"] == calibration.MAX_ROWS
+    assert calls[0]["filters"]["strategy_id"] == "s1"
+
+
+@pytest.mark.asyncio
+async def test_mongo_decision_reads_are_batched(monkeypatch):
+    monkeypatch.setattr(calibration, "MYSQL_DECISION_BATCH_SIZE", 1)
+    mongo = _mongo()
+    fills = _fills("d1", T0) + _fills("d2", T0 + timedelta(hours=1))
+    await _seed(mongo, fills, [_mongo_decision("d1"), _mongo_decision("d2")])
+    batches = []
+    real = mongo.find_filtered
+
+    async def spy(collection, **kwargs):
+        if collection == "cio_decisions":
+            batches.append(kwargs["filters"]["decision_id"]["$in"])
+        return await real(collection, **kwargs)
+
+    mongo.find_filtered = spy
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=SimpleNamespace(engine=_engine())
+    )
+    assert sorted(r["decision_id"] for r in report["records"]) == ["d1", "d2"]
+    assert batches == [["d1"], ["d2"]]
+
+
+def _failing_decision_reads(mongo, calls):
+    real = mongo.find_filtered
+
+    async def failing(collection, **kwargs):
+        if collection == "cio_decisions":
+            calls.append(kwargs)
+            raise DatabaseError("The read operation timed out")
+        return await real(collection, **kwargs)
+
+    mongo.find_filtered = failing
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mongo_batch_stops_the_read_and_mysql_serves_the_rest(
+    monkeypatch,
+):
+    monkeypatch.setattr(calibration, "MYSQL_DECISION_BATCH_SIZE", 1)
+    mongo = _mongo()
+    ids = ["d1", "d2", "d3"]
+    fills = [
+        row for i, d in enumerate(ids) for row in _fills(d, T0 + timedelta(hours=i))
+    ]
+    await _seed(mongo, fills)
+    calls = []
+    _failing_decision_reads(mongo, calls)
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=SimpleNamespace(engine=_engine([_row(d) for d in ids]))
+    )
+    assert len(calls) == 1
+    assert sorted(r["decision_id"] for r in report["records"]) == ids
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mongo_read_with_a_lagging_mysql_is_a_partial_history():
+    mongo = _mongo()
+    await _seed(mongo, _fills("d1", T0))
+    _failing_decision_reads(mongo, [])
+    adapter = _mysql(_fills("d1", T0))
+    adapter.engine = _engine()  # MySQL has not copied the decision d1 yet
+    with pytest.raises(calibration.CalibrationHistoryUnavailable):
+        await calibration.get_calibration_records(
+            mongo, mysql_adapter=adapter, strict_history=True
+        )
+    report = await calibration.get_calibration_records(mongo, mysql_adapter=adapter)
+    assert report["history_unavailable"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_mongo_decision_read_filters_on_the_executed_action():
+    mongo = _mongo()
+    await _seed(
+        mongo,
+        _fills("d1", T0),
+        [_mongo_decision("d1", action="hold")],
+    )
+    calls = []
+    real = mongo.find_filtered
+
+    async def spy(collection, **kwargs):
+        if collection == "cio_decisions":
+            calls.append(kwargs)
+        return await real(collection, **kwargs)
+
+    mongo.find_filtered = spy
+    report = await calibration.get_calibration_records(
+        mongo, mysql_adapter=SimpleNamespace(engine=_engine())
+    )
+    assert calls[0]["filters"]["action"] == calibration._executed_action_filter()
+    assert report["records"] == []

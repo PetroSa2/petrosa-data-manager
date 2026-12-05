@@ -181,6 +181,61 @@ def _read_historic_decisions(
     return historic
 
 
+async def _read_mongo_decisions(
+    mongodb: Any,
+    closed_rounds: list[ClosedRound],
+    *,
+    all_ids: bool,
+    strategy_id: str | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """The executed ``cio_decisions`` rows Mongo has for the entries of the closed rounds, oldest first.
+
+    Without a MySQL history (``all_ids`` false) the newest ``MAX_ROWS`` rows are read, as before. With one, only
+    the entry ids of the rounds are read, through the unique ``decision_id`` index in batches: a read of the
+    newest 50 000 rows timed out at the 5 s socket timeout on Atlas (petrosa-data-manager#936). The first batch
+    that fails is logged and stops the read: the remaining ids fall to the MySQL lookup, the permanent copy,
+    so a down Mongo costs one timeout. The second value is true then, because MySQL may lag the newest decisions.
+    """
+    if not all_ids:
+        rows = await mongodb.find_filtered(
+            "cio_decisions",
+            filters={"strategy_id": strategy_id, "action": _executed_action_filter()},
+            limit=MAX_ROWS,
+            sort_order=-1,
+        )
+        if len(rows) >= MAX_ROWS:
+            logger.warning("calibration cio_decisions read reached cap: %d", MAX_ROWS)
+        return list(reversed(rows)), False
+    ids = sorted(
+        {
+            c.decision_ids[0]
+            for c in closed_rounds
+            if c.decision_ids and c.decision_ids[0]
+        }
+    )
+    rows: list[dict[str, Any]] = []
+    mongo_read_failed = False
+    for start in range(0, len(ids), MYSQL_DECISION_BATCH_SIZE):
+        batch = ids[start : start + MYSQL_DECISION_BATCH_SIZE]
+        try:
+            rows.extend(
+                await mongodb.find_filtered(
+                    "cio_decisions",
+                    filters={
+                        "decision_id": {"$in": batch},
+                        "action": _executed_action_filter(),
+                    },
+                    limit=len(batch),
+                    sort_order=-1,
+                )
+            )
+        except Exception as exc:
+            logger.warning("calibration Mongo cio_decisions read failed: %s", exc)
+            mongo_read_failed = True
+            break
+    return list(reversed(rows)), mongo_read_failed
+
+
 def _bounded_missing_ids(
     closed_rounds: list[ClosedRound], known_ids: set[str]
 ) -> set[str]:
@@ -320,21 +375,8 @@ async def get_calibration_records(
         )
     if execution_events_history_unavailable or mysql_adapter is None:
         execution_events = list(reversed(execution_events))
-    decisions = await mongodb.find_filtered(
-        "cio_decisions",
-        filters={"strategy_id": strategy_id, "action": _executed_action_filter()},
-        limit=MAX_ROWS,
-        sort_order=-1,
-    )
     if len(execution_events) >= MAX_ROWS:
         logger.warning("calibration execution_events read reached cap: %d", MAX_ROWS)
-    if len(decisions) >= MAX_ROWS:
-        logger.warning("calibration cio_decisions read reached cap: %d", MAX_ROWS)
-    # Keep this single-key sort index-backed. Mongo uses insertion order for timestamp ties;
-    # these collection IDs are not insertion-ordered and must not be used as a tiebreaker.
-    # Read newest first so the cap keeps the newest rows, then back to oldest first: fills with an equal
-    # ``fill_time`` (a close and a reopen in the same ms) must reach the round book in ingestion order.
-    decisions = list(reversed(decisions))
     exchange_history: dict[str, Any] | None = None
     if mysql_adapter is not None:
         try:
@@ -350,6 +392,12 @@ async def get_calibration_records(
         execution_events,
         since=since,
         exchange_history=exchange_history,
+    )
+    decisions, mongo_read_failed = await _read_mongo_decisions(
+        mongodb,
+        closed_rounds,
+        all_ids=mysql_adapter is not None,
+        strategy_id=strategy_id,
     )
     mongo_decision_ids = {
         str(row["decision_id"]) for row in decisions if row.get("decision_id")
@@ -377,6 +425,12 @@ async def get_calibration_records(
                 raise CalibrationHistoryUnavailable(str(exc)) from exc
             history_checked = False
             history_unavailable = True
+    if mongo_read_failed and history_checked:
+        # MySQL may lag the newest decisions the failed Mongo read would have had: the history is partial.
+        if strict_history:
+            raise CalibrationHistoryUnavailable("Mongo cio_decisions read failed")
+        history_checked = False
+        history_unavailable = True
     # Mongo, the live copy, wins over the MySQL copy of the same decision (it is later in the list).
     decisions = historic_decisions + decisions
     record_report_stage(
