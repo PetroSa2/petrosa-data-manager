@@ -353,6 +353,7 @@ async def test_lifespan_warms_in_the_background_and_does_not_delay_startup(
 
     monkeypatch.setattr(api_module, "_configured_strategy_ids", seeds)
     monkeypatch.setattr(analysis, "warm_scoped_rounds", slow_warm)
+    monkeypatch.setattr(api_module, "db_manager", object())
     started = monotonic()
     async with api_module.lifespan(
         api_module.app if hasattr(api_module, "app") else None
@@ -360,3 +361,91 @@ async def test_lifespan_warms_in_the_background_and_does_not_delay_startup(
         assert monotonic() - started < 1
         await asyncio.sleep(0.05)
     assert seen == [["a"]]
+
+
+class _Adapter:
+    async def list_all_strategy_ids(self):
+        return ["a", "b"]
+
+
+@pytest.fixture
+def unpublished(monkeypatch):
+    """The real start order: the API is up (lifespan runs) before the database is published."""
+    monkeypatch.setattr(api_module, "db_manager", None)
+    monkeypatch.setattr(api_module, "_database_ready", None)
+    monkeypatch.setattr(api_module, "_EXTRA_SEED_SOURCES", ())
+    yield
+    api_module.unpublish_database()
+
+
+@pytest.mark.asyncio
+async def test_warm_up_started_before_the_database_is_published_warms_once_it_appears(
+    monkeypatch, unpublished, caplog
+):
+    calls = []
+    _slow_compute(monkeypatch, 0.01, calls)
+    with caplog.at_level(logging.INFO):
+        async with api_module.lifespan(None):
+            await asyncio.sleep(0.05)
+            assert calls == []  # no database yet: nothing is computed, nothing crashes
+            api_module.publish_database(SimpleNamespace(mongodb_adapter=_Adapter()))
+            for _ in range(100):
+                if len(calls) == 2:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(
+                0.1
+            )  # let the last compute finish and the done line log
+    assert calls == [("a", 90.0), ("b", 90.0)]  # sequential, in seed order
+    assert any("warm-up done warmed=2 of 2" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_warm_up_gives_up_when_the_database_never_appears(
+    monkeypatch, unpublished, caplog
+):
+    monkeypatch.setattr(api_module, "_ROUNDS_WARMUP_DB_WAIT_SECONDS", 0.05)
+    with caplog.at_level(logging.WARNING):
+        async with api_module.lifespan(None):
+            await asyncio.sleep(0.2)
+    assert any(
+        "scoped warm-up failed: TimeoutError" in r.getMessage() for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_warm_up_failure_logs_the_exception_type_and_message(
+    monkeypatch, unpublished, caplog
+):
+    async def boom(ids):
+        raise RuntimeError("mongo went away")
+
+    monkeypatch.setattr(analysis, "warm_scoped_rounds", boom)
+    api_module.publish_database(SimpleNamespace(mongodb_adapter=_Adapter()))
+    with caplog.at_level(logging.WARNING):
+        async with api_module.lifespan(None):
+            await asyncio.sleep(0.1)
+    assert any(
+        "scoped warm-up failed: RuntimeError: mongo went away" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_leaving_the_lifespan_cancels_a_running_warm_up(monkeypatch, unpublished):
+    state = {}
+
+    async def hang(ids):
+        state["started"] = True
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+
+    monkeypatch.setattr(analysis, "warm_scoped_rounds", hang)
+    api_module.publish_database(SimpleNamespace(mongodb_adapter=_Adapter()))
+    async with api_module.lifespan(None):
+        await asyncio.sleep(0.1)
+        assert state == {"started": True}
+    assert state.get("cancelled") is True
