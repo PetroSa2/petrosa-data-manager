@@ -1,0 +1,220 @@
+"""petrosa-data-manager#962: the incremental read returns exactly what a full windowed read returns."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from mongomock_motor import AsyncMongoMockClient
+
+from data_manager.services import exchange_ground_truth_inputs as module
+
+T0 = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+SPAN = timedelta(days=30)
+
+
+class _Clock:
+    def __init__(self):
+        self.now = T0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clk = _Clock()
+    monkeypatch.setattr(module, "_now", clk)
+    return clk
+
+
+def _row(pid, entry, stamp=None, exit_=None, timestamp=None, **extra):
+    row = {
+        "strategy_position_id": pid,
+        "strategy_id": "s1",
+        "symbol": "BTCUSDT",
+        "entry_time": entry,
+        "exit_time": exit_,
+        "timestamp": timestamp or entry,
+        **extra,
+    }
+    if stamp is not None:
+        row["_updated_at"] = stamp
+    return row
+
+
+def _setup():
+    db = AsyncMongoMockClient(tz_aware=True).test
+    return db, SimpleNamespace(db=db)
+
+
+async def _equal_to_full(cache, mongo, start, end):
+    got, info = await cache.read(mongo, start, end)
+    full = await module.read_position_rows(mongo, start, end)
+    assert sorted(got, key=lambda r: r["strategy_position_id"]) == sorted(
+        full, key=lambda r: r["strategy_position_id"]
+    )
+    assert info["source"] == "fresh"
+    return got
+
+
+@pytest.mark.asyncio
+async def test_mixed_changes_match_full_read(clock):
+    db, mongo = _setup()
+    end = T0
+    start = end - SPAN
+    coll = db.strategy_positions
+    old = T0 - timedelta(days=2)
+    await coll.insert_many(
+        [
+            _row("keep", old, stamp=old),
+            _row("update", old, stamp=old, side="BUY"),
+            _row("leaves", old, stamp=old),
+            _row("deleted", old, stamp=old),
+            _row("nostamp-old", old),
+        ]
+    )
+    cache = module.PositionRowCache()
+    await _equal_to_full(cache, mongo, start, end)
+
+    clock.now = T0 + timedelta(minutes=10)
+    end2 = clock.now
+    start2 = end2 - SPAN
+    new_t = T0 + timedelta(minutes=5)
+    await coll.insert_one(_row("inserted", new_t, stamp=new_t))
+    await coll.insert_one(_row("nostamp-new", new_t))  # no _updated_at yet
+    await coll.update_one(
+        {"strategy_position_id": "update"},
+        {"$set": {"side": "SELL", "_updated_at": new_t}},
+    )
+    await coll.update_one(  # moves out of the window
+        {"strategy_position_id": "leaves"},
+        {
+            "$set": {
+                "entry_time": start - timedelta(days=9),
+                "exit_time": start - timedelta(days=8),
+                "_updated_at": new_t,
+            }
+        },
+    )
+    got = await _equal_to_full(cache, mongo, start2, end2)
+    ids = {r["strategy_position_id"] for r in got}
+    assert {"inserted", "nostamp-new", "keep"} <= ids
+    assert "leaves" not in ids
+    assert (
+        next(r for r in got if r["strategy_position_id"] == "update")["side"] == "SELL"
+    )
+    assert all("_id" not in r for r in got)
+
+    # A delete inside the window is corrected by the 6 h full re-read.
+    await coll.delete_one({"strategy_position_id": "deleted"})
+    clock.now = T0 + timedelta(minutes=20)
+    got, _ = await cache.read(mongo, clock.now - SPAN, clock.now)
+    assert "deleted" in {
+        r["strategy_position_id"] for r in got
+    }  # still held, the known limit
+    clock.now = T0 + timedelta(hours=7)
+    got = await _equal_to_full(cache, mongo, clock.now - SPAN, clock.now)
+    assert "deleted" not in {r["strategy_position_id"] for r in got}
+
+
+@pytest.mark.asyncio
+async def test_first_call_reads_window_then_only_changed_rows(clock, monkeypatch):
+    db, mongo = _setup()
+    queries = []
+    real = module._fetch_rows
+
+    async def spy(mongodb, query, fields):
+        queries.append(query)
+        return await real(mongodb, query, fields)
+
+    monkeypatch.setattr(module, "_fetch_rows", spy)
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+    clock.now = T0 + timedelta(minutes=5)
+    await cache.read(mongo, clock.now - SPAN, clock.now)
+    assert queries[0] == module._window_prefilter(T0 - SPAN, T0)
+    since = T0 - module.INCREMENTAL_MARGIN
+    assert queries[1] == {
+        "$or": [
+            {"_updated_at": {"$gte": since}},
+            {"_updated_at": {"$exists": False}, "timestamp": {"$gte": since}},
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_row_cap_raises_and_never_serves_a_cut_window(clock, monkeypatch):
+    db, mongo = _setup()
+    monkeypatch.setattr(module, "MAX_POSITION_ROWS", 2)
+    t = T0 - timedelta(days=1)
+    await db.strategy_positions.insert_many(
+        [_row(f"r{i}", t, stamp=t) for i in range(2)]
+    )
+    cache = module.PositionRowCache()
+    got, _ = await cache.read(mongo, T0 - SPAN, T0)
+    assert len(got) == 2
+    await db.strategy_positions.insert_one(_row("r2", t, stamp=T0))
+    clock.now = T0 + timedelta(minutes=1)
+    with pytest.raises(module.GroundTruthInputError):
+        await cache.read(mongo, clock.now - SPAN, clock.now)
+    assert len(cache._copies[SPAN.total_seconds()].rows) <= 2
+
+
+@pytest.mark.asyncio
+async def test_failure_serves_last_good_with_age_and_counts(clock, monkeypatch):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+
+    async def boom(*_a, **_k):
+        raise TimeoutError("atlas")
+
+    monkeypatch.setattr(module, "_fetch_rows", boom)
+    counter = module.position_read_total.labels("incremental", "failure")
+    before = counter._value.get()
+    clock.now = T0 + timedelta(minutes=30)
+    got, info = await cache.read(mongo, clock.now - SPAN, clock.now)
+    assert [r["strategy_position_id"] for r in got] == ["a"]
+    assert info == {"source": "last_good", "age_seconds": 1800.0}
+    assert counter._value.get() == before + 1
+
+
+@pytest.mark.asyncio
+async def test_copy_older_than_24h_is_not_served(clock, monkeypatch):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - SPAN, T0)
+
+    async def boom(*_a, **_k):
+        raise TimeoutError("atlas")
+
+    monkeypatch.setattr(module, "_fetch_rows", boom)
+    clock.now = T0 + timedelta(hours=24, seconds=1)
+    with pytest.raises(TimeoutError):
+        await cache.read(mongo, clock.now - SPAN, clock.now)
+
+
+@pytest.mark.asyncio
+async def test_failure_without_a_copy_raises_as_before(clock, monkeypatch):
+    _db, mongo = _setup()
+
+    async def boom(*_a, **_k):
+        raise TimeoutError("atlas")
+
+    monkeypatch.setattr(module, "_fetch_rows", boom)
+    with pytest.raises(TimeoutError):
+        await module.PositionRowCache().read(mongo, T0 - SPAN, T0)
+
+
+@pytest.mark.asyncio
+async def test_windows_are_cached_separately_and_bounded(clock):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    for days in (1, 5, 10, 20, 30):
+        got, _ = await cache.read(mongo, T0 - timedelta(days=days), T0)
+        assert len(got) == 1 or days == 1
+    assert len(cache._copies) == module.MAX_CACHED_WINDOWS

@@ -19,14 +19,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from prometheus_client import Counter, Gauge
 from sqlalchemy import bindparam, text
 
 from data_manager.services.exchange_episodes import build_ground_truth_v2
 from data_manager.services.exchange_history_client import ExchangeHistoryClient
+
+logger = logging.getLogger(__name__)
 
 # Read caps: exceeding one is an explicit error, never a silently cut window.
 MAX_POSITION_ROWS = 50_000
@@ -111,6 +116,22 @@ def _window_prefilter(start: datetime, end: datetime) -> dict[str, Any]:
     return {"$or": clauses}
 
 
+async def _fetch_rows(mongodb: Any, query: dict[str, Any], fields: dict[str, Any]):
+    cursor = (
+        mongodb.db["strategy_positions"]
+        .find(query, fields)
+        .batch_size(POSITION_READ_BATCH_SIZE)
+    )
+    rows = await cursor.limit(MAX_POSITION_ROWS + 1).to_list(
+        length=MAX_POSITION_ROWS + 1
+    )
+    if len(rows) > MAX_POSITION_ROWS:
+        raise GroundTruthInputError(
+            f"strategy_positions read exceeded {MAX_POSITION_ROWS} rows"
+        )
+    return rows
+
+
 async def read_position_rows(
     mongodb: Any,
     start: datetime,
@@ -123,20 +144,162 @@ async def read_position_rows(
     (petrosa-data-manager#911: only the window crosses the network, not the whole
     collection), and ``_in_window`` keeps the exact semantics on what comes back.
     """
-    query = _window_prefilter(start, end)
-    cursor = (
-        mongodb.db["strategy_positions"]
-        .find(query, _POSITION_FIELDS)
-        .batch_size(POSITION_READ_BATCH_SIZE)
-    )
-    rows = await cursor.limit(MAX_POSITION_ROWS + 1).to_list(
-        length=MAX_POSITION_ROWS + 1
-    )
-    if len(rows) > MAX_POSITION_ROWS:
-        raise GroundTruthInputError(
-            f"strategy_positions read exceeded {MAX_POSITION_ROWS} rows"
-        )
+    rows = await _fetch_rows(mongodb, _window_prefilter(start, end), _POSITION_FIELDS)
     return [row for row in rows if _in_window(row, start, end)]
+
+
+# petrosa-data-manager#962: the 30-day read is bandwidth-bound (~16 s), so refreshes after the first read only
+# the rows changed since the previous read and merge them into a process-level copy.
+# Clock-skew margin on the incremental cut, a full re-read to correct drift (deleted rows inside the window),
+# and the oldest copy that is still served when a read fails. Labelled fallbacks.
+INCREMENTAL_MARGIN = timedelta(seconds=60)
+FULL_REREAD_INTERVAL = timedelta(hours=6)
+MAX_STALE_AGE = timedelta(hours=24)
+# One copy per window length (the stats refresh and the report routes use different ones); the oldest is dropped.
+MAX_CACHED_WINDOWS = 3
+
+position_read_total = Counter(
+    "data_manager_ground_truth_position_read_total",
+    "strategy_positions reads for the exchange ground truth by mode and result",
+    ["mode", "result"],
+)
+position_read_seconds = Gauge(
+    "data_manager_ground_truth_position_read_last_seconds",
+    "Duration of the last successful strategy_positions read by mode",
+    ["mode"],
+)
+position_cache_rows = Gauge(
+    "data_manager_ground_truth_position_cache_rows",
+    "Rows held in the strategy_positions copy, by window length in days",
+    ["window_days"],
+)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _row_key(row: dict[str, Any]) -> str:
+    key = row.get("strategy_position_id")
+    return str(key) if key else f"_id:{row.get('_id')}"
+
+
+class _WindowCopy:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.read_started: datetime = _now()  # start of the last successful read
+        self.full_started: datetime = self.read_started  # start of the last full read
+        self.end: datetime | None = None
+
+
+class PositionRowCache:
+    """Process-level copy of the window rows, refreshed incrementally.
+
+    The rows returned equal ``read_position_rows`` for the same window: same ids, same values. Documents
+    deleted from the collection leave the copy when they fall out of the window or at the next full re-read
+    (at most ``FULL_REREAD_INTERVAL``). Each pod holds its own copy.
+    """
+
+    def __init__(self) -> None:
+        self._owner: Any = None
+        self._copies: dict[float, _WindowCopy] = {}
+        self._lock = asyncio.Lock()
+
+    async def read(
+        self, mongodb: Any, start: datetime, end: datetime
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """The rows plus ``{"source": "fresh"|"last_good", "age_seconds": float}``."""
+        async with self._lock:
+            if mongodb is not self._owner:
+                self._owner, self._copies = mongodb, {}
+            span = (end - start).total_seconds()
+            copy = self._copies.get(span)
+            now = _now()
+            full = (
+                copy is None
+                or (copy.end is not None and end < copy.end)
+                or now - copy.full_started >= FULL_REREAD_INTERVAL
+            )
+            mode = "full" if full else "incremental"
+            began = time.monotonic()
+            try:
+                rows = await self._refresh(mongodb, start, end, copy, full, now, span)
+            except GroundTruthInputError:
+                position_read_total.labels(mode, "failure").inc()
+                raise
+            except Exception as exc:
+                position_read_total.labels(mode, "failure").inc()
+                if copy is None or now - copy.read_started > MAX_STALE_AGE:
+                    raise
+                age = (now - copy.read_started).total_seconds()
+                logger.error(
+                    "strategy_positions %s read failed (%s: %s); serving the copy from %.0f s ago",
+                    mode,
+                    type(exc).__name__,
+                    exc,
+                    age,
+                )
+                served = [r for r in copy.rows.values() if _in_window(r, start, end)]
+                return served, {"source": "last_good", "age_seconds": round(age, 1)}
+            seconds = time.monotonic() - began
+            position_read_total.labels(mode, "success").inc()
+            position_read_seconds.labels(mode).set(seconds)
+            logger.info(
+                "strategy_positions %s read: %d rows in %.2f s",
+                mode,
+                len(rows),
+                seconds,
+            )
+            return rows, {"source": "fresh", "age_seconds": 0.0}
+
+    async def _refresh(
+        self,
+        mongodb: Any,
+        start: datetime,
+        end: datetime,
+        copy: _WindowCopy | None,
+        full: bool,
+        now: datetime,
+        span: float,
+    ) -> list[dict[str, Any]]:
+        fields = {**_POSITION_FIELDS, "_id": 1}
+        if full or copy is None:
+            fetched = await _fetch_rows(mongodb, _window_prefilter(start, end), fields)
+            merged: dict[str, dict[str, Any]] = {}
+        else:
+            since = copy.read_started - INCREMENTAL_MARGIN
+            # Rows changed since the last read, and rows that predate the stamp and are new.
+            query = {
+                "$or": [
+                    {"_updated_at": {"$gte": since}},
+                    {"_updated_at": {"$exists": False}, "timestamp": {"$gte": since}},
+                ]
+            }
+            fetched = await _fetch_rows(mongodb, query, fields)
+            merged = dict(copy.rows)
+        for row in fetched:
+            key = _row_key(row)
+            row.pop("_id", None)
+            if _in_window(row, start, end):
+                merged[key] = row
+            else:  # a changed row that left the window
+                merged.pop(key, None)
+        merged = {k: r for k, r in merged.items() if _in_window(r, start, end)}
+        if len(merged) > MAX_POSITION_ROWS:
+            raise GroundTruthInputError(
+                f"strategy_positions read exceeded {MAX_POSITION_ROWS} rows"
+            )
+        new = _WindowCopy()
+        new.rows, new.read_started, new.end = merged, now, end
+        new.full_started = now if full or copy is None else copy.full_started
+        self._copies[span] = new
+        while len(self._copies) > MAX_CACHED_WINDOWS:
+            self._copies.pop(next(iter(self._copies)))
+        position_cache_rows.labels(f"{span / 86400:g}").set(len(merged))
+        return list(merged.values())
+
+
+POSITION_CACHE = PositionRowCache()
 
 
 def read_order_journal(
@@ -214,7 +377,7 @@ async def compute_ground_truth(
     start = end - timedelta(days=window_days)
     client = client or ExchangeHistoryClient()
 
-    rows = await read_position_rows(mongodb, start, end)
+    rows, position_info = await POSITION_CACHE.read(mongodb, start, end)
     order_strategy, _journal_exits, symbols, conflicts = await asyncio.to_thread(
         read_order_journal, mysql, start, end
     )
@@ -249,4 +412,7 @@ async def compute_ground_truth(
         "method": "exchange flat-to-flat episodes (v2)",
         "source": "binance-testnet-userTrades-via-tradeengine",
     }
+    if position_info["source"] != "fresh":
+        report["metadata"]["position_rows_source"] = position_info["source"]
+        report["metadata"]["position_rows_age_seconds"] = position_info["age_seconds"]
     return report
