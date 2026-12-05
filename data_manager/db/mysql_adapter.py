@@ -52,7 +52,7 @@ from data_manager.db.engine_factory import (
 )
 from data_manager.db.write_result import WriteResult
 from data_manager.utils.circuit_breaker import DatabaseCircuitBreaker
-from data_manager.utils.retry import retry_transient
+from data_manager.utils.retry import is_permanent_data_error, retry_transient
 
 logger = logging.getLogger(__name__)
 
@@ -774,8 +774,13 @@ class MySQLAdapter(BaseAdapter):
         *,
         insert_only: bool = False,
         natural_key: str | Sequence[str] | None = None,
+        data_errors_spare_breaker: bool = False,
     ) -> WriteResult:
         """Write model instances to MySQL with retry + circuit breaker.
+
+        ``data_errors_spare_breaker=True`` (the execution_events re-copy job) keeps an error caused
+        by the row's own data (`is_permanent_data_error`) out of the shared breaker's count, so a run
+        of poison rows cannot open it for the live writers. Other errors count as always.
 
         Returns a :class:`WriteResult` carrying explicit ``inserted`` /
         ``duplicates`` / ``failed`` counts so callers can distinguish
@@ -948,7 +953,12 @@ class MySQLAdapter(BaseAdapter):
                 raise DatabaseError(f"Error in MySQL write: {exc}") from exc
 
         try:
-            rowcount = self.circuit_breaker.call(_write_with_retry)
+            if data_errors_spare_breaker:
+                rowcount = self.circuit_breaker.call_neutral(
+                    _write_with_retry, is_permanent_data_error
+                )
+            else:
+                rowcount = self.circuit_breaker.call(_write_with_retry)
         except IntegrityError:
             self._record_write_failure(collection, "integrity_error")
             return WriteResult(inserted=0, duplicates=0, failed=total, ignored_count=0)

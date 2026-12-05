@@ -80,6 +80,12 @@ MYSQL_PERSIST_FAILURES = Counter(
     ["collection"],
 )
 
+EXECUTION_EVENTS_RECOPY_SKIPPED = Counter(
+    "data_manager_execution_events_recopy_skipped_total",
+    "execution_events documents the MySQL re-copy skips (reason: invalid_document, mysql_rejected)",
+    ["reason"],
+)
+
 DATABASE_OPERATION_DURATION = Histogram(
     "data_manager_database_operation_duration_seconds",
     "Database operation duration in seconds",

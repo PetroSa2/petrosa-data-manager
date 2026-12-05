@@ -182,7 +182,7 @@ async def test_fill_regime_stamp_is_present_on_the_event_sent_to_mysql(monkeypat
         async def insert_one(self, document):
             inserted.append(document)
 
-        async def update_one(self, *args, **kwargs):
+        async def update_many(self, *args, **kwargs):
             return None
 
     class Database(dict):
@@ -197,7 +197,7 @@ async def test_fill_regime_stamp_is_present_on_the_event_sent_to_mysql(monkeypat
             return document
 
     class MysqlAdapter:
-        def write(self, events, collection):
+        def write(self, events, collection, **kwargs):
             mysql_events.extend(events)
 
     manager = SimpleNamespace(
