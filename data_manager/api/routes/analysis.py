@@ -2369,13 +2369,18 @@ _ROUND_SCOPED_MAX_AGE_SECONDS = float(
 # 23 s computes: the extra cold key answers 429 and is not computed.
 _ROUND_SCOPED_MAX_IN_FLIGHT = 4
 _ROUND_SCOPED_WARM_WINDOW_DAYS = 90.0
-_ROUND_SCOPED_WARM_MAX_STRATEGIES = 8
-_ROUND_SCOPED_WARM_BUDGET_SECONDS = 300.0
+# Start-up warm-up covers every configured strategy, one compute at a time, in the order given (the sorted
+# configured ids). Bound = strategies x per-strategy seconds + margin: the measured 90-day compute is 20.7-25.8 s,
+# so 30 s per strategy; 19 strategies -> 19 x 30 + 60 = 630 s. A strategy that does not finish in its 30 s keeps
+# computing in the background and the warm-up moves on.
+_ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS = 30.0
+_ROUND_SCOPED_WARM_MARGIN_SECONDS = 60.0
 _ROUND_SCOPED_CACHE: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
 _ROUND_SCOPED_IN_FLIGHT: dict[tuple[str, float], asyncio.Task[None]] = {}
 
 
-async def _refresh_scoped_rounds(key: tuple[str, float]) -> None:
+async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
+    """Replace one cache entry; return None on success or "Type: message" on failure."""
     try:
         report = await compute_closed_rounds(api_module.db_manager, key[0], key[1])
     except Exception as exc:
@@ -2386,7 +2391,7 @@ async def _refresh_scoped_rounds(key: tuple[str, float]) -> None:
             type(exc).__name__,
             exc,
         )
-        return
+        return f"{type(exc).__name__}: {exc}"
     if (
         key not in _ROUND_SCOPED_CACHE
         and len(_ROUND_SCOPED_CACHE) >= _ROUND_SCOPED_CACHE_MAX_ENTRIES
@@ -2395,6 +2400,7 @@ async def _refresh_scoped_rounds(key: tuple[str, float]) -> None:
             min(_ROUND_SCOPED_CACHE, key=lambda k: _ROUND_SCOPED_CACHE[k][0])
         )
     _ROUND_SCOPED_CACHE[key] = (monotonic(), report)
+    return None
 
 
 def _start_scoped_refresh(key: tuple[str, float]) -> asyncio.Task[None] | None:
@@ -2457,26 +2463,42 @@ async def _scoped_rounds_cached(strategy_id: str, window_days: float) -> dict[st
 
 
 async def warm_scoped_rounds(strategy_ids: list[str]) -> int:
-    """Start-up warm-up (#953): fill the cache for the known strategies, one compute at a time.
+    """Start-up warm-up (#953): fill the cache for every given strategy, one compute at a time.
 
-    Returns how many keys were warmed. It runs as a background task, so readiness never waits for it.
+    Returns how many were warmed. It runs as a background task, so readiness never waits for it.
     """
     warmed = 0
+    failed: list[str] = []
     started = monotonic()
-    for strategy_id in strategy_ids[:_ROUND_SCOPED_WARM_MAX_STRATEGIES]:
+    total = (
+        len(strategy_ids) * _ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS
+        + _ROUND_SCOPED_WARM_MARGIN_SECONDS
+    )
+    for strategy_id in strategy_ids:
         key = (strategy_id, _ROUND_SCOPED_WARM_WINDOW_DAYS)
-        left = _ROUND_SCOPED_WARM_BUDGET_SECONDS - (monotonic() - started)
+        left = min(
+            _ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS, total - (monotonic() - started)
+        )
         task = _start_scoped_refresh(key) if left > 0 else None
         if task is None:
-            logger.warning("rounds: scoped warm-up stopped before %s", strategy_id)
-            break
-        await asyncio.wait({task}, timeout=left)
-        warmed += key in _ROUND_SCOPED_CACHE
+            failed.append(f"{strategy_id} (not started)")
+            continue
+        done, _ = await asyncio.wait({task}, timeout=left)
+        if not done:
+            failed.append(f"{strategy_id} (TimeoutError: not done in {left:.0f}s)")
+        elif task.cancelled():
+            failed.append(f"{strategy_id} (cancelled)")
+        elif task.result() is not None:
+            failed.append(f"{strategy_id} ({task.result()})")
+        else:
+            warmed += 1
     logger.info(
-        "rounds: scoped warm-up done warmed=%s of %s seconds=%.1f",
+        "rounds: scoped warm-up done warmed=%s of %s seconds=%.1f bound=%.0f failed=%s",
         warmed,
         len(strategy_ids),
         monotonic() - started,
+        total,
+        failed or "none",
     )
     return warmed
 

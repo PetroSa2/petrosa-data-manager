@@ -324,18 +324,57 @@ async def test_warm_up_fills_the_cache_for_known_strategies_then_reads_hit(
 
 
 @pytest.mark.asyncio
-async def test_warm_up_is_bounded_by_strategy_count_and_time(monkeypatch):
+async def test_warm_up_warms_every_strategy_including_the_last_of_many(
+    monkeypatch, caplog
+):
+    ids = [f"s{n:02d}" for n in range(19)] + [
+        STRATEGY
+    ]  # more than the old cut-off of 8
     calls = []
-    _slow_compute(monkeypatch, 0.2, calls)
-    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_MAX_STRATEGIES", 2)
-    assert await analysis.warm_scoped_rounds(["a", "b", "c"]) == 2
-    assert [c[0] for c in calls] == ["a", "b"]
-    calls.clear()
-    analysis._ROUND_SCOPED_CACHE.clear()
-    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_MAX_STRATEGIES", 8)
-    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_BUDGET_SECONDS", 0.05)
-    assert await analysis.warm_scoped_rounds(["a", "b"]) == 0
-    assert [c[0] for c in calls] == ["a"]  # budget spent: stops before b
+    _slow_compute(monkeypatch, 0.001, calls)
+    with caplog.at_level(logging.INFO):
+        assert await analysis.warm_scoped_rounds(ids) == len(ids)
+    assert [c[0] for c in calls] == ids
+    assert (STRATEGY, 90.0) in analysis._ROUND_SCOPED_CACHE
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
+    assert body["metadata"]["stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_warm_up_bound_is_sized_by_strategy_count(monkeypatch, caplog):
+    _slow_compute(monkeypatch, 0.0, [])
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS", 30.0)
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_MARGIN_SECONDS", 60.0)
+    with caplog.at_level(logging.INFO):
+        await analysis.warm_scoped_rounds([f"s{n}" for n in range(19)])
+    assert any("bound=630" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_warm_up_continues_past_a_slow_or_failing_strategy_and_logs_it(
+    monkeypatch, caplog
+):
+    async def compute(db_manager, strategy_id, window_days, **kwargs):
+        if strategy_id == "bad":
+            raise RuntimeError("mongo went away")
+        if strategy_id == "slow":
+            await asyncio.sleep(5)
+        return {"status": "ok", "strategies": {}, "metadata": {}}
+
+    monkeypatch.setattr(analysis, "compute_closed_rounds", compute)
+    monkeypatch.setattr(analysis, "_ROUND_SCOPED_WARM_PER_STRATEGY_SECONDS", 0.05)
+    with caplog.at_level(logging.INFO):
+        warmed = await analysis.warm_scoped_rounds(["bad", "slow", "last"])
+    assert warmed == 1
+    assert ("last", 90.0) in analysis._ROUND_SCOPED_CACHE
+    msg = next(
+        r.getMessage() for r in caplog.records if "warm-up done" in r.getMessage()
+    )
+    assert "warmed=1 of 3" in msg
+    assert "bad (RuntimeError: mongo went away)" in msg
+    assert "slow (TimeoutError" in msg
+    for task in analysis._ROUND_SCOPED_IN_FLIGHT.values():
+        task.cancel()
 
 
 @pytest.mark.asyncio
