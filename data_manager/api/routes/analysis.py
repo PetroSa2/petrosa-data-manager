@@ -2457,8 +2457,11 @@ async def get_closed_rounds(
             detail="report_warming",
             headers={"Retry-After": "15"},
         )
-    if strategy_id is not None and window_days > _ROUND_SCOPED_CACHE_MIN_DAYS:
-        return await _scoped_rounds_cached(strategy_id, window_days)
+    if window_days > _ROUND_SCOPED_CACHE_MIN_DAYS:
+        # #955: the all-strategies report of a long window is as slow as a strategy's, so it shares the cache.
+        return await _scoped_rounds_cached(
+            strategy_id or ROUND_ALL_STRATEGIES, window_days
+        )
     return await compute_closed_rounds(api_module.db_manager, strategy_id, window_days)
 
 
@@ -2469,6 +2472,7 @@ async def get_closed_rounds(
 # shortcut: per-process cache (each replica warms its own), bounded by entry count; move to the report
 # precomputer's Mongo cache if replicas multiply or the first read after a restart must not warm.
 _ROUND_SCOPED_CACHE_MIN_DAYS = 30.0
+ROUND_ALL_STRATEGIES = ""  # cache key of a read without strategy_id (#955)
 _ROUND_SCOPED_CACHE_TTL_SECONDS = float(
     os.getenv("DATA_MANAGER_ROUNDS_SCOPED_CACHE_TTL_SECONDS", "300")
 )
@@ -2513,7 +2517,9 @@ def _partial_retry_delay(streak: int) -> float:
 async def _refresh_scoped_rounds(key: tuple[str, float]) -> str | None:
     """Replace one cache entry; return None on success or "Type: message" on failure."""
     try:
-        report = await compute_closed_rounds(api_module.db_manager, key[0], key[1])
+        report = await compute_closed_rounds(
+            api_module.db_manager, key[0] or None, key[1]
+        )
     except Exception as exc:
         logger.warning(
             "rounds: scoped refresh failed strategy=%s window_days=%s: %s: %s",
