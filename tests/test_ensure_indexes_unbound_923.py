@@ -110,7 +110,11 @@ async def test_overlay_index_is_not_created_on_other_collections(adapter):
     coll.create_index = AsyncMock()
     adapter.db.__getitem__ = MagicMock(return_value=coll)
 
+    adapter._merge_duplicate_daily_pnl = AsyncMock(return_value=0)  # #984, own tests
+
     await adapter.ensure_indexes("daily_pnl")
+
+    adapter._merge_duplicate_daily_pnl.assert_awaited_once_with(coll)
 
     names = [c.kwargs.get("name") for c in coll.create_index.await_args_list]
     assert "status_entry_order_id" not in names
