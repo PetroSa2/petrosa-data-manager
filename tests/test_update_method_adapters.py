@@ -22,7 +22,7 @@ from data_manager.db.mysql_adapter import MySQLAdapter
 @pytest.fixture
 def positions_adapter():
     """MySQLAdapter backed by SQLite with a positions-shaped table pre-seeded."""
-    a = MySQLAdapter("sqlite:///:memory:")
+    a = MySQLAdapter("sqlite:///:memory:", role="serving")
     a.engine_options = {}
     a.engine = sa.create_engine("sqlite:///:memory:")
     a._connected = True
@@ -182,6 +182,19 @@ class TestMongoDBAdapterUpdate:
         call_args = coll.update_many.call_args
         assert call_args.args[0] == {"symbol": "BTCUSDT"}
         assert call_args.args[1] == {"$set": {"pnl": 42.0}}
+
+    @pytest.mark.asyncio
+    async def test_update_stamps_strategy_position_updates(self, adapter):
+        coll = MagicMock()
+        coll.update_many = AsyncMock(return_value=MagicMock(modified_count=1))
+        adapter.db.__getitem__.return_value = coll
+
+        await adapter.update(
+            "strategy_positions", {"strategy_position_id": "id"}, {"status": "open"}
+        )
+
+        update = coll.update_many.call_args.args[1]["$set"]
+        assert isinstance(update["_updated_at"], datetime)
 
     @pytest.mark.asyncio
     async def test_update_empty_filter_refuses_update_all(self, adapter):

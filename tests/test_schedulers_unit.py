@@ -4,7 +4,7 @@ Unit tests for AuditScheduler and AnalyticsScheduler.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -228,7 +228,6 @@ class TestAnalyticsScheduler:
         scheduler.trend_calc.calculate_trend = AsyncMock(return_value="up")
         scheduler.deviation_calc.calculate_deviation = AsyncMock(return_value=0.1)
         scheduler.seasonality_calc.calculate_seasonality = AsyncMock(return_value={})
-        scheduler.spread_calc.calculate_spread = AsyncMock(return_value=0.01)
         scheduler.regime_classifier.classify_regime = AsyncMock(return_value="bullish")
         scheduler.correlation_calc.calculate_correlation = AsyncMock(
             return_value={"BTC/ETH": 0.8}
@@ -244,6 +243,34 @@ class TestAnalyticsScheduler:
             scheduler.volatility_calc.calculate_volatility.assert_called()
             scheduler.regime_classifier.classify_regime.assert_called()
             scheduler.correlation_calc.calculate_correlation.assert_called()
+            assert scheduler.volume_calc.calculate_volume.call_args_list == [
+                call("BTCUSDT", "1h", window_hours=24),
+                call("BTCUSDT", "1d", window_hours=168),
+            ]
+            assert scheduler.trend_calc.calculate_trend.call_args_list == [
+                call("BTCUSDT", "1h", window_days=30),
+                call("BTCUSDT", "1d", window_days=52),
+            ]
+
+    def test_spread_not_scheduled_without_depth(self, scheduler):
+        """Depth is not stored, so the cycle must not run spread (dm#943)."""
+        assert not hasattr(scheduler, "spread_calc")
+
+    @pytest.mark.asyncio
+    async def test_start_logs_spread_not_scheduled_once(self, scheduler, caplog):
+        """start() says once that spread analytics are off (dm#943)."""
+
+        async def stop_after_cycle():
+            scheduler.running = False
+
+        scheduler.run_analytics_cycle = AsyncMock(side_effect=stop_after_cycle)
+        with (
+            patch("data_manager.analytics.scheduler.asyncio.sleep", AsyncMock()),
+            caplog.at_level("INFO"),
+        ):
+            await scheduler.start()
+        msgs = [r.getMessage() for r in caplog.records]
+        assert sum("Spread analytics not scheduled" in m for m in msgs) == 1
 
 
 class TestAuditorNatsWiring:
@@ -298,3 +325,75 @@ class TestAuditorNatsWiring:
         stub_consumer = MagicMock(spec=[])  # no nats_client attribute
         stub_consumer.nats_client = None
         assert _resolve_auditor_nats_client(stub_consumer) is None
+
+
+class TestAnalyticsScheduler1dWindows:
+    """dm#959: the 1d windows must cover the calculators' minimum candles."""
+
+    @pytest.mark.asyncio
+    async def test_minimum_closed_1d_candles_yield_volume_and_trend(self):
+        from datetime import UTC, datetime, timedelta
+        from decimal import Decimal
+
+        from data_manager.analytics.scheduler import AnalyticsScheduler
+        from data_manager.analytics.trend import MIN_TREND_CANDLES
+        from data_manager.analytics.volume import MIN_VOLUME_CANDLES
+
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+        def make_repo(count):
+            # Newest stored 1d candle is the day before yesterday, the shape seen
+            # in production (a 6 day window returned 4 candles, 51 returned 49).
+            rows = [
+                {
+                    "symbol": "BTCUSDT",
+                    "timestamp": midnight - timedelta(days=2 + i),
+                    "open": Decimal("100"),
+                    "high": Decimal("110"),
+                    "low": Decimal("90"),
+                    "close": Decimal(100 + (i % 7)),
+                    "volume": Decimal(1000 + i),
+                }
+                for i in range(count)
+            ]
+
+            async def get_range(symbol, timeframe, start, end, **kw):
+                return [r for r in rows if start <= r["timestamp"] <= end]
+
+            return get_range
+
+        scheduler = AnalyticsScheduler(MagicMock())
+        scheduler.volume_calc.candle_repo.get_range = make_repo(MIN_VOLUME_CANDLES)
+        scheduler.trend_calc.candle_repo.get_range = make_repo(MIN_TREND_CANDLES)
+        scheduler.volume_calc._insufficient_data = AsyncMock()
+        scheduler.trend_calc._insufficient_data = AsyncMock()
+        for name in ("volume_calc", "trend_calc"):
+            getattr(scheduler, name).db_manager.mongodb_adapter.write = AsyncMock()
+        for name in (
+            "volatility_calc",
+            "deviation_calc",
+            "seasonality_calc",
+            "regime_classifier",
+            "correlation_calc",
+        ):
+            for attr in dir(getattr(scheduler, name)):
+                if attr.startswith("calculate_") or attr == "classify_regime":
+                    setattr(
+                        getattr(scheduler, name), attr, AsyncMock(return_value=None)
+                    )
+
+        with patch("data_manager.analytics.scheduler.constants") as mock_constants:
+            mock_constants.SUPPORTED_PAIRS = ["BTCUSDT"]
+            mock_constants.MAX_CONCURRENT_TASKS = 2
+            await scheduler.run_analytics_cycle()
+
+        # 1h has no candles in this fixture; only 1d must not report a shortfall.
+        for calc in (scheduler.volume_calc, scheduler.trend_calc):
+            assert [
+                c for c in calc._insufficient_data.call_args_list if c.args[1] == "1d"
+            ] == []
+        writes = scheduler.volume_calc.db_manager.mongodb_adapter.write.call_args_list
+        assert sorted(w.args[1] for w in writes) == [
+            "analytics_BTCUSDT_trend",
+            "analytics_BTCUSDT_volume",
+        ]

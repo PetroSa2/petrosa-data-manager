@@ -53,19 +53,14 @@ API Layer (FastAPI) → Downstream consumers (dashboards, strategies, tradeengin
 Core documentation (kept up-to-date):
 - `README.md` - Project overview and quick start
 - `docs/persistence-architecture.md` - MongoDB operational store and MySQL historic-copy rule
-- `QUICK_REFERENCE.md` - Common commands and workflows
-- `DEPLOYMENT_GUIDE.md` - Production deployment
-- `docs/MANUAL_DEPLOYMENT_GUIDE.md` - **Manual deployments without code changes**
-- `CI_CD_PIPELINE.md` - CI/CD reference
-- `TESTING.md` - Testing procedures
-- `MAKEFILE.md` - Makefile commands
+- `docs/INDEX.md` - Documentation index
+- `docs/DEPLOYMENT_GUIDE.md` - Production deployment
+- `docs/CONTRACTS.md` - API and data contracts
+- `docs/NATS_TRACE_PROPAGATION.md` - Trace propagation
+- `docs/runbooks/mysql-klines-backfill.md` - Historic kline recovery
 
-Archive:
-- `docs/archive/` - Historical documentation for reference only
-  - `docs/archive/summaries/` - Implementation and feature summaries
-  - `docs/archive/fixes/` - Bug fix and resolution reports
-  - `docs/archive/investigations/` - Temporary analysis and diagnostic docs
-  - `docs/archive/migrations/` - Migration and upgrade documentation
+Use `make help` for commands, `AGENTS.md` for repository policy, and
+`docs/INDEX.md` for the maintained documentation set.
 
 ---
 
@@ -496,6 +491,15 @@ curl "http://localhost:8000/metrics"
 
 Emitted per persisted fill by the execution-events consumer (labels: `symbol`, `side`).
 Only fill events (`filled` / `partial_fill`) contribute; duplicate-key replays are not double-counted.
+
+All five counters are pre-initialized at `0` on startup (#889) so the series exist before
+the first fill: one unlabelled series plus one series per label pair, where `symbol` is a
+configured `SUPPORTED_PAIRS` value (or `other`) and `side` is `buy`, `sell` (or `other`),
+labelled with the constant `service` / `consumer` attributes. That is
+`1 + 3 * (len(SUPPORTED_PAIRS) + 1)` series per counter (28 with the default 8 pairs,
+140 across the five counters); a `petrosa_k8s` series allowlist should use these counts.
+A fill's `symbol` / `side` are clamped to those values at emission (`side` is
+case-normalized first), so a payload value can never add a free-form series.
 
 | Metric | Type | Meaning |
 |--------|------|---------|

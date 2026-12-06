@@ -13,6 +13,7 @@ jobs:
     runs-on: petrosa-org-runners
     outputs:
       dashboard: ${{ steps.filter.outputs.dashboard }}
+      image: ${{ steps.filter.outputs.image }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -20,14 +21,26 @@ jobs:
           fetch-depth: 0
       - name: Path filter
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
+          # image is true when any changed file is outside the non-image paths.
+          # Keep the four negated patterns equal to NON_IMAGE_PATHS in
+          # tests/test_deploy_workflow_tooling.py.
+          predicate-quantifier: every
           filters: |
             dashboard:
               - 'dashboard/**'
+            image:
+              - '**'
+              - '!**/*.md'
+              - '!docs/**'
+              - '!tests/**'
+              - '!.github/**'
 
   create-release:
     name: Create Release
+    needs: detect-changes
+    if: needs.detect-changes.outputs.image == 'true'
     runs-on: petrosa-org-runners
     permissions:
       contents: write
@@ -79,11 +92,11 @@ jobs:
         echo "version=${VERSION}" >> $GITHUB_OUTPUT
         echo "Using version: ${VERSION}"
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
+      uses: docker/setup-qemu-action@v4
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@v4
     - name: Log in to Docker Hub
-      uses: docker/login-action@v3
+      uses: docker/login-action@v4
       with:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -133,11 +146,11 @@ jobs:
         echo "version=${VERSION}" >> $GITHUB_OUTPUT
         echo "Using version: ${VERSION}"
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
+      uses: docker/setup-qemu-action@v4
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@v4
     - name: Log in to Docker Hub
-      uses: docker/login-action@v3
+      uses: docker/login-action@v4
       with:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -320,7 +333,7 @@ jobs:
     name: notify
     needs: [build-and-push, gitops-update, create-release]
     runs-on: petrosa-org-runners
-    if: always()
+    if: always() && needs.create-release.result != 'skipped'
     steps:
     - name: Notify Deployment Status
       run: |
@@ -344,7 +357,7 @@ jobs:
     name: cleanup
     needs: [build-and-push]
     runs-on: petrosa-org-runners
-    if: always()
+    if: always() && needs.build-and-push.result != 'skipped'
     steps:
     - name: Clean Up Old Images
       run: |

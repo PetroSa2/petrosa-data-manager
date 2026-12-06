@@ -49,7 +49,7 @@ class TestInitialize:
         client.admin.command.assert_called_once_with("ping")
         # Three indexes created on leader_election collection.
         assert coll.create_index.call_count == 3
-        coll.create_index.assert_any_call("status", unique=True)
+        coll.create_index.assert_any_call("status")
 
     @pytest.mark.asyncio
     async def test_initialize_propagates_connect_error(self):
@@ -84,6 +84,26 @@ class TestEnsureIndexes:
         await mgr._ensure_indexes()
         # First call happened before error swallowed.
         db.leader_election.create_index.assert_called()
+
+
+class TestEnsureIndexesConflict:
+    @pytest.mark.asyncio
+    async def test_conflicting_status_index_does_not_skip_others(self, caplog):
+        mgr = LeaderElectionManager()
+        db = MagicMock()
+
+        async def create_index(key, **kwargs):
+            if key == "status":
+                raise RuntimeError("An existing index has the same name")
+
+        db.leader_election.create_index = AsyncMock(side_effect=create_index)
+        mgr.mongodb_db = db
+        with caplog.at_level("ERROR"):
+            await mgr._ensure_indexes()
+        calls = db.leader_election.create_index.call_args_list
+        assert [c.args[0] for c in calls] == ["status", "pod_id", "last_heartbeat"]
+        assert calls[2].kwargs == {"expireAfterSeconds": mgr.election_timeout * 2}
+        assert "status_1" in caplog.text
 
 
 class TestStart:

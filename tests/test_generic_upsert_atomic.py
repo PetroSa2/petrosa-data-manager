@@ -355,6 +355,12 @@ class TestMongoUpsertOneAdapter:
         assert result["upserted_id"] == str(oid)
 
     @pytest.mark.asyncio
+    async def test_strategy_position_upsert_stamps_updated_at(self, mongo_adapter):
+        await mongo_adapter.upsert_one("strategy_positions", {"k": 1}, {"v": 2})
+        update = _coll(mongo_adapter).update_one.await_args.args[1]
+        assert isinstance(update["$set"]["_updated_at"], datetime)
+
+    @pytest.mark.asyncio
     async def test_decimal_values_are_bson_safe(self, mongo_adapter):
         from decimal import Decimal
 

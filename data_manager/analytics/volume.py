@@ -23,6 +23,9 @@ from data_manager.models.analytics import MetricMetadata, VolumeMetrics
 
 logger = logging.getLogger(__name__)
 
+# Fewest candles a volume calculation accepts (scheduler window sizing uses it).
+MIN_VOLUME_CANDLES = 5
+
 
 def _required_decimal(value: object, context: str) -> Decimal:
     """safe_decimal wrapper for VolumeMetrics' non-Optional Decimal fields."""
@@ -67,12 +70,12 @@ class VolumeCalculator(BaseCalculator):
             start = end - timedelta(hours=window_hours)
             candles = await self.candle_repo.get_range(symbol, timeframe, start, end)
 
-            if len(candles) < 5:  # Need minimum data points
+            if len(candles) < MIN_VOLUME_CANDLES:  # Need minimum data points
                 await self._insufficient_data(
                     symbol,
                     timeframe,
                     len(candles),
-                    5,
+                    MIN_VOLUME_CANDLES,
                     int(window_hours / 24) + 1,
                     calculator_name="volume",
                 )
