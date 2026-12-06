@@ -137,6 +137,8 @@ async def freshness_loop(
                 constants.SUPPORTED_INTERVALS,
             )
         try:
+            # event-wait: wait_for can swallow a cancel that lands as the event is set;
+            # safe because the loop guard re-checks the event. Keep that guard.
             await asyncio.wait_for(stop_event.wait(), timeout=delay)
         except TimeoutError:
             continue

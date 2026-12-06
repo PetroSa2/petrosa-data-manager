@@ -82,6 +82,8 @@ async def retention_loop(
             else:
                 logger.warning("klines_retention: shared Mongo adapter unavailable")
         try:
+            # event-wait: wait_for can swallow a cancel that lands as the event is set;
+            # safe because the loop guard re-checks the event. Keep that guard.
             await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
         except TimeoutError:
             continue

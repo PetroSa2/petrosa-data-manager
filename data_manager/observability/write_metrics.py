@@ -101,6 +101,8 @@ async def summary_loop(stop_event: asyncio.Event) -> None:
 
     while not stop_event.is_set():
         try:
+            # event-wait: wait_for can swallow a cancel that lands as the event is set;
+            # safe because the loop guard re-checks the event. Keep that guard.
             await asyncio.wait_for(stop_event.wait(), timeout=300)
         except TimeoutError:
             SUMMARY.emit()
