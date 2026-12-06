@@ -869,3 +869,24 @@ async def test_overlay_timeout_message_carries_the_seconds_of_finished_reads(
     assert re.search(r"round_overlay_snapshot=\d+\.\d\ds", message)
     assert re.search(r"closed_entry_order_ids=\d+\.\d\ds", message)
     assert "live_closed_entry_order_ids=unfinished>" in message
+
+
+def test_live_closed_ids_budget_covers_the_measured_reads():
+    """#968: 2 h pod logs showed the live read unfinished at 1.09-2.67 s and the MySQL read up to 2.31 s; 1.0 s failed all."""
+    assert analysis._LIVE_CLOSED_IDS_TIMEOUT_SECONDS >= 3.0
+
+
+@pytest.mark.asyncio
+async def test_finished_live_read_logs_its_duration(caplog):
+    """#968: a read that outlived the request budget still reports its real duration, to size the budget from."""
+
+    async def read():
+        return {"o1"}
+
+    task = asyncio.create_task(read())
+    await task
+    with caplog.at_level("INFO", logger=analysis.logger.name):
+        analysis._remember_live_closed(task, started=analysis.monotonic() - 1.5)
+    assert any(
+        "live closed ids read finished in 1.5" in r.getMessage() for r in caplog.records
+    )

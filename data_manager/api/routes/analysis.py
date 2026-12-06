@@ -107,11 +107,11 @@ _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
 )
 # shortcut: the live closed ids read has no measured p95 yet: the stage histogram had no series in production on
 # 2026-12-05 (scripts/prom-query.sh, report="rounds"). The read is the one that times out: its failure logs a bare
-# TimeoutError (asyncio.wait_for on this budget), where the MySQL and Mongo reads raise errors with a message. 1.0 s is
-# the FALLBACK budget of the request wait; the read itself now runs on and is timed as the stage
+# TimeoutError (asyncio.wait_for on this budget), where the MySQL and Mongo reads raise errors with a message. 3.0 s is
+# the FALLBACK budget of the request wait (2h pod logs 2026-12-06: the live read unfinished at 1.09 to 2.67 s, the MySQL read up to 2.31 s); the read itself now runs on and is timed as the stage
 # live_closed_entry_order_ids_read, so set DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS from that p95 once it has data.
 _LIVE_CLOSED_IDS_P95_SECONDS = float(
-    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS", "1.0")
+    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_P95_SECONDS", "3.0")
 )
 _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
     os.getenv(
@@ -135,6 +135,12 @@ def _remember_live_closed(task: "asyncio.Task[set[str]]", started: float) -> Non
     now = monotonic()
     # The read's own duration, finished or not within the request budget: the p95 to size that budget from.
     record_report_stage("rounds", "live_closed_entry_order_ids_read", now - started)
+    # The histogram has no Prometheus series in production, so the duration is also logged: the p95 source (#968).
+    logger.info(
+        "rounds: live closed ids read finished in %.2fs (request budget %.2fs)",
+        now - started,
+        _LIVE_CLOSED_IDS_TIMEOUT_SECONDS,
+    )
     _live_closed_last_good = (now, task.result())
 
 
