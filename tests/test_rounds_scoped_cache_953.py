@@ -424,24 +424,28 @@ async def test_warm_up_started_before_the_database_is_published_warms_once_it_ap
     monkeypatch, unpublished, caplog
 ):
     calls = []
-    _slow_compute(monkeypatch, 0.01, calls)
+    _slow_compute(monkeypatch, 0, calls)
+    warm_done = asyncio.Event()
+    warmed = []
+    real_warm = analysis.warm_scoped_rounds
+
+    async def signalling_warm(ids):
+        warmed.append(await real_warm(ids))
+        warm_done.set()  # the warm-up returned: its done line is logged
+
+    monkeypatch.setattr(analysis, "warm_scoped_rounds", signalling_warm)
     with caplog.at_level(logging.INFO):
         async with api_module.lifespan(None):
             await asyncio.sleep(0.05)
             assert calls == []  # no database yet: nothing is computed, nothing crashes
             api_module.publish_database(SimpleNamespace(mongodb_adapter=_Adapter()))
-            for _ in range(100):
-                if len(calls) == 2:
-                    break
-                await asyncio.sleep(0.02)
-            await asyncio.sleep(
-                0.1
-            )  # let the last compute finish and the done line log
+            await asyncio.wait_for(warm_done.wait(), timeout=10)
     assert calls == [
         ("a", 90.0),
         ("b", 90.0),
         (None, 90.0),
     ]  # sequential, seed order, then all
+    assert warmed == [3]
     assert any("warm-up done warmed=3 of 3" in r.getMessage() for r in caplog.records)
 
 
