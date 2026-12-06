@@ -10,13 +10,14 @@ from data_manager.analytics.correlation import CorrelationCalculator
 from data_manager.analytics.deviation import DeviationCalculator
 from data_manager.analytics.regime import RegimeClassifier
 from data_manager.analytics.seasonality import SeasonalityCalculator
-from data_manager.analytics.spread import SpreadCalculator
-from data_manager.analytics.trend import TrendCalculator
+from data_manager.analytics.trend import MIN_TREND_CANDLES, TrendCalculator
 from data_manager.analytics.volatility import VolatilityCalculator
-from data_manager.analytics.volume import VolumeCalculator
+from data_manager.analytics.volume import MIN_VOLUME_CANDLES, VolumeCalculator
 from data_manager.db.database_manager import DatabaseManager
 
 logger = logging.getLogger(__name__)
+
+DAILY_WINDOW_MARGIN_DAYS = 2
 
 
 class AnalyticsScheduler:
@@ -38,7 +39,6 @@ class AnalyticsScheduler:
         self.backfill_trigger = backfill_trigger
         self.volatility_calc = VolatilityCalculator(db_manager)
         self.volume_calc = VolumeCalculator(db_manager)
-        self.spread_calc = SpreadCalculator(db_manager)
         self.trend_calc = TrendCalculator(db_manager)
         self.deviation_calc = DeviationCalculator(db_manager)
         self.seasonality_calc = SeasonalityCalculator(db_manager)
@@ -67,6 +67,9 @@ class AnalyticsScheduler:
         await asyncio.sleep(constants.INITIAL_STARTUP_DELAY)
 
         logger.info("Analytics scheduler active")
+        # Depth snapshots are not persisted (message_handler._handle_depth), so
+        # spread analytics have no input and are not scheduled.
+        logger.info("Spread analytics not scheduled: depth snapshots are not stored")
 
         while self.running:
             try:
@@ -96,6 +99,20 @@ class AnalyticsScheduler:
                 # Focus on higher timeframes for analytics (1h, 1d)
                 for timeframe in ["1h", "1d"]:
                     try:
+                        # 1d: the window returns two candles fewer than its days
+                        # (the open current day and the partial oldest day), so
+                        # add DAILY_WINDOW_MARGIN_DAYS to the calculator minimum.
+                        volume_window_hours = (
+                            24 * (MIN_VOLUME_CANDLES + DAILY_WINDOW_MARGIN_DAYS)
+                            if timeframe == "1d"
+                            else 24
+                        )
+                        trend_window_days = (
+                            MIN_TREND_CANDLES + DAILY_WINDOW_MARGIN_DAYS
+                            if timeframe == "1d"
+                            else 30
+                        )
+
                         # Calculate volatility
                         volatility = await self.volatility_calc.calculate_volatility(
                             symbol, timeframe, window_days=30
@@ -105,14 +122,14 @@ class AnalyticsScheduler:
 
                         # Calculate volume
                         volume = await self.volume_calc.calculate_volume(
-                            symbol, timeframe, window_hours=24
+                            symbol, timeframe, window_hours=volume_window_hours
                         )
                         if volume:
                             count += 1
 
                         # Calculate trend
                         trend = await self.trend_calc.calculate_trend(
-                            symbol, timeframe, window_days=30
+                            symbol, timeframe, window_days=trend_window_days
                         )
                         if trend:
                             count += 1
@@ -138,14 +155,6 @@ class AnalyticsScheduler:
                         logger.warning(
                             f"Error calculating analytics for {symbol} {timeframe}: {e}"
                         )
-
-                # Calculate spread (uses latest depth, not timeframe-specific)
-                try:
-                    spread = await self.spread_calc.calculate_spread(symbol)
-                    if spread:
-                        count += 1
-                except Exception as e:
-                    logger.warning(f"Error calculating spread for {symbol}: {e}")
 
                 # Classify market regime (uses computed metrics)
                 try:

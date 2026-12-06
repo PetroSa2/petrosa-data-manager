@@ -25,3 +25,117 @@ def test_gitops_workflows_link_umbrella_scripts_before_rebase():
             "test -f petrosa_k8s/scripts/gitops-rebase-main.sh"
             in workflow[checkout:rebase]
         )
+
+
+# Mirrors `non_image_paths` in config/sensitive-paths.json of the umbrella
+# repository (PetroSa2/petrosa). Change both together.
+NON_IMAGE_PATHS = ["**/*.md", "docs/**", "tests/**", ".github/**"]
+
+
+def _deploy():
+    import yaml
+
+    return yaml.safe_load(WORKFLOW_FILES[0].read_text())
+
+
+def _image_filter():
+    step = next(
+        s
+        for s in _deploy()["jobs"]["detect-changes"]["steps"]
+        if s.get("id") == "filter"
+    )
+    assert step["with"]["predicate-quantifier"] == "every"
+    return yaml_filters(step)["image"]
+
+
+def yaml_filters(step):
+    import yaml
+
+    return yaml.safe_load(step["with"]["filters"])
+
+
+def _glob(pattern):
+    import re
+
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(out + r"\Z")
+
+
+def _is_image(path, patterns):
+    # "every" quantifier: a file counts when it matches all patterns.
+    return all(
+        bool(_glob(p.lstrip("!")).match(path)) != p.startswith("!") for p in patterns
+    )
+
+
+def test_image_filter_negations_equal_pinned_non_image_paths():
+    patterns = _image_filter()
+    assert patterns[0] == "**"
+    assert [p[1:] for p in patterns[1:]] == NON_IMAGE_PATHS
+    assert all(p.startswith("!") for p in patterns[1:])
+
+
+def test_create_release_is_gated_on_image_filter():
+    jobs = _deploy()["jobs"]
+    assert jobs["detect-changes"]["outputs"]["image"]
+    assert "detect-changes" in jobs["create-release"]["needs"]
+    assert "outputs.image == 'true'" in jobs["create-release"]["if"]
+    assert "skipped" in jobs["notify"]["if"]
+    assert "skipped" in jobs["cleanup"]["if"]
+
+
+def test_image_filter_changed_file_table():
+    patterns = _image_filter()
+    deploys = [
+        "data_manager/api/app.py",
+        "constants.py",
+        "requirements.txt",
+        "Dockerfile",
+        "VERSION",
+        "dashboard/src/App.tsx",
+        "scripts/run.sh",
+        "pyproject.toml",
+        "README.markdown",
+    ]
+    skips = [
+        "README.md",
+        "docs/a/b.md",
+        "docs/diagram.png",
+        "tests/test_x.py",
+        "tests/data/x.json",
+        ".github/workflows/deploy.yml",
+        "data_manager/NOTES.md",
+    ]
+    for path in deploys:
+        assert _is_image(path, patterns), path
+    for path in skips:
+        assert not _is_image(path, patterns), path
+    # A push is image when any changed file is an image file (mixed push).
+    assert any(_is_image(p, patterns) for p in ["tests/test_x.py", "constants.py"])
+
+
+def test_image_inputs_copied_by_dockerfile_are_not_non_image():
+    patterns = _image_filter()
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
+    copied = [
+        line.split()[1]
+        for line in dockerfile.splitlines()
+        if line.startswith("COPY ") and "--from" not in line
+    ]
+    assert copied
+    for src in copied:
+        probe = src + "x.py" if src.endswith("/") else src
+        assert _is_image(probe, patterns), src

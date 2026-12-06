@@ -1,0 +1,899 @@
+import asyncio
+import threading
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+import data_manager.api.app as api_module
+import data_manager.api.routes.analysis as analysis
+from data_manager.db.repositories.ledger_repository import LedgerRepository
+from data_manager.services.pnl_calculator import PnlBreakdown
+
+
+class _Cursor:
+    def __init__(self, rows, owner=None):
+        self.rows = rows
+        self.owner = owner
+
+    def sort(self, field, direction):
+        if self.owner is not None:
+            self.owner.sort_calls.append((field, direction))
+        self.rows = sorted(
+            self.rows, key=lambda row: row.get(field), reverse=direction < 0
+        )
+        return self
+
+    async def to_list(self, length=None):
+        if self.owner is not None:
+            self.owner.to_list_lengths.append(length)
+        return self.rows[:length] if length is not None else self.rows
+
+
+class _Mongo:
+    def __init__(self, fills):
+        self.db = {"execution_events": self}
+        self.fills = fills
+        self.find_calls = 0
+        self.find_filters = []
+        self.sort_calls = []
+        self.to_list_lengths = []
+
+    def __getitem__(self, _name):
+        return self
+
+    def find(self, *_args, **_kwargs):
+        self.find_calls += 1
+        self.find_filters.append((_args, _kwargs))
+        filters = _args[0] if _args else {}
+        strategy_id = filters.get("strategy_id")
+        rows = (
+            [row for row in self.fills if row.get("strategy_id") == strategy_id]
+            if strategy_id is not None
+            else self.fills
+        )
+        return _Cursor(rows, self)
+
+
+#: The overlay deadline these tests never reach. They test sharing, caching and replay, not the deadline, and
+#: the production budget (10 ms) made them race a thread-pool build on loaded CI runners (#830). Tests of the
+#: deadline itself set their own budget (``test_synthetic_replay_uses_the_short_overlay_budget``).
+_UNREACHED_OVERLAY_BUDGET_S = 30.0
+
+
+@pytest.fixture
+def replay_environment(monkeypatch):
+    fills = [{"_id": "fill-1", "timestamp": 1, "event_type": "filled"}]
+    history = {"cut_over_ms": 1, "snapshots": [{"as_of_ms": 1, "rows": []}]}
+    manager = SimpleNamespace(
+        mysql_adapter=object(), mongodb_adapter=SimpleNamespace(db=_Mongo(fills))
+    )
+    calls = []
+    history_reads = []
+
+    class Repository:
+        def __init__(self, *_args):
+            pass
+
+        def round_exchange_history(self):
+            history_reads.append("history")
+            return history
+
+        def round_exchange_history_with_version(self):
+            history_reads.append("combined")
+            return (
+                (history["cut_over_ms"], 1, len(history["snapshots"])),
+                history,
+            )
+
+        def round_exchange_history_version(self):
+            history_reads.append("version")
+            snapshots = history["snapshots"]
+            return (
+                history["cut_over_ms"],
+                max((row["as_of_ms"] for row in snapshots), default=None),
+                len(snapshots),
+            )
+
+    def build(rows, exchange_history):
+        calls.append(threading.get_ident())
+        return [
+            {"strategy_id": "alpha", "event_type": "filled"},
+            {"strategy_id": "beta", "event_type": "filled"},
+        ]
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        Repository,
+    )
+    monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
+    monkeypatch.setattr(api_module, "db_manager", manager)
+    monkeypatch.setattr(
+        analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", _UNREACHED_OVERLAY_BUDGET_S
+    )
+    analysis._SYNTHETIC_EXITS_CACHE = None
+    analysis._SYNTHETIC_EXITS_IN_FLIGHT.clear()
+    analysis._EXECUTION_EVENTS_CACHE = None
+    analysis._EXECUTION_EVENTS_CACHE_AT = 0.0
+    analysis._EXECUTION_EVENTS_IN_FLIGHT.clear()
+    analysis._EXCHANGE_HISTORY_CACHE = None
+    analysis._EXCHANGE_HISTORY_CACHE_AT = 0.0
+    analysis._EXCHANGE_HISTORY_IN_FLIGHT.clear()
+    analysis._LEG_REPLAY_CACHE.clear()
+    analysis._BASE_PERFORMANCE_CACHE = None
+    analysis._BASE_PERFORMANCE_IN_FLIGHT.clear()
+    yield history, fills, calls, history_reads
+    analysis._SYNTHETIC_EXITS_CACHE = None
+    analysis._SYNTHETIC_EXITS_IN_FLIGHT.clear()
+    analysis._EXECUTION_EVENTS_CACHE = None
+    analysis._EXECUTION_EVENTS_CACHE_AT = 0.0
+    analysis._EXECUTION_EVENTS_IN_FLIGHT.clear()
+    analysis._EXCHANGE_HISTORY_CACHE = None
+    analysis._EXCHANGE_HISTORY_CACHE_AT = 0.0
+    analysis._EXCHANGE_HISTORY_IN_FLIGHT.clear()
+    analysis._LEG_REPLAY_CACHE.clear()
+    analysis._BASE_PERFORMANCE_CACHE = None
+    analysis._BASE_PERFORMANCE_IN_FLIGHT.clear()
+    api_module.db_manager = None
+
+
+@pytest.mark.asyncio
+async def test_replay_cache_filters_strategies_and_runs_off_loop(replay_environment):
+    history, fills, calls, _history_reads = replay_environment
+    event_loop_thread = threading.get_ident()
+
+    alpha, _ = await analysis._load_synthetic_exits("alpha")
+    beta, _ = await analysis._load_synthetic_exits("beta")
+
+    assert [row["strategy_id"] for row in alpha] == ["alpha"]
+    assert [row["strategy_id"] for row in beta] == ["beta"]
+    assert len(calls) == 1
+    assert calls[0] != event_loop_thread
+
+    history["snapshots"].append({"as_of_ms": 2, "rows": []})
+    await analysis._load_synthetic_exits("alpha")
+    assert len(calls) == 2
+
+    fills.append({"_id": "fill-2", "timestamp": 2, "event_type": "filled"})
+    await analysis._load_synthetic_exits("alpha")
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_combined_history_reader_is_preferred(replay_environment):
+    _history, _fills, _calls, history_reads = replay_environment
+
+    await analysis._load_synthetic_exits("alpha")
+
+    assert history_reads == ["combined"]
+
+
+@pytest.mark.asyncio
+async def test_version_probe_falls_back_to_the_full_history_reader(
+    replay_environment, monkeypatch
+):
+    history, _fills, _calls, _history_reads = replay_environment
+
+    class VersionOnlyRepository:
+        def __init__(self, *_args):
+            pass
+
+        def round_exchange_history_version(self):
+            return history["cut_over_ms"], 1, len(history["snapshots"])
+
+        def round_exchange_history(self):
+            return history
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        VersionOnlyRepository,
+    )
+
+    rows, cut_over_ms = await analysis._load_synthetic_exits("alpha")
+
+    assert rows == [{"strategy_id": "alpha", "event_type": "filled"}]
+    assert cut_over_ms == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_strategy_reads_share_one_exchange_history_query(
+    replay_environment,
+):
+    _history, _fills, _calls, history_reads = replay_environment
+
+    await asyncio.gather(
+        analysis._load_synthetic_exits("alpha"),
+        analysis._load_synthetic_exits("beta"),
+    )
+
+    assert len(history_reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_execution_events_are_read_once_per_version(replay_environment):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills.append({"_id": "fill-2", "timestamp": 2, "event_type": "filled"})
+    mongodb = api_module.db_manager.mongodb_adapter
+
+    rows, _latest_fill_id = await analysis._load_execution_events(mongodb)
+
+    assert mongodb.db["execution_events"].find_calls == 1
+    assert [row["_id"] for row in rows] == ["fill-1", "fill-2"]
+    assert mongodb.db["execution_events"].sort_calls == [("timestamp", -1)]
+    assert mongodb.db["execution_events"].to_list_lengths == [analysis._ROUND_MAX_FILLS]
+
+
+def test_strategy_performance_default_dependency_timeout_matches_production_budget():
+    assert analysis.constants.ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS == 5.0
+
+
+@pytest.mark.asyncio
+async def test_bounded_heavy_accepts_a_short_optional_overlay_budget(monkeypatch):
+    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.001)
+
+    def slow_read():
+        sleep(0.05)
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._run_bounded_heavy(
+            slow_read,
+            timeout_seconds=analysis._PERFORMANCE_OVERLAY_TIMEOUT_SECONDS,
+        )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_strategy_reads_share_one_mongo_query(replay_environment):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    mongodb = api_module.db_manager.mongodb_adapter
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_find = mongodb.db.find
+
+    def slow_find(*args, **kwargs):
+        cursor = original_find(*args, **kwargs)
+        original_to_list = cursor.to_list
+
+        async def wait_for_release(length=None):
+            started.set()
+            await release.wait()
+            return await original_to_list(length)
+
+        cursor.to_list = wait_for_release
+        return cursor
+
+    mongodb.db.find = slow_find
+    first = asyncio.create_task(analysis._load_execution_events(mongodb, "alpha"))
+    await started.wait()
+    second = asyncio.create_task(analysis._load_execution_events(mongodb, "alpha"))
+    await asyncio.sleep(0)
+
+    assert mongodb.db.find_calls == 1
+    release.set()
+    assert await first == await second
+
+
+@pytest.mark.asyncio
+async def test_synthetic_exits_reuse_execution_events_read(replay_environment):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    mongodb = api_module.db_manager.mongodb_adapter
+    original_load = analysis._load_execution_events
+
+    async def fail_if_read_again(*_args, **_kwargs):
+        raise AssertionError("execution events should be reused")
+
+    analysis._load_execution_events = fail_if_read_again
+    try:
+        rows, latest_fill_id = await original_load(mongodb)
+        synthetic_rows, _ = await analysis._load_synthetic_exits(
+            "alpha",
+            execution_events=rows,
+            latest_fill_id=latest_fill_id,
+        )
+    finally:
+        analysis._load_execution_events = original_load
+
+    assert synthetic_rows
+
+
+@pytest.mark.asyncio
+async def test_performance_passes_shared_events_to_synthetic_exits(
+    replay_environment, monkeypatch
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    rows = [{"strategy_id": "alpha", "event_type": "filled"}]
+    mysql = SimpleNamespace(query_range=lambda *_args, **_kwargs: [])
+    mongodb = api_module.db_manager.mongodb_adapter
+    api_module.db_manager = SimpleNamespace(
+        mysql_adapter=mysql, mongodb_adapter=mongodb
+    )
+    execution_loader = AsyncMock(return_value=(rows, "fill-1"))
+    synthetic_loader = AsyncMock(return_value=([], None))
+    monkeypatch.setattr(analysis, "_load_execution_events", execution_loader)
+    monkeypatch.setattr(analysis, "_load_synthetic_exits", synthetic_loader)
+    monkeypatch.setattr(
+        analysis,
+        "_orphaned_lots_from_the_cache",
+        AsyncMock(return_value={"status": "enabled", "entries": []}),
+    )
+    monkeypatch.setattr(
+        analysis,
+        "_base_performance",
+        AsyncMock(
+            return_value={
+                "alpha": {
+                    "outcome": analysis.outcome_stats([], known_book=True),
+                    "breakdown": PnlBreakdown(realized=0.0, unrealized=0.0),
+                },
+                "__legacy_exit_side_mapped__": 0,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        analysis,
+        "_timed_leg_replay",
+        AsyncMock(
+            return_value={
+                "complete": False,
+                "outcomes": [],
+                "realized": 0.0,
+                "held_unrealized": 0.0,
+                "unmatched_quantity": 0.0,
+                "unmatched_lots": 0,
+            }
+        ),
+    )
+
+    try:
+        await analysis.compute_strategy_performance("alpha")
+    finally:
+        api_module.db_manager = None
+
+    execution_loader.assert_awaited_once_with(mongodb, "alpha")
+    synthetic_loader.assert_awaited_once_with(
+        "alpha", execution_events=rows, latest_fill_id="fill-1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_different_strategy_reads_stay_isolated(replay_environment):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    fills.append(
+        {"_id": "fill-2", "timestamp": 2, "event_type": "filled", "strategy_id": "beta"}
+    )
+    mongodb = api_module.db_manager.mongodb_adapter
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_find = mongodb.db.find
+
+    def slow_find(*args, **kwargs):
+        cursor = original_find(*args, **kwargs)
+        original_to_list = cursor.to_list
+
+        async def wait_for_release(length=None):
+            started.set()
+            await release.wait()
+            return await original_to_list(length)
+
+        cursor.to_list = wait_for_release
+        return cursor
+
+    mongodb.db.find = slow_find
+    first = asyncio.create_task(analysis._load_execution_events(mongodb, "alpha"))
+    second = asyncio.create_task(analysis._load_execution_events(mongodb, "beta"))
+    await started.wait()
+    await asyncio.sleep(0)
+
+    assert mongodb.db.find_calls == 2
+    release.set()
+    alpha, _ = await first
+    beta, _ = await second
+    assert [row["strategy_id"] for row in alpha] == ["alpha"]
+    assert [row["strategy_id"] for row in beta] == ["beta"]
+
+
+@pytest.mark.asyncio
+async def test_execution_event_timeout_clears_shared_read_for_retry(
+    replay_environment, monkeypatch
+):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    mongodb = api_module.db_manager.mongodb_adapter
+    original_find = mongodb.db.find
+
+    def slow_find(*args, **kwargs):
+        cursor = original_find(*args, **kwargs)
+        original_to_list = cursor.to_list
+
+        async def timeout_to_list(length=None):
+            await asyncio.sleep(0.05)
+            return await original_to_list(length)
+
+        cursor.to_list = timeout_to_list
+        return cursor
+
+    mongodb.db.find = slow_find
+    monkeypatch.setattr(
+        analysis.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.001
+    )
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_execution_events(mongodb, "alpha")
+    assert not analysis._EXECUTION_EVENTS_IN_FLIGHT
+
+    mongodb.db.find = original_find
+    monkeypatch.setattr(analysis.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 5.0)
+    rows, _latest = await analysis._load_execution_events(mongodb, "alpha")
+    assert [row["strategy_id"] for row in rows] == ["alpha"]
+    assert mongodb.db.find_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_execution_events_use_the_dedicated_analytics_pool(replay_environment):
+    _history, fills, _calls, _history_reads = replay_environment
+    primary = _Mongo([])
+    analytics = _Mongo(fills)
+    mongodb = SimpleNamespace(
+        db={"execution_events": primary},
+        analytics_db={"execution_events": analytics},
+    )
+
+    rows, _latest_fill_id = await analysis._load_execution_events(mongodb)
+
+    assert [row["_id"] for row in rows] == ["fill-1"]
+    assert analytics.find_calls == 1
+    assert primary.find_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_strategy_performance_reads_only_the_requested_strategy(
+    replay_environment,
+):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    fills.append(
+        {"_id": "fill-2", "timestamp": 2, "event_type": "filled", "strategy_id": "beta"}
+    )
+    mongodb = api_module.db_manager.mongodb_adapter
+
+    rows, _latest_fill_id = await analysis._load_execution_events(mongodb, "alpha")
+
+    assert [row["strategy_id"] for row in rows] == ["alpha"]
+    assert mongodb.db.find_filters[-1][0][0]["strategy_id"] == "alpha"
+
+
+@pytest.mark.asyncio
+async def test_forced_mongodb_execution_event_read_bypasses_mysql(
+    replay_environment, monkeypatch
+):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    mongodb = api_module.db_manager.mongodb_adapter
+    mysql_reader = Mock(side_effect=AssertionError("MySQL should be bypassed"))
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events",
+        mysql_reader,
+    )
+
+    rows, _latest_fill_id = await analysis._load_execution_events(
+        mongodb,
+        "alpha",
+        force_mongodb=True,
+    )
+
+    assert [row["strategy_id"] for row in rows] == ["alpha"]
+    assert mongodb.db["execution_events"].find_calls == 1
+    mysql_reader.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_strategy_performance_projection_keeps_replay_fields(
+    replay_environment,
+):
+    _history, fills, _calls, _history_reads = replay_environment
+    fills[0]["strategy_id"] = "alpha"
+    mongodb = api_module.db_manager.mongodb_adapter
+
+    await analysis._load_execution_events(mongodb, "alpha")
+
+    projection = mongodb.db.find_filters[-1][1]["projection"]
+    assert projection == analysis._EXECUTION_EVENT_PROJECTION
+    assert {
+        "event_type",
+        "strategy_id",
+        "side",
+        "position_side",
+        "fill_qty",
+        "price",
+        "order_id",
+        "payload",
+    } <= set(projection)
+
+
+@pytest.mark.asyncio
+async def test_execution_events_read_is_capped_and_restores_chronological_order(
+    replay_environment, monkeypatch
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    rows = [
+        {"_id": f"fill-{index}", "timestamp": index, "event_type": "filled"}
+        for index in range(2048)
+    ]
+    mongodb = _Mongo(rows)
+    monkeypatch.setattr(analysis, "_ROUND_MAX_FILLS", 1024)
+
+    result, latest_id = await analysis._load_execution_events(
+        SimpleNamespace(db={"execution_events": mongodb})
+    )
+
+    assert len(result) == 1024
+    assert [row["timestamp"] for row in result] == list(range(1024, 2048))
+    assert latest_id == "fill-2047"
+    assert mongodb.to_list_lengths == [1024]
+
+
+@pytest.mark.asyncio
+async def test_production_sized_execution_event_read_records_duration(
+    replay_environment, caplog
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    rows = [
+        {"_id": f"fill-{index}", "timestamp": index, "event_type": "filled"}
+        for index in range(analysis._ROUND_MAX_FILLS)
+    ]
+    mongodb = _Mongo(rows)
+    started = monotonic()
+
+    with caplog.at_level("INFO", logger=analysis.logger.name):
+        result, latest_id = await analysis._load_execution_events(
+            SimpleNamespace(db={"execution_events": mongodb})
+        )
+
+    elapsed = monotonic() - started
+    assert len(result) == analysis._ROUND_MAX_FILLS
+    assert latest_id == f"fill-{analysis._ROUND_MAX_FILLS - 1}"
+    assert elapsed >= 0
+    assert "operation=find_sort_to_list" in caplog.text
+    assert f"limit={analysis._ROUND_MAX_FILLS}" in caplog.text
+    assert "duration=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_execution_events_timeout_is_bounded_and_structured(
+    replay_environment, monkeypatch, caplog
+):
+    _history, fills, _calls, _history_reads = replay_environment
+    mongodb = _Mongo(fills)
+
+    async def slow_to_list(length=None):
+        await asyncio.sleep(0.05)
+        return mongodb.fills[:length]
+
+    cursor = _Cursor(mongodb.fills, mongodb)
+    cursor.to_list = slow_to_list
+    mongodb.find = lambda *_args, **_kwargs: cursor
+    monkeypatch.setattr(
+        analysis.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.001
+    )
+
+    with caplog.at_level("WARNING", logger=analysis.logger.name):
+        with pytest.raises(
+            analysis._AnalyticsDependencyTimeout, match="read timed out"
+        ):
+            await analysis._load_execution_events(
+                SimpleNamespace(db={"execution_events": mongodb})
+            )
+
+    assert "stage=execution_events_read" in caplog.text
+    assert "outcome=timeout" in caplog.text
+    assert "limit=50000" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_repository_without_version_probe_still_replays(
+    replay_environment, monkeypatch
+):
+    history, _fills, calls, _history_reads = replay_environment
+
+    class LegacyRepository:
+        def __init__(self, *_args):
+            pass
+
+        def round_exchange_history(self):
+            return history
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        LegacyRepository,
+    )
+
+    rows, cut_over_ms = await analysis._load_synthetic_exits("alpha")
+
+    assert rows == [{"strategy_id": "alpha", "event_type": "filled"}]
+    assert cut_over_ms == 1
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_request_does_not_replay_again(
+    replay_environment, monkeypatch, caplog
+):
+    _history, _fills, _calls, history_reads = replay_environment
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
+    replay = AsyncMock(return_value={"outcomes": [], "realized": 0, "complete": False})
+    monkeypatch.setattr(analysis, "_timed_leg_replay", replay)
+
+    with caplog.at_level("INFO", logger=analysis.logger.name):
+        await analysis.compute_strategy_performance("alpha")
+        await analysis.compute_strategy_performance("alpha")
+
+    assert replay.await_count == 1
+    assert len(history_reads) == 1
+    assert "stage=response_build" in caplog.text
+    assert "duration=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_exchange_history_cache_expires(replay_environment):
+    _history, _fills, _calls, history_reads = replay_environment
+
+    await analysis._load_synthetic_exits("alpha")
+    analysis._EXCHANGE_HISTORY_CACHE_AT = (
+        monotonic() - analysis._PERFORMANCE_HISTORY_CACHE_TTL_SECONDS - 1
+    )
+    await analysis._load_synthetic_exits("alpha")
+
+    assert history_reads == ["combined", "combined"]
+
+
+@pytest.mark.asyncio
+async def test_mysql_execution_events_cache_reuses_recent_read(
+    replay_environment, monkeypatch
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    mysql = SimpleNamespace(query_range=lambda *_args, **_kwargs: [])
+    mongodb = api_module.db_manager.mongodb_adapter
+    api_module.db_manager = SimpleNamespace(
+        mysql_adapter=mysql, mongodb_adapter=mongodb
+    )
+
+    def read_events(*_args, **kwargs):
+        return (
+            [{"strategy_id": kwargs["strategy_id"], "event_type": "filled"}],
+            "fill-1",
+        )
+
+    reader = Mock(side_effect=read_events)
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", reader
+    )
+
+    first = await analysis._load_execution_events(mongodb, "alpha")
+    second = await analysis._load_execution_events(mongodb, "alpha")
+
+    assert first == second
+    assert reader.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_mysql_execution_events_cache_is_scoped_to_each_strategy(
+    replay_environment, monkeypatch
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    mysql = SimpleNamespace(query_range=lambda *_args, **_kwargs: [])
+    mongodb = api_module.db_manager.mongodb_adapter
+    api_module.db_manager = SimpleNamespace(
+        mysql_adapter=mysql, mongodb_adapter=mongodb
+    )
+
+    def read_events(*_args, **kwargs):
+        return (
+            [{"strategy_id": kwargs["strategy_id"], "event_type": "filled"}],
+            "fill-2",
+        )
+
+    reader = Mock(side_effect=read_events)
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", reader
+    )
+
+    alpha, _ = await analysis._load_execution_events(mongodb, "alpha")
+    beta, _ = await analysis._load_execution_events(mongodb, "beta")
+
+    assert [row["strategy_id"] for row in alpha] == ["alpha"]
+    assert [row["strategy_id"] for row in beta] == ["beta"]
+    assert reader.call_count == 2
+    assert [call.kwargs["strategy_id"] for call in reader.call_args_list] == [
+        "alpha",
+        "beta",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mysql_execution_events_in_flight_is_scoped_to_each_strategy(
+    replay_environment, monkeypatch
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    mysql = SimpleNamespace(query_range=lambda *_args, **_kwargs: [])
+    mongodb = api_module.db_manager.mongodb_adapter
+    api_module.db_manager = SimpleNamespace(
+        mysql_adapter=mysql, mongodb_adapter=mongodb
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def read_events(*_args, **kwargs):
+        started.set()
+        release.wait(timeout=2)
+        strategy_id = kwargs["strategy_id"]
+        return (
+            [
+                {"strategy_id": strategy_id, "event_type": "filled"},
+            ],
+            "fill-3",
+        )
+
+    monkeypatch.setattr(
+        "data_manager.services.historic_analytics.read_execution_events", read_events
+    )
+    alpha_task = asyncio.create_task(analysis._load_execution_events(mongodb, "alpha"))
+    beta_task = asyncio.create_task(analysis._load_execution_events(mongodb, "beta"))
+    await asyncio.to_thread(started.wait, 1)
+    release.set()
+
+    alpha, _ = await alpha_task
+    beta, _ = await beta_task
+
+    assert [row["strategy_id"] for row in alpha] == ["alpha"]
+    assert [row["strategy_id"] for row in beta] == ["beta"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_share_in_flight_replay(
+    replay_environment, monkeypatch
+):
+    _history, _fills, calls, _history_reads = replay_environment
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_build(rows, exchange_history):
+        calls.append(threading.get_ident())
+        started.set()
+        release.wait(timeout=2)
+        return [{"strategy_id": "alpha"}]
+
+    monkeypatch.setattr(
+        "data_manager.services.round_book.build_synthetic_exits", slow_build
+    )
+    first = asyncio.create_task(analysis._load_synthetic_exits("alpha"))
+    second = asyncio.create_task(analysis._load_synthetic_exits("alpha"))
+    await asyncio.to_thread(started.wait, 1)
+    assert len(calls) == 1
+    release.set()
+
+    await asyncio.gather(first, second)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_performance_requests_reuse_leg_replay(
+    replay_environment, monkeypatch
+):
+    _history, _fills, _calls, _history_reads = replay_environment
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
+    monkeypatch.setattr(
+        analysis, "_load_synthetic_exits", AsyncMock(return_value=([], None))
+    )
+    replay = AsyncMock(return_value={"outcomes": [], "realized": 0, "complete": False})
+    monkeypatch.setattr(analysis, "_timed_leg_replay", replay)
+
+    first_rows, first_version = await analysis._load_execution_events(
+        api_module.db_manager.mongodb_adapter
+    )
+    second_rows, second_version = await analysis._load_execution_events(
+        api_module.db_manager.mongodb_adapter
+    )
+    first = await analysis.compute_strategy_performance("alpha")
+    second = await analysis.compute_strategy_performance("alpha")
+
+    assert second_rows == first_rows
+    assert second_version == first_version
+    assert first["stats"] == second["stats"]
+    assert {
+        key: value for key, value in first["metadata"].items() if key != "calculated_at"
+    } == {
+        key: value
+        for key, value in second["metadata"].items()
+        if key != "calculated_at"
+    }
+    assert replay.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_base_performance_replay_runs_off_event_loop_and_is_cached(
+    replay_environment, monkeypatch
+):
+    _history, fills, _calls, _history_reads = replay_environment
+    event_loop_thread = threading.get_ident()
+    threads = []
+
+    def calculate(rows):
+        threads.append(threading.get_ident())
+        return {"alpha": {"outcome": {}, "breakdown": object()}}
+
+    monkeypatch.setattr(analysis, "_calculate_base_performance", calculate)
+    mongodb = api_module.db_manager.mongodb_adapter
+    await analysis._base_performance(mongodb, fills, "fill-1", "alpha")
+    await analysis._base_performance(mongodb, fills, "fill-1", "alpha")
+
+    assert len(threads) == 1
+    assert threads[0] != event_loop_thread
+
+
+@pytest.mark.asyncio
+async def test_empty_exchange_history_returns_empty_result(replay_environment):
+    history, _fills, calls, _history_reads = replay_environment
+    history["snapshots"] = []
+
+    rows, cut_over_ms = await analysis._load_synthetic_exits("alpha")
+
+    assert rows == []
+    assert cut_over_ms == 1
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_failed_replay_is_removed_from_in_flight_cache(
+    replay_environment, monkeypatch
+):
+    def fail_build(rows, exchange_history):
+        raise RuntimeError("replay failed")
+
+    monkeypatch.setattr(
+        "data_manager.services.round_book.build_synthetic_exits", fail_build
+    )
+
+    with pytest.raises(RuntimeError, match="replay failed"):
+        await analysis._load_synthetic_exits("alpha")
+
+    assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
+
+
+@pytest.mark.asyncio
+async def test_synthetic_replay_uses_the_short_overlay_budget(
+    replay_environment, monkeypatch
+):
+    def slow_build(_rows, _exchange_history):
+        sleep(0.05)
+        return []
+
+    monkeypatch.setattr(
+        "data_manager.services.round_book.build_synthetic_exits", slow_build
+    )
+    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.001)
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"earliest": 1, "latest": 3, "snapshot_count": 2}, (1, 3, 2)),
+        ({"earliest": None, "latest": None, "snapshot_count": 0}, (None, None, 0)),
+    ],
+)
+def test_round_exchange_history_version(row, expected):
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return row
+
+    repository = object.__new__(LedgerRepository)
+    repository._run = lambda _query: Result()
+
+    assert repository.round_exchange_history_version() == expected

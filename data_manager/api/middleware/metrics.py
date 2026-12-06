@@ -9,6 +9,8 @@ from fastapi import Request, Response
 from prometheus_client import Counter, Gauge, Histogram
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from data_manager.observability.mongo_metrics import reset_source, set_source
+
 logger = __import__("logging").getLogger(__name__)
 
 # Prometheus metrics
@@ -22,7 +24,7 @@ REQUEST_DURATION = Histogram(
     "data_manager_request_duration_seconds",
     "Request duration in seconds",
     ["method", "endpoint"],
-    buckets=[0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
+    buckets=[0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
 )
 
 REQUEST_SIZE = Histogram(
@@ -78,23 +80,17 @@ MYSQL_PERSIST_FAILURES = Counter(
     ["collection"],
 )
 
+EXECUTION_EVENTS_RECOPY_SKIPPED = Counter(
+    "data_manager_execution_events_recopy_skipped_total",
+    "execution_events documents the MySQL re-copy skips (reason: invalid_document, mysql_rejected)",
+    ["reason"],
+)
+
 DATABASE_OPERATION_DURATION = Histogram(
     "data_manager_database_operation_duration_seconds",
     "Database operation duration in seconds",
     ["database", "operation"],
     buckets=[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0],
-)
-
-CONNECTION_POOL_SIZE = Gauge(
-    "data_manager_connection_pool_size",
-    "Database connection pool size",
-    ["database", "state"],  # state: active, idle, waiting
-)
-
-ACTIVE_CONNECTIONS = Gauge(
-    "data_manager_active_connections",
-    "Number of active database connections",
-    ["database"],
 )
 
 
@@ -119,6 +115,7 @@ class MetricsMiddleware(BaseHTTPMiddleware):
         request_size = await self._get_request_size(request)
 
         # Process request
+        source_token = set_source(self._extract_mongo_source(request, endpoint))
         try:
             response = await call_next(request)
             status_code = response.status_code
@@ -137,6 +134,8 @@ class MetricsMiddleware(BaseHTTPMiddleware):
             # Record error metrics
             self._record_error_metrics(method, endpoint, e, start_time, request_size)
             raise
+        finally:
+            reset_source(source_token)
 
     def _extract_endpoint(self, request: Request) -> str:
         """Extract endpoint name from request path."""
@@ -146,6 +145,10 @@ class MetricsMiddleware(BaseHTTPMiddleware):
         if path.startswith("/api/v1/"):
             # Generic API endpoints
             parts = path.split("/")
+            if len(parts) >= 5 and parts[3] == "leases":
+                # Lease names carry random suffixes (signal_spread_liquidity_ETHUSDT_fa2bf3d866cf):
+                # one bounded label, or each new lease adds a series set (petrosa_k8s#1527).
+                return "/api/v1/leases/{name}"
             if len(parts) >= 5:
                 return f"/api/v1/{parts[3]}/{parts[4]}"
             elif len(parts) >= 4:
@@ -161,6 +164,13 @@ class MetricsMiddleware(BaseHTTPMiddleware):
             return path
 
         return path
+
+    def _extract_mongo_source(self, request: Request, endpoint: str) -> str:
+        """Return a bounded source label for Mongo command metrics."""
+        if endpoint.startswith(("/api/v1/", "/data/", "/health/", "/raw/")):
+            return endpoint
+        parts = request.url.path.strip("/").split("/")
+        return f"/{parts[0]}" if parts and parts[0] else "/unknown"
 
     async def _get_request_size(self, request: Request) -> int:
         """Get request body size."""
@@ -238,17 +248,3 @@ def record_database_operation(
     DATABASE_OPERATION_DURATION.labels(database=database, operation=operation).observe(
         duration
     )
-
-
-def update_connection_pool_metrics(
-    database: str, active: int, idle: int, waiting: int
-) -> None:
-    """Update connection pool metrics."""
-    CONNECTION_POOL_SIZE.labels(database=database, state="active").set(active)
-    CONNECTION_POOL_SIZE.labels(database=database, state="idle").set(idle)
-    CONNECTION_POOL_SIZE.labels(database=database, state="waiting").set(waiting)
-
-
-def update_active_connections(database: str, count: int) -> None:
-    """Update active connections metric."""
-    ACTIVE_CONNECTIONS.labels(database=database).set(count)

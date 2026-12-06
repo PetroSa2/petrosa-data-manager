@@ -2,9 +2,11 @@
 FastAPI application factory.
 """
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,20 +34,25 @@ from data_manager.api.routes import (
     envelopes,
     fidelity,
     generic,
+    ground_truth,
     health,
     ingest,
     leases,
     ledger,
     leverage_bounds,
     lifecycle,
+    llm_usage,
     pnl,
     portfolio_state,
     raw,
+    risk,
     schemas,
+    scorecard,
     service_config,
     signals,
     strategies,
     strategy_lifecycle,
+    strategy_performance,
     strategy_timeline,
     system_trades,
     trading_state,
@@ -59,10 +66,54 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Global database manager reference (will be set by main app)
+# Global database manager reference: set only through publish_database() once it is initialized.
 db_manager = None
+_database_ready: asyncio.Event | None = None
+_database_ready_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _database_ready_event() -> asyncio.Event:
+    """The "database published" event of the running loop (created lazily, per loop)."""
+    global _database_ready, _database_ready_loop
+    loop = asyncio.get_running_loop()
+    if _database_ready is None or _database_ready_loop is not loop:
+        _database_ready = asyncio.Event()
+        _database_ready_loop = loop
+        if db_manager is not None:
+            _database_ready.set()
+    return _database_ready
+
+
+def publish_database(manager: Any) -> None:
+    """Make a fully initialized manager visible to the API and wake everything waiting for it."""
+    global db_manager
+    db_manager = manager
+    if _database_ready is not None:
+        _database_ready.set()
+
+
+def unpublish_database(manager: Any = None) -> None:
+    """Withdraw the published manager (only ``manager``, when given), so waiters block again."""
+    global db_manager
+    if manager is not None and db_manager is not manager:
+        return
+    db_manager = None
+    if _database_ready is not None:
+        _database_ready.clear()
+
+
+async def wait_for_database() -> Any:
+    """Return the published manager, waiting until one is published (#829: no half-initialized use)."""
+    while True:
+        await _database_ready_event().wait()
+        if db_manager is not None:
+            return db_manager
+        _database_ready_event().clear()
+
+
 leader_election = None
 audit_scheduler = None
+report_precomputer = None
 
 _RATE_LIMIT_BOOKKEEPING_PATHS = frozenset(
     {
@@ -79,14 +130,137 @@ async def _config_rate_limit_middleware(request, call_next):
     return await config_rate_limit_middleware(request, call_next)
 
 
+async def _allowlist_strategy_ids(adapter: Any) -> list[str]:
+    """The runtime allowlist (``enabled_strategies`` in the application config)."""
+    config = await adapter.get_app_config() or {}
+    return list((config.get("parameters") or {}).get("enabled_strategies") or [])
+
+
+async def _traded_strategy_ids(adapter: Any) -> list[str]:
+    """Strategies present in the execution events that the performance stats are computed from.
+
+    Reads through the same shared, versioned cache as the refresh's computes, so it adds no extra
+    database round trip within a cache period.
+    """
+    from data_manager.api.routes.analysis import _load_execution_events
+
+    rows, _latest = await _load_execution_events(adapter)
+    return [str(row["strategy_id"]) for row in rows if row.get("strategy_id")]
+
+
+#: Seed sources beyond the registry. A strategy outside the registry (e.g. a realtime strategy) that
+#: trades, or is on the runtime allowlist, is refreshed on every pod from the first pass, instead of
+#: answering ``warming`` on each pod until that pod is asked for it (#833).
+_EXTRA_SEED_SOURCES = (
+    ("allowlist", _allowlist_strategy_ids),
+    ("execution_events", _traded_strategy_ids),
+)
+
+
+async def _configured_strategy_ids() -> list[str]:
+    """Seed for the performance snapshot refresh: registry, runtime allowlist and traded strategies.
+
+    The registry read is the base seed. Each extra source is best effort: its failure is a WARNING
+    and the pass still seeds everything else.
+    """
+    adapter = getattr(db_manager, "mongodb_adapter", None)
+    if adapter is None:
+        return []
+    strategy_ids = list(await adapter.list_all_strategy_ids())
+    for name, source in _EXTRA_SEED_SOURCES:
+        try:
+            strategy_ids.extend(await source(adapter))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "performance_snapshot: seed source=%s outcome=error exception=%s",
+                name,
+                type(exc).__name__,
+            )
+    return list(dict.fromkeys(s for s in strategy_ids if s))
+
+
+#: How long the start-up rounds warm-up waits for the database to be published before giving up.
+_ROUNDS_WARMUP_DB_WAIT_SECONDS = 600.0
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     logger.info("Starting Data Manager API")
-    # Startup logic here
-    yield
-    # Shutdown logic here
-    logger.info("Shutting down Data Manager API")
+    import asyncio
+
+    from data_manager.api.routes.analysis import compute_strategy_performance
+    from data_manager.api.routes.trading_state import mysql_copy_worker
+    from data_manager.services import performance_snapshots
+
+    worker = asyncio.create_task(mysql_copy_worker())
+
+    async def load_performance_snapshots() -> list[dict]:
+        adapter = getattr(db_manager, "mongodb_adapter", None)
+        if adapter is None:
+            return []
+        await adapter.ensure_indexes("performance_snapshots")
+        cursor = adapter.db["performance_snapshots"].find({})
+        return await cursor.to_list(length=None)
+
+    async def persist_performance_snapshot(strategy_id, body, computed_at) -> None:
+        adapter = getattr(db_manager, "mongodb_adapter", None)
+        if adapter is None:
+            return
+        await adapter.ensure_indexes("performance_snapshots")
+        await adapter.db["performance_snapshots"].replace_one(
+            {"strategy_id": strategy_id},
+            {"strategy_id": strategy_id, "body": body, "computed_at": computed_at},
+            upsert=True,
+        )
+
+    performance_snapshots.store.configure_persistence(
+        persist_performance_snapshot, load_performance_snapshots
+    )
+
+    async def netting_is_fallback_only() -> bool:
+        """dm#878: the netting snapshots are only a warm fallback while CIO is served exchange truth."""
+        from data_manager.services import strategy_stats_source
+
+        return (
+            await strategy_stats_source.get_source(db_manager)
+            == strategy_stats_source.GROUND_TRUTH
+        )
+
+    snapshots = asyncio.create_task(
+        performance_snapshots.supervise(
+            performance_snapshots.store,
+            compute_strategy_performance,
+            _configured_strategy_ids,
+            netting_is_fallback_only,
+        )
+    )
+
+    async def warm_rounds() -> None:
+        from data_manager.api.routes.analysis import warm_scoped_rounds
+
+        try:
+            # The API starts before the database is published, so wait (bounded) for the handle.
+            await asyncio.wait_for(wait_for_database(), _ROUNDS_WARMUP_DB_WAIT_SECONDS)
+            await warm_scoped_rounds(await _configured_strategy_ids())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "rounds: scoped warm-up failed: %s: %s", type(exc).__name__, exc
+            )
+
+    rounds_warmup = asyncio.create_task(warm_rounds())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        snapshots.cancel()
+        rounds_warmup.cancel()
+        await asyncio.gather(worker, snapshots, rounds_warmup, return_exceptions=True)
+        logger.info("Shutting down Data Manager API")
 
 
 def create_app() -> FastAPI:
@@ -163,8 +337,17 @@ def create_app() -> FastAPI:
         schemas.router, prefix="/schemas", tags=["Schema Registry (legacy)"]
     )
     app.include_router(data.router, prefix="/data", tags=["Data"])
+    app.include_router(scorecard.router, prefix="/analysis", tags=["Analysis"])
+    app.include_router(scorecard.router, prefix="/api/v1/analysis", tags=["Analysis"])
     app.include_router(analysis.router, prefix="/analysis", tags=["Analysis"])
     app.include_router(analysis.router, prefix="/api/v1/analysis", tags=["Analysis"])
+    app.include_router(
+        analysis.calibration_router, prefix="/api/v1", tags=["Calibration"]
+    )
+    # dm#844: per-strategy closed rounds rebuilt from the exchange's own fills
+    app.include_router(
+        ground_truth.router, prefix="/api/v1/analysis", tags=["Analysis"]
+    )
     app.include_router(catalog.router, prefix="/catalog", tags=["Catalog"])
     app.include_router(backfill.router, prefix="/backfill", tags=["Backfill"])
     app.include_router(anomalies.router, prefix="/anomalies", tags=["Anomalies"])
@@ -185,8 +368,12 @@ def create_app() -> FastAPI:
     )
     app.include_router(cio_state.router, tags=["CIO Auto Resume"])
     app.include_router(pnl.router, prefix="/api/v1", tags=["P&L"])
+    app.include_router(risk.router, prefix="/api/v1/risk", tags=["Risk"])
     # System trade audit trail from execution_events (#529).
     app.include_router(system_trades.router, prefix="/api/v1", tags=["System Trades"])
+    app.include_router(
+        strategy_performance.router, prefix="/api/v1", tags=["Strategy Performance"]
+    )
     # Cross-service decision audit-trail (#605 P4.5).
     app.include_router(audit.router, prefix="/api/v1", tags=["Audit Trail"])
     # Lifecycle reconstruction join (#603 P4.3).
@@ -226,6 +413,7 @@ def create_app() -> FastAPI:
     # New API routes
     app.include_router(leases.router, tags=["Leases"])
     app.include_router(ledger.router, tags=["Exchange Ledger"])
+    app.include_router(llm_usage.router)
     app.include_router(trading_state.router, tags=["Trading State"])
     app.include_router(ingest.router)
     app.include_router(signals.router, tags=["Signals"])

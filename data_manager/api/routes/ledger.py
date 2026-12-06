@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
-from prometheus_client import Counter, Gauge
+from prometheus_client import Counter
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -20,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+import constants
 import data_manager.api.app as api_module
 from data_manager.db.repositories.ledger_adjustments_repository import (
     AdjustmentConflictError,
@@ -27,17 +29,15 @@ from data_manager.db.repositories.ledger_adjustments_repository import (
     LedgerAdjustmentsRepository,
 )
 from data_manager.db.repositories.ledger_repository import LedgerRepository
+from data_manager.observability_metrics import (
+    LEDGER_OPEN_POSITION_VARIANCE as OPEN_POSITION_VARIANCE,
+    LEDGER_TIEOUT_CUMULATIVE as TIEOUT_CUMULATIVE,
+    LEDGER_TIEOUT_LAST_COMPLETE_DAY as TIEOUT_LAST_COMPLETE_DAY,
+    LEDGER_TIEOUT_VARIANCE as TIEOUT_VARIANCE,
+)
 
 router = APIRouter(prefix="/api/v1/ledger")
-TIEOUT_VARIANCE = Gauge(
-    "ledger_tieout_variance_usd", "Latest ledger tie-out variance", ["window"]
-)
-TIEOUT_CUMULATIVE = Gauge(
-    "ledger_tieout_cumulative_variance_usd", "Cumulative ledger tie-out variance"
-)
-OPEN_POSITION_VARIANCE = Gauge(
-    "ledger_open_positions_variance", "Ledger rows without exchange positions"
-)
+logger = logging.getLogger(__name__)
 EXCEEDING_DAYS = Counter(
     "ledger_tieout_days_exceeding_total", "Tie-out days exceeding materiality"
 )
@@ -158,7 +158,95 @@ def _repo() -> LedgerRepository:
     manager = api_module.db_manager
     if not manager or not getattr(manager, "mysql_adapter", None):
         raise HTTPException(status_code=503, detail="Database not available")
-    return LedgerRepository(manager.mysql_adapter, None)
+    return LedgerRepository(
+        manager.mysql_adapter,
+        getattr(manager, "mongodb_adapter", None),
+    )
+
+
+def _historic_repo() -> LedgerRepository:
+    candidate = _repo()
+    if not isinstance(candidate, LedgerRepository):
+        return candidate
+    historic = LedgerRepository(candidate.mysql, None)
+    historic.historic_only = True
+    return historic
+
+
+def _ledger_unavailable(exc: BaseException) -> HTTPException:
+    """Build a safe error response that preserves the real failure class and message."""
+    return HTTPException(
+        status_code=503,
+        detail={
+            "error": "Ledger database unavailable",
+            "exception": type(exc).__name__,
+            "message": str(exc) or repr(exc),
+        },
+    )
+
+
+_tieout_tasks: dict[tuple[date, date], asyncio.Task] = {}
+_positions_tieout_task: asyncio.Task | None = None
+_tieout_lock = asyncio.Lock()
+_positions_tieout_lock = asyncio.Lock()
+
+
+async def _read_tieout(
+    key: tuple[date, date], first: date, last: date
+) -> dict[str, Any]:
+    async with _tieout_lock:
+        task = _tieout_tasks.get(key)
+        if task is not None and task.get_loop() is not asyncio.get_running_loop():
+            task = None
+            _tieout_tasks.pop(key, None)
+        if task is not None and task.done():
+            try:
+                task.exception()
+            except asyncio.CancelledError:
+                pass
+            task = None
+        if task is None:
+            task = asyncio.create_task(
+                asyncio.to_thread(_historic_repo().tieout, first, last)
+            )
+            _tieout_tasks[key] = task
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), constants.API_QUERY_TIMEOUT)
+    except BaseException:
+        if task.done():
+            async with _tieout_lock:
+                if _tieout_tasks.get(key) is task:
+                    del _tieout_tasks[key]
+        raise
+
+
+async def _read_positions_tieout() -> dict[str, Any]:
+    global _positions_tieout_task
+    async with _positions_tieout_lock:
+        if (
+            _positions_tieout_task is not None
+            and _positions_tieout_task.get_loop() is not asyncio.get_running_loop()
+        ):
+            _positions_tieout_task = None
+        if _positions_tieout_task is not None and _positions_tieout_task.done():
+            try:
+                _positions_tieout_task.exception()
+            except asyncio.CancelledError:
+                pass
+            _positions_tieout_task = None
+        if _positions_tieout_task is None:
+            _positions_tieout_task = asyncio.create_task(
+                asyncio.to_thread(_historic_repo().positions_tieout)
+            )
+        task = _positions_tieout_task
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), constants.API_QUERY_TIMEOUT)
+    except BaseException:
+        if task.done():
+            async with _positions_tieout_lock:
+                if _positions_tieout_task is task:
+                    _positions_tieout_task = None
+        raise
 
 
 def _adjustments_repo() -> LedgerAdjustmentsRepository:
@@ -216,9 +304,7 @@ async def put_exchange_daily(day: date, body: DailyLedger):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail="Ledger database unavailable"
-        ) from exc
+        raise _ledger_unavailable(exc) from exc
 
 
 @router.put("/exchange-positions/{as_of_ms}")
@@ -234,9 +320,7 @@ async def put_exchange_positions(as_of_ms: int, body: PositionsSnapshot):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail="Ledger database unavailable"
-        ) from exc
+        raise _ledger_unavailable(exc) from exc
 
 
 @router.get("/tieout")
@@ -244,36 +328,29 @@ async def get_tieout(from_: date = Query(..., alias="from"), to: date = Query(..
     if from_ > to or (to - from_).days > 366:
         raise HTTPException(status_code=422, detail="invalid tie-out range")
     try:
-        result = await asyncio.to_thread(_repo().tieout, from_, to)
-        variances = [Decimal(day["unexplained"]) for day in result["days"]]
-        TIEOUT_VARIANCE.labels(window="latest").set(
-            float(variances[-1]) if variances else 0
-        )
-        TIEOUT_VARIANCE.labels(window="worst_in_window").set(
-            float(max(variances, key=lambda value: abs(value), default=Decimal("0")))
-        )
-        TIEOUT_CUMULATIVE.set(float(result["cumulative_variance"]))
+        result = await _read_tieout((from_, to), from_, to)
         return result
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail="Ledger database unavailable"
-        ) from exc
+        raise _ledger_unavailable(exc) from exc
 
 
 @router.get("/positions-tieout")
 async def get_positions_tieout():
     try:
-        result = await asyncio.to_thread(_repo().positions_tieout)
+        result = await _read_positions_tieout()
         OPEN_POSITION_VARIANCE.set(len(result["phantom_rows"]))
         return result
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail="Ledger database unavailable"
-        ) from exc
+        logger.exception(
+            "ledger positions tieout read failed exception=%s message=%r",
+            type(exc).__name__,
+            str(exc),
+        )
+        raise _ledger_unavailable(exc) from exc
 
 
 @router.post("/adjustments", status_code=201)

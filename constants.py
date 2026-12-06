@@ -2,6 +2,7 @@
 Constants and configuration for the Petrosa Data Manager service.
 """
 
+import json
 import logging
 import os
 
@@ -11,6 +12,7 @@ SERVICE_VERSION = "1.0.0"
 
 # Environment
 ENVIRONMENT = os.getenv("ENVIRONMENT", "production")
+DEPLOYMENT_TIER = os.getenv("DEPLOYMENT_TIER", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 # NATS Configuration
@@ -63,6 +65,13 @@ MONGODB_PORT = int(os.getenv("MONGODB_PORT", "27017"))
 MONGODB_USER = os.getenv("MONGODB_USER", "")
 MONGODB_PASSWORD = os.getenv("MONGODB_PASSWORD", "")
 MONGODB_DB = os.getenv("MONGODB_DB", "petrosa_data_manager")
+MONGODB_PRIMARY_MAX_POOL_SIZE = int(os.getenv("MONGODB_PRIMARY_MAX_POOL_SIZE", "8"))
+MONGODB_LEASE_MAX_POOL_SIZE = int(os.getenv("MONGODB_LEASE_MAX_POOL_SIZE", "2"))
+MONGODB_ANALYTICS_MAX_POOL_SIZE = int(os.getenv("MONGODB_ANALYTICS_MAX_POOL_SIZE", "8"))
+MONGODB_ANALYTICS_TIMEOUT_MS = int(os.getenv("MONGODB_ANALYTICS_TIMEOUT_MS", "5000"))
+MONGODB_LEASE_TIMEOUT_MS = int(os.getenv("MONGODB_LEASE_TIMEOUT_MS", "5000"))
+MONGODB_READINESS_MAX_POOL_SIZE = int(os.getenv("MONGODB_READINESS_MAX_POOL_SIZE", "1"))
+MONGODB_READINESS_TIMEOUT_MS = int(os.getenv("MONGODB_READINESS_TIMEOUT_MS", "5000"))
 CANDLE_MONGO_DATABASE = os.getenv("CANDLE_MONGO_DATABASE", "petrosa_data_manager")
 MONGODB_URL = os.getenv(
     "MONGODB_URL",
@@ -127,6 +136,17 @@ CIO_DECISIONS_TTL_SECONDS = int(os.getenv("MONGODB_CIO_DECISIONS_TTL_SECONDS", "
 HEALTH_METRICS_TTL_SECONDS = int(os.getenv("HEALTH_METRICS_TTL_SECONDS", "2592000"))
 AUDIT_LOGS_TTL_SECONDS = int(os.getenv("AUDIT_LOGS_TTL_SECONDS", "2592000"))
 ANALYTICS_TTL_SECONDS = int(os.getenv("MONGODB_ANALYTICS_TTL_SECONDS", "259200"))
+ENABLE_REPORT_PRECOMPUTE = (
+    os.getenv("ENABLE_REPORT_PRECOMPUTE", "true").lower() == "true"
+)
+REPORT_SLIPPAGE_INTERVAL_SECONDS = int(
+    os.getenv("REPORT_SLIPPAGE_INTERVAL_SECONDS", "900")
+)
+REPORT_RISK_INTERVAL_SECONDS = int(os.getenv("REPORT_RISK_INTERVAL_SECONDS", "300"))
+REPORT_CALIBRATION_INTERVAL_SECONDS = int(
+    os.getenv("REPORT_CALIBRATION_INTERVAL_SECONDS", "900")
+)
+REPORT_CACHE_TTL_SECONDS = int(os.getenv("REPORT_CACHE_TTL_SECONDS", "604800"))
 MONITORING_MYSQL_COPY_ENABLED = (
     os.getenv("PETROSA_MONITORING_MYSQL_COPY_ENABLED", "false").lower() == "true"
 )
@@ -255,6 +275,13 @@ MONGO_DATA_SIZE_DATABASES = tuple(
 # Scheduling Configuration
 AUDIT_INTERVAL = int(os.getenv("AUDIT_INTERVAL", "300"))  # 5 minutes
 ANALYTICS_INTERVAL = int(os.getenv("ANALYTICS_INTERVAL", "900"))  # 15 minutes
+LEDGER_TIEOUT_SCHEDULER_ENABLED = (
+    os.getenv("LEDGER_TIEOUT_SCHEDULER_ENABLED", "true").lower() == "true"
+)
+LEDGER_TIEOUT_INTERVAL_SECONDS = int(
+    os.getenv("LEDGER_TIEOUT_INTERVAL_SECONDS", "3600")
+)
+LEDGER_TIEOUT_LOOKBACK_DAYS = int(os.getenv("LEDGER_TIEOUT_LOOKBACK_DAYS", "3"))
 HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", "60"))  # 1 minute
 INITIAL_STARTUP_DELAY = int(
     os.getenv("INITIAL_STARTUP_DELAY", "60")
@@ -293,7 +320,13 @@ DEFAULT_TREND_WINDOW = int(os.getenv("DEFAULT_TREND_WINDOW", "20"))
 HEALTH_CHECK_PORT = int(os.getenv("HEALTH_CHECK_PORT", "8080"))
 METRICS_PORT = int(os.getenv("METRICS_PORT", "9090"))
 READINESS_MONGO_TIMEOUT_SECONDS = float(
-    os.getenv("READINESS_MONGO_TIMEOUT_SECONDS", "1.0")
+    os.getenv("READINESS_MONGO_TIMEOUT_SECONDS", "5.0")
+)
+READINESS_MYSQL_TIMEOUT_SECONDS = float(
+    os.getenv("READINESS_MYSQL_TIMEOUT_SECONDS", "1.0")
+)
+ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS = float(
+    os.getenv("ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", "5.0")
 )
 
 # OpenTelemetry Configuration
@@ -355,7 +388,29 @@ SUPPORTED_INTERVALS = [
 # 265 candles (minervini_trend_template), 1.5x safety margin -> 400. Retention
 # (#274 AC3) must be at least as deep or a freshly cut-over collection would
 # shed candles it just backfilled.
-CANDLE_WARMUP_MIN_CANDLES = int(os.getenv("CANDLE_WARMUP_MIN_CANDLES", "400"))
+CANDLE_WARMUP_FALLBACK_CANDLES = int(
+    os.getenv(
+        "CANDLE_WARMUP_FALLBACK_CANDLES", os.getenv("CANDLE_WARMUP_MIN_CANDLES", "400")
+    )
+)
+CANDLE_WARMUP_MIN_CANDLES = CANDLE_WARMUP_FALLBACK_CANDLES
+CANDLE_WARMUP_MARGIN_CANDLES = int(os.getenv("CANDLE_WARMUP_MARGIN_CANDLES", "25"))
+CANDLE_WARMUP_ACTIVE_STRATEGIES = tuple(
+    strategy.strip()
+    for strategy in os.getenv("CANDLE_WARMUP_ACTIVE_STRATEGIES", "").split(",")
+    if strategy.strip()
+)
+try:
+    CANDLE_WARMUP_STRATEGY_LOOKBACKS = json.loads(
+        os.getenv(
+            "CANDLE_WARMUP_STRATEGY_LOOKBACKS",
+            '{"minervini_trend_template":{"1d":265}}',
+        )
+    )
+except (TypeError, ValueError, json.JSONDecodeError):
+    CANDLE_WARMUP_STRATEGY_LOOKBACKS = {}
+if not isinstance(CANDLE_WARMUP_STRATEGY_LOOKBACKS, dict):
+    CANDLE_WARMUP_STRATEGY_LOOKBACKS = {}
 
 # How stale the newest candle in a collection may be, expressed as a multiple
 # of the collection's own timeframe, before readiness fails. 3 intervals
@@ -420,6 +475,16 @@ KLINES_MYSQL_FRESHNESS_INTERVAL_SECONDS = int(
     os.getenv("KLINES_MYSQL_FRESHNESS_INTERVAL_SECONDS", "300")
 )
 
+# MySQL archive completeness is sampled hourly over the most recent 30 days by
+# default. Both values are configurable so operators can balance coverage and
+# the number of synchronous MySQL count queries per cycle.
+KLINES_MYSQL_COMPLETENESS_INTERVAL_SECONDS = int(
+    os.getenv("KLINES_MYSQL_COMPLETENESS_INTERVAL_SECONDS", "3600")
+)
+KLINES_MYSQL_COMPLETENESS_LOOKBACK_DAYS = int(
+    os.getenv("KLINES_MYSQL_COMPLETENESS_LOOKBACK_DAYS", "30")
+)
+
 # AC3 — no empty-read window. During the cutover the candle read path falls
 # back to the non-primary backend whenever the primary returns an empty or
 # short result, so execution never sees a starved candle window while Mongo is
@@ -451,12 +516,18 @@ LEADER_ELECTION_TIMEOUT = int(os.getenv("LEADER_ELECTION_TIMEOUT", "30"))  # sec
 
 # Auto-Backfill Configuration
 ENABLE_AUTO_BACKFILL = os.getenv("ENABLE_AUTO_BACKFILL", "false").lower() == "true"
-# Every missing closed candle is actionable.  Rate safety comes from the queue
-# and the per-request backfill window, not from dropping short gaps (#449).
-MIN_AUTO_BACKFILL_GAP = 0
+MIN_AUTO_BACKFILL_GAP = int(
+    os.getenv("MIN_AUTO_BACKFILL_GAP", str(MIN_GAP_SIZE_SECONDS))
+)
 MAX_AUTO_BACKFILL_JOBS = int(
     os.getenv("MAX_AUTO_BACKFILL_JOBS", "5")
 )  # concurrent jobs
+BACKFILL_EMPTY_COOLDOWN_THRESHOLD = int(
+    os.getenv("BACKFILL_EMPTY_COOLDOWN_THRESHOLD", "3")
+)
+BACKFILL_EMPTY_COOLDOWN_SECONDS = int(
+    os.getenv("BACKFILL_EMPTY_COOLDOWN_SECONDS", "3600")
+)
 
 # Backfill request queue (petrosa-data-manager#320)
 # In-memory queue used when the backfill orchestrator is unavailable.

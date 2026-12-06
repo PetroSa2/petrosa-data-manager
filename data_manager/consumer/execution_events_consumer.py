@@ -5,10 +5,11 @@ import json
 import logging
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from opentelemetry import trace
+from pymongo.errors import PyMongoError
 
 try:
     from petrosa_otel import (
@@ -32,13 +33,32 @@ except ImportError:
 import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import record_latency, record_received
+from data_manager.db.base_adapter import TemporalValueError
 from data_manager.models.execution_event import ExecutionEvent
+from data_manager.observability.thin_data_evidence import (
+    record_execution_event_validation_error,
+)
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
+from data_manager.utils.retry import is_permanent_data_error
 
 logger = logging.getLogger(__name__)
+
+# petrosa-data-manager#925: whole regime documents (~1 KB, ~1,400 per symbol) took ~13 s per symbol
+# on Atlas and timed out at 5 s. A fill stamp needs only the regime and its time fields
+# (slippage_report.regime_time), newest first: 500 documents cover about a day.
+_REGIME_PROJECTION = {
+    "_id": 0,
+    "regime": 1,
+    "computed_at": 1,
+    "metadata.computed_at": 1,
+    "timestamp": 1,
+}
+_REGIME_REFRESH_LIMIT = 500
 tracer = trace.get_tracer(__name__)
 
 EXECUTION_EVENTS_COLLECTION = "execution_events"
+_EXECUTION_EVENT_PRODUCER = "petrosa-tradeengine"
 
 _meter = get_meter(__name__)
 _METRIC_ATTRS = {"service": constants.OTEL_SERVICE_NAME, "consumer": "execution"}
@@ -67,26 +87,119 @@ execution_processing_time = _meter.create_histogram(
 # querying MongoDB through the /api/v1/trades API on every panel refresh.
 _FILL_EVENT_TYPES = ("filled", "partial_fill")
 
-execution_fills_total = _meter.create_counter(
-    "data_manager_execution_fills_total",
-    description="Total execution fill events persisted (filled / partial_fill)",
+_FILL_COUNTER_SPECS = (
+    (
+        "data_manager_execution_fills_total",
+        "Total execution fill events persisted (filled / partial_fill)",
+    ),
+    (
+        "data_manager_execution_fill_pnl_total",
+        "Cumulative realized PnL across persisted fills (quote currency)",
+    ),
+    (
+        "data_manager_execution_fill_fee_total",
+        "Cumulative trading fees across persisted fills",
+    ),
+    (
+        "data_manager_execution_fill_wins_total",
+        "Persisted fills with positive realized PnL (win)",
+    ),
+    (
+        "data_manager_execution_fill_losses_total",
+        "Persisted fills with negative realized PnL (loss)",
+    ),
 )
-execution_fill_pnl_total = _meter.create_counter(
-    "data_manager_execution_fill_pnl_total",
-    description="Cumulative realized PnL across persisted fills (quote currency)",
+
+
+def _create_fill_counters(meter: Any) -> tuple[Any, ...]:
+    return tuple(
+        meter.create_counter(name, description=description)
+        for name, description in _FILL_COUNTER_SPECS
+    )
+
+
+(
+    execution_fills_total,
+    execution_fill_pnl_total,
+    execution_fill_fee_total,
+    execution_fill_wins_total,
+    execution_fill_losses_total,
+) = _create_fill_counters(_meter)
+
+# #889: a labelled OTel counter only appears on its first increment, so between
+# a restart and the first fill there was no series at all and the
+# `data-manager-no-execution-fills` alert could not tell "no fills" from
+# "metric missing". Worse, `increase()` over a series first scraped at 1 reads
+# 0, hiding the first fill of every label set. Pre-initializing the bounded
+# label set at 0 fixes both.
+#
+# The label set is bounded on purpose: a fill's `symbol` and `side` are
+# clamped to configured values at emission, so neither can add a free-form
+# series. `symbol` is one of the configured `SUPPORTED_PAIRS` (or `other` for
+# a symbol outside that list) and `side` is one of `buy` / `sell` (or `other`).
+# The per-fill attributes also carry the constant `service` / `consumer`
+# labels. One unlabelled series is pre-created too, so
+# `data_manager_execution_fills_total` itself exists however the labelled
+# series are queried. Series per counter: `1 + 3 * (len(SUPPORTED_PAIRS) + 1)`
+# (28 with the default 8 pairs), i.e. 140 for the five counters. A
+# PetroSa2/petrosa_k8s series-allowlist entry should use these counts; keep
+# this in sync with README.md.
+_FILL_SIDES = ("buy", "sell")
+_OTHER_LABEL = "other"
+_FILL_COUNTERS = (
+    execution_fills_total,
+    execution_fill_pnl_total,
+    execution_fill_fee_total,
+    execution_fill_wins_total,
+    execution_fill_losses_total,
 )
-execution_fill_fee_total = _meter.create_counter(
-    "data_manager_execution_fill_fee_total",
-    description="Cumulative trading fees across persisted fills",
-)
-execution_fill_wins_total = _meter.create_counter(
-    "data_manager_execution_fill_wins_total",
-    description="Persisted fills with positive realized PnL (win)",
-)
-execution_fill_losses_total = _meter.create_counter(
-    "data_manager_execution_fill_losses_total",
-    description="Persisted fills with negative realized PnL (loss)",
-)
+
+
+def _supported_symbols() -> list[str]:
+    return list(
+        dict.fromkeys(
+            pair.strip() for pair in constants.SUPPORTED_PAIRS if pair.strip()
+        )
+    )
+
+
+def _bounded_symbol(symbol: Any) -> str:
+    return (
+        symbol
+        if isinstance(symbol, str) and symbol in _supported_symbols()
+        else _OTHER_LABEL
+    )
+
+
+def _bounded_side(side: Any) -> str:
+    bounded = side.strip().lower() if isinstance(side, str) else ""
+    return bounded if bounded in _FILL_SIDES else _OTHER_LABEL
+
+
+def _fill_label_sets() -> list[dict[str, str]]:
+    """The bounded fill-counter label sets: the unlabelled series first."""
+    symbols = [*_supported_symbols(), _OTHER_LABEL]
+    sides = (*_FILL_SIDES, _OTHER_LABEL)
+    label_sets: list[dict[str, str]] = [{}]
+    for symbol in symbols:
+        for side in sides:
+            label_sets.append({**_METRIC_ATTRS, "symbol": symbol, "side": side})
+    return label_sets
+
+
+def preinitialize_fill_counters(counters: Any = _FILL_COUNTERS) -> int:
+    """Create every bounded fill-counter series at 0 (#889).
+
+    Returns the number of label sets applied to each counter.
+    """
+    label_sets = _fill_label_sets()
+    for counter in counters:
+        for attrs in label_sets:
+            counter.add(0, attrs)
+    return len(label_sets)
+
+
+preinitialize_fill_counters()
 
 
 def _emit_fill_business_metrics(event: "ExecutionEvent") -> None:
@@ -99,11 +212,11 @@ def _emit_fill_business_metrics(event: "ExecutionEvent") -> None:
     if event.event_type not in _FILL_EVENT_TYPES:
         return
 
-    attrs = {**_METRIC_ATTRS}
-    if event.symbol:
-        attrs["symbol"] = event.symbol
-    if event.side:
-        attrs["side"] = event.side
+    attrs = {
+        **_METRIC_ATTRS,
+        "symbol": _bounded_symbol(event.symbol),
+        "side": _bounded_side(event.side),
+    }
 
     execution_fills_total.add(1, attrs)
 
@@ -158,9 +271,15 @@ class ExecutionEventsConsumer:
         # metrics so redelivery does not double-count PnL/fees.
         self._last_persist_was_insert = False
         self._mysql_persist_tasks: set[asyncio.Task[Any]] = set()
+        self._regime_cache: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
+        self._regime_refresh_task: asyncio.Task[Any] | None = None
 
     async def start(self) -> bool:
         try:
+            # #889: instruments created at import are proxies when the meter
+            # provider is configured later, so the zero-valued series are
+            # registered here again, on the real meter, before any fill.
+            preinitialize_fill_counters()
             logger.info(
                 "Starting execution events consumer", extra={"subject": self.subject}
             )
@@ -183,6 +302,7 @@ class ExecutionEventsConsumer:
                 return False
 
             self.running = True
+            self._regime_refresh_task = asyncio.create_task(self._refresh_regimes())
             workers = min(constants.MAX_CONCURRENT_TASKS, 5)
             for i in range(workers):
                 self._processing_tasks.append(asyncio.create_task(self._worker(i)))
@@ -201,6 +321,11 @@ class ExecutionEventsConsumer:
     async def stop(self) -> None:
         logger.info("Stopping execution events consumer")
         self.running = False
+
+        if self._regime_refresh_task:
+            self._regime_refresh_task.cancel()
+            await asyncio.gather(self._regime_refresh_task, return_exceptions=True)
+            self._regime_refresh_task = None
 
         if self._processing_tasks:
             for task in self._processing_tasks:
@@ -241,8 +366,10 @@ class ExecutionEventsConsumer:
             )
 
     async def _on_message(self, msg: Any) -> None:
+        subject = getattr(msg, "subject", self.subject)
+        receipt = record_received(msg, subject)
         try:
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
             logger.warning("Execution events queue full; dropping message")
             execution_messages_failed.add(
@@ -254,11 +381,12 @@ class ExecutionEventsConsumer:
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    async with asyncio.timeout(1.0):
+                        msg, receipt = await self._message_queue.get()
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(
                         f"Error in execution events worker {worker_id}: {e}",
@@ -271,17 +399,24 @@ class ExecutionEventsConsumer:
             pass
         logger.info(f"Execution events worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
-        # Use time.monotonic() instead of time.monotonic() — the
-        # latter is deprecated in modern asyncio and silently fragile under
-        # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
+        try:
+            await self._handle_message(msg, subject, start_time)
+        finally:
+            record_latency(start_time, subject)
 
+    async def _handle_message(self, msg: Any, subject: str, start_time: float) -> None:
         try:
             data = json.loads(msg.data.decode())
         except (json.JSONDecodeError, AttributeError) as e:
             logger.error(f"Failed to decode execution event message: {e}")
+            record_execution_event_validation_error(
+                producer=_EXECUTION_EVENT_PRODUCER,
+                subject=subject,
+                validation_field="json",
+            )
             execution_messages_failed.add(
                 1, {**_METRIC_ATTRS, "error_type": "json_decode"}
             )
@@ -297,12 +432,29 @@ class ExecutionEventsConsumer:
         ) as span:
             span.set_attribute("messaging.destination", subject)
 
-            event = ExecutionEvent.from_nats_message(data, subject=subject)
+            payload_is_object = isinstance(data, dict)
+            event = ExecutionEvent.from_nats_message(
+                data if payload_is_object else {}, subject=subject
+            )
             if event is None:
+                validation_field = (
+                    "payload"
+                    if not payload_is_object
+                    else ExecutionEvent.validation_error_field(data) or "timestamp"
+                )
                 span.set_attribute("message.invalid", True)
+                record_execution_event_validation_error(
+                    producer=_EXECUTION_EVENT_PRODUCER,
+                    subject=subject,
+                    validation_field=validation_field,
+                )
                 logger.warning(
                     "invalid_execution_event_received",
-                    extra={"subject": subject, "raw_data": data},
+                    extra={
+                        "producer": _EXECUTION_EVENT_PRODUCER,
+                        "subject": subject,
+                        "validation_field": validation_field,
+                    },
                 )
                 execution_messages_failed.add(
                     1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
@@ -364,7 +516,7 @@ class ExecutionEventsConsumer:
                 span.set_attribute("persistence.skipped", True)
 
             execution_processing_time.record(
-                time.monotonic() - start_time, _METRIC_ATTRS
+                time.perf_counter() - start_time, _METRIC_ATTRS
             )
 
     async def _persist(self, event: ExecutionEvent) -> bool:
@@ -378,7 +530,27 @@ class ExecutionEventsConsumer:
             return False
         try:
             doc = event.model_dump(exclude_none=True)
-            doc["_id"] = f"{event.order_id}:{event.event_type}"
+            if event.event_type in _FILL_EVENT_TYPES and event.symbol:
+                try:
+                    regime = await self._regime_at_fill(
+                        event.symbol, event.fill_time or event.timestamp
+                    )
+                    if regime and regime != "no_regime":
+                        event.payload.setdefault("regime_at_fill", regime)
+                        doc = event.model_dump(exclude_none=True)
+                except Exception:
+                    logger.warning("Could not stamp regime on fill", exc_info=True)
+            event_key = event.order_id or event.payload.get("idempotency_key")
+            if not event_key:
+                event_key = ":".join(
+                    (
+                        event.strategy_id,
+                        event.event_type,
+                        event.timestamp.isoformat(),
+                        event.reason or "",
+                    )
+                )
+            doc["_id"] = f"{event_key}:{event.event_type}"
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError
@@ -387,7 +559,7 @@ class ExecutionEventsConsumer:
             try:
                 await adapter.db[EXECUTION_EVENTS_COLLECTION].insert_one(doc)
                 self._last_persist_was_insert = True
-                self._schedule_mysql_persist(event)
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
                 self._last_persist_was_insert = False
@@ -395,7 +567,7 @@ class ExecutionEventsConsumer:
                     "execution_event_already_persisted",
                     extra={"order_id": event.order_id, "event_type": event.event_type},
                 )
-                self._schedule_mysql_persist(event)
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
         except Exception as e:
             logger.error(
@@ -404,37 +576,72 @@ class ExecutionEventsConsumer:
             )
             return False
 
-    def _schedule_mysql_persist(self, event: ExecutionEvent) -> None:
+    async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
+        """Stamp the regime without querying Mongo for every fill."""
+        cached = self._regime_cache.get(symbol)
+        if cached is None:
+            return None
+        from data_manager.services.slippage_report import RegimeTimeline, _when
+
+        timestamp = _when(when) or datetime.now(UTC)
+        return RegimeTimeline(cached[1]).at(timestamp)
+
+    async def _refresh_regimes(self) -> None:
+        """Refresh all regime timelines away from the fill consumer path."""
+        while self.running:
+            adapter = getattr(self.db_manager, "mongodb_adapter", None)
+            if adapter is not None and getattr(adapter, "db", None) is not None:
+                now = datetime.now(UTC)
+                for symbol in constants.SUPPORTED_PAIRS:
+                    try:
+                        docs = await (
+                            adapter.db[f"analytics_{symbol.strip()}_regime"]
+                            .find({}, _REGIME_PROJECTION)
+                            .sort([("_id", -1)])
+                            .limit(_REGIME_REFRESH_LIMIT)
+                            .to_list(length=_REGIME_REFRESH_LIMIT)
+                        )
+                        self._regime_cache[symbol.strip()] = (now, docs)
+                    except Exception as exc:
+                        # The symbol keeps its last good timeline. An Atlas error is one line;
+                        # anything else keeps its traceback (review of #927).
+                        logger.warning(
+                            "Could not refresh regime cache for %s: %s: %s",
+                            symbol,
+                            type(exc).__name__,
+                            exc,
+                            exc_info=None if isinstance(exc, PyMongoError) else True,
+                        )
+            await asyncio.sleep(900)
+
+    def _schedule_mysql_persist(
+        self, event: ExecutionEvent, event_key: str | None = None
+    ) -> None:
         if (
             os.environ.get(
                 "PETROSA_EXECUTION_EVENTS_MYSQL_PERSIST_ENABLED", "true"
             ).lower()
             == "true"
         ):
-            task = asyncio.create_task(self._dual_write_mysql(event))
+            task = asyncio.create_task(self._dual_write_mysql(event, event_key))
             self._mysql_persist_tasks.add(task)
             task.add_done_callback(self._mysql_persist_tasks.discard)
 
-    async def _dual_write_mysql(self, event: ExecutionEvent) -> None:
-        mysql_adapter = (
-            getattr(self.db_manager, "mysql_adapter", None) if self.db_manager else None
-        )
-        if mysql_adapter is None:
+    async def _dual_write_mysql(
+        self, event: ExecutionEvent, event_key: str | None = None
+    ) -> None:
+        """Copy one event to MySQL insert-only on `event_key` (the Mongo `_id`), then stamp it.
+
+        A failure leaves the document unstamped; `ExecutionEventsRecopy` retries it (#914).
+        """
+        if (
+            self.db_manager is None
+            or getattr(self.db_manager, "mysql_adapter", None) is None
+        ):
             return
+        key = event_key or f"{event.order_id}:{event.event_type}"
         try:
-            await asyncio.to_thread(
-                mysql_adapter.write, [event], EXECUTION_EVENTS_COLLECTION
-            )
-            adapter = (
-                getattr(self.db_manager, "mongodb_adapter", None)
-                if self.db_manager
-                else None
-            )
-            if adapter is not None and getattr(adapter, "db", None) is not None:
-                await adapter.db[EXECUTION_EVENTS_COLLECTION].update_one(
-                    {"_id": f"{event.order_id}:{event.event_type}"},
-                    {"$set": {"mysql_copied_at": datetime.now(UTC)}},
-                )
+            await copy_events_to_mysql(self.db_manager, [(key, event)])
         except Exception:
             metrics.MYSQL_PERSIST_FAILURES.labels(
                 collection=EXECUTION_EVENTS_COLLECTION
@@ -444,4 +651,251 @@ class ExecutionEventsConsumer:
                 event.order_id,
                 event.event_type,
                 exc_info=True,
+            )
+
+
+class _KeyedExecutionEvent(ExecutionEvent):
+    """An event carrying the Mongo `_id`, so MySQL `event_key` equals it."""
+
+    event_key: str
+
+
+class MySqlRejectedRows(RuntimeError):
+    """MySQL answered and rejected rows (as opposed to being unreachable)."""
+
+
+def is_permanent_row_error(exc: BaseException) -> bool:
+    """True only for an error caused by the row's own data (rejected, bad value, data error).
+
+    Everything else is transient or unknown (OperationalError, timeouts, lost connection, deadlock,
+    lock wait, too many connections, open circuit breaker) and must never mark a row poison. The
+    MySQL adapter wraps driver errors in DatabaseError `from` the original, so the cause chain is read.
+    """
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, MySqlRejectedRows | TemporalValueError):
+            return True
+        cause = cause.__cause__
+    return is_permanent_data_error(exc)
+
+
+async def copy_events_to_mysql(
+    db_manager: Any,
+    keyed_events: list[tuple[str, ExecutionEvent]],
+    recopy: bool = False,
+) -> int:
+    """Insert-only MySQL write on `event_key`, then stamp `mysql_copied_at` in Mongo.
+
+    An existing MySQL row is never changed. The stamp is set only after the MySQL write
+    returns without failures; it is kept if already present, so two pods can run this.
+    Raises when MySQL fails: nothing is stamped then. `recopy=True` (the re-copy job only) keeps
+    row-data errors out of the shared MySQL circuit breaker, which the live writers also use.
+    """
+    rows = [
+        _KeyedExecutionEvent(**event.model_dump(), event_key=key)
+        for key, event in keyed_events
+    ]
+    result = await asyncio.to_thread(
+        db_manager.mysql_adapter.write,
+        rows,
+        EXECUTION_EVENTS_COLLECTION,
+        insert_only=True,
+        natural_key="event_key",
+        **({"data_errors_spare_breaker": True} if recopy else {}),
+    )
+    if getattr(result, "failed", 0):
+        raise MySqlRejectedRows(f"MySQL write failed for {result.failed} rows")
+    adapter = getattr(db_manager, "mongodb_adapter", None)
+    if adapter is not None and getattr(adapter, "db", None) is not None:
+        await adapter.db[EXECUTION_EVENTS_COLLECTION].update_many(
+            {
+                "_id": {"$in": [key for key, _ in keyed_events]},
+                "mysql_copied_at": {"$exists": False},
+            },
+            {"$set": {"mysql_copied_at": datetime.now(UTC)}},
+        )
+    return len(rows)
+
+
+#: Labelled fallbacks, overridable by environment (#914).
+RECOPY_INTERVAL_SECONDS = float(
+    os.getenv("EXECUTION_EVENTS_RECOPY_INTERVAL_SECONDS", "300")
+)
+RECOPY_BATCH = int(os.getenv("EXECUTION_EVENTS_RECOPY_BATCH", "200"))
+RECOPY_GRACE_SECONDS = float(os.getenv("EXECUTION_EVENTS_RECOPY_GRACE_SECONDS", "300"))
+_RECOPY_MAX_TIME_MS = 10_000
+#: A full batch means a backlog: the next run starts after this pause instead of the interval.
+RECOPY_BACKLOG_PAUSE_SECONDS = float(
+    os.getenv("EXECUTION_EVENTS_RECOPY_BACKLOG_PAUSE_SECONDS", "5")
+)
+#: Covers the unstamped scan. A partial index cannot (Mongo allows only `$exists: true` in a partial filter),
+#: so a missing `mysql_copied_at` is the index's null key and the read is [null] x [received_at < cutoff].
+RECOPY_INDEX_NAME = "mysql_copied_at_received_at"
+RECOPY_INDEX_KEYS = [("mysql_copied_at", 1), ("received_at", 1)]
+
+
+async def ensure_recopy_index(db_manager: Any) -> None:
+    """Create the re-copy scan index on its own. A failure is an ERROR naming it and never raises."""
+    try:
+        collection = db_manager.mongodb_adapter.db[EXECUTION_EVENTS_COLLECTION]
+        await collection.create_index(
+            RECOPY_INDEX_KEYS, name=RECOPY_INDEX_NAME, background=True
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to ensure index %s on %s: %s: %s",
+            RECOPY_INDEX_NAME,
+            EXECUTION_EVENTS_COLLECTION,
+            type(exc).__name__,
+            exc,
+        )
+
+
+class ExecutionEventsRecopy:
+    """Leader-only: copies Mongo `execution_events` without `mysql_copied_at` to MySQL (#914).
+
+    MySQL is the permanent lake: rows are only inserted, never updated or deleted. A run reads at
+    most `RECOPY_BATCH` documents older than the grace period (so the live dual-write is not raced),
+    oldest `received_at` first, through the `RECOPY_INDEX_NAME` index, with no lower age limit.
+    A document MySQL permanently rejects (a data error on that row) is logged once at ERROR, counted, and
+    passed by a keyset cursor, however many there are; the Mongo document is not changed. A transient
+    MySQL error aborts the run without marking any row.
+    shortcut: the cursor is in memory, so a restart retries each poison row once; move to a Mongo
+    failure mark if poison rows become common.
+    """
+
+    def __init__(self, db_manager: Any, leader_election: Any = None) -> None:
+        self.db_manager = db_manager
+        self.leader_election = leader_election
+        self.running = False
+        # Keyset cursor: every row with received_at below it is copied or poison; `_cursor_ids` are the
+        # poison rows at exactly that time. Lost on restart, so a poison row is retried once then.
+        self._cursor: datetime | None = None
+        self._cursor_ids: set[str] = set()
+        self._pending_poison: list[tuple[str, Any, str, Exception]] = []
+        self._received_at: dict[str, Any] = {}
+        self._last_read = 0
+
+    def _is_leader(self) -> bool:
+        if not self.leader_election:
+            return True
+        return bool(getattr(self.leader_election, "is_leader", False))
+
+    def _poison(self, key: str, reason: str, exc: Exception) -> None:
+        # Left unstamped; the cursor moves past it when the run ends, so it is logged once.
+        self._pending_poison.append((key, self._received_at.get(key), reason, exc))
+
+    def _commit_poison(self) -> None:
+        """Move the keyset cursor past the poison rows found in order, log each once, count it."""
+        pending, self._pending_poison = self._pending_poison, []
+        for key, received_at, reason, exc in pending:
+            if received_at is not None:
+                if self._cursor is None or received_at > self._cursor:
+                    self._cursor, self._cursor_ids = received_at, set()
+                if received_at == self._cursor:
+                    self._cursor_ids.add(key)
+            metrics.EXECUTION_EVENTS_RECOPY_SKIPPED.labels(reason=reason).inc()
+            logger.error(
+                "execution_events recopy skipped %s (%s): %s: %s",
+                key,
+                reason,
+                type(exc).__name__,
+                exc,
+            )
+
+    async def _copy(self, keyed: list[tuple[str, ExecutionEvent]]) -> int:
+        """Copy a batch; on a permanent data error copy row by row to find the rows MySQL rejects.
+
+        A transient error (connection lost, timeout, deadlock, ...) aborts the run at once: no row is
+        marked poison and nothing past the failure is stamped. Only a permanent error on one row
+        (see `is_permanent_row_error`) makes it poison.
+        """
+        try:
+            return await copy_events_to_mysql(self.db_manager, keyed, recopy=True)
+        except Exception as batch_exc:
+            if not is_permanent_row_error(batch_exc):
+                raise
+            copied = 0
+            for item in keyed:
+                try:
+                    copied += await copy_events_to_mysql(
+                        self.db_manager, [item], recopy=True
+                    )
+                except Exception as row_exc:
+                    if not is_permanent_row_error(row_exc):
+                        self._commit_poison()
+                        raise
+                    self._poison(item[0], "mysql_rejected", row_exc)
+            return copied
+
+    async def run_once(self, now: datetime | None = None) -> int:
+        mongodb = self.db_manager.mongodb_adapter
+        if (
+            self.db_manager.mysql_adapter is None
+            or getattr(mongodb, "db", None) is None
+        ):
+            return 0
+        cutoff = (now or datetime.now(UTC)) - timedelta(seconds=RECOPY_GRACE_SECONDS)
+        received_at: dict[str, Any] = {"$lt": cutoff}
+        query: dict[str, Any] = {
+            "mysql_copied_at": {"$exists": False},
+            "received_at": received_at,
+        }
+        if self._cursor is not None:
+            received_at["$gte"] = self._cursor
+            if self._cursor_ids:
+                query["_id"] = {"$nin": list(self._cursor_ids)}
+        documents = await (
+            mongodb.db[EXECUTION_EVENTS_COLLECTION]
+            .find(query, max_time_ms=_RECOPY_MAX_TIME_MS)
+            .sort("received_at", 1)
+            .batch_size(RECOPY_BATCH)
+            .limit(RECOPY_BATCH)
+            .to_list(length=RECOPY_BATCH)
+        )
+        self._last_read = len(documents)
+        self._received_at = {str(d["_id"]): d.get("received_at") for d in documents}
+        keyed: list[tuple[str, ExecutionEvent]] = []
+        invalid: list[tuple[str, Exception]] = []
+        for document in documents:
+            key = str(document["_id"])
+            try:
+                fields = {
+                    k: v
+                    for k, v in document.items()
+                    if k in ExecutionEvent.model_fields
+                }
+                keyed.append((key, ExecutionEvent(**fields)))
+            except Exception as exc:
+                invalid.append((key, exc))
+        copied = await self._copy(keyed) if keyed else 0
+        for key, exc in invalid:
+            self._poison(key, "invalid_document", exc)
+        self._commit_poison()
+        return copied
+
+    async def start(self) -> None:
+        self.running = True
+        await ensure_recopy_index(self.db_manager)
+        while self.running:
+            if self._is_leader():
+                try:
+                    await self.run_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    metrics.MYSQL_PERSIST_FAILURES.labels(
+                        collection=EXECUTION_EVENTS_COLLECTION
+                    ).inc()
+                    logger.error(
+                        "execution_events recopy failed: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+            await asyncio.sleep(
+                RECOPY_BACKLOG_PAUSE_SECONDS
+                if self._last_read >= RECOPY_BATCH
+                else RECOPY_INTERVAL_SECONDS
             )
