@@ -145,3 +145,10 @@ def test_every_live_collection_measured_2026_11_05_has_a_ttl_policy():
         "position_contributions",
     }
     assert all(ttl_policy_for_collection(c) is not None for c in tradeengine_written)
+
+
+def test_daily_pnl_duplicates_backup_has_a_90_day_ttl_989():
+    policy = ttl_policy_for_collection("daily_pnl_duplicates_backup")
+    assert policy is not None
+    assert policy.field == "_ttl_inserted_at"
+    assert policy.seconds == 90 * 86400

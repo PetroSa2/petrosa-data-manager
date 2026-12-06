@@ -946,6 +946,34 @@ class TestEnsureIndexes:
             await adapter.ensure_ttl_coverage()
 
     @pytest.mark.asyncio
+    async def test_ttl_coverage_skips_unregistered_collection_and_heals_rest_989(
+        self, adapter, caplog
+    ):
+        coll = MagicMock()
+        coll.index_information = AsyncMock(
+            return_value={
+                "application_ttl": {
+                    "key": {"_ttl_expires_at": 1},
+                    "expireAfterSeconds": 30 * 86400,
+                    "partialFilterExpression": {"_ttl_expires_at": {"$exists": True}},
+                }
+            }
+        )
+        database = MagicMock()
+        database.list_collection_names = AsyncMock(
+            return_value=["no_such_registered_collection_989", "positions"]
+        )
+        database.__getitem__ = MagicMock(return_value=coll)
+        adapter.client.list_database_names = AsyncMock(return_value=["petrosa"])
+        adapter.client.__getitem__ = MagicMock(return_value=database)
+        adapter.ensure_indexes = AsyncMock()
+
+        await adapter.ensure_ttl_coverage()
+
+        adapter.ensure_indexes.assert_awaited_once_with("positions", database=database)
+        assert "no_such_registered_collection_989 has no registered TTL" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_ttl_coverage_checks_application_databases_only(self, adapter):
         coll = MagicMock()
         coll.index_information = AsyncMock(

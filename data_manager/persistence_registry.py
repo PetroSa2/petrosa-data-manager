@@ -108,6 +108,10 @@ REGISTRY: dict[str, PersistenceSpec] = {
     ),
     "leader_election": transient_only(reason="coordination lease; safe to recreate"),
     "distributed_locks": transient_only(reason="coordination lock; safe to recreate"),
+    "daily_pnl_duplicates_backup": operational(
+        reason="audit copy of daily_pnl rows removed by the startup duplicate merge (#984); "
+        "expires 90 days after the copy is written"
+    ),
     "strategy_positions": operational(
         reason="live per-strategy position state written by tradeengine through the "
         "data-manager API; state, so its TTL never trips"
@@ -400,6 +404,9 @@ def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
             30 * 86400,
             {"_ttl_expires_at": {"$exists": True}},
         )
+    if collection == "daily_pnl_duplicates_backup":
+        # 90 days: long enough to audit a removed daily_pnl value, short enough to stay temporary.
+        return TTLPolicy("_ttl_inserted_at", 90 * 86400)
     if collection in {"signals", "pnl_events"}:
         return TTLPolicy("_ttl_inserted_at", 30 * 86400)
     if collection == "funding_rates":

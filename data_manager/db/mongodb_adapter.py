@@ -836,7 +836,12 @@ class MongoDBAdapter(BaseAdapter):
                         keep.get("daily_pnl"),
                         extra.get("daily_pnl"),
                     )
-                await backup.replace_one({"_id": extra["_id"]}, extra, upsert=True)
+                # The copy carries its own TTL stamp (the daily_pnl row has none).
+                await backup.replace_one(
+                    {"_id": extra["_id"]},
+                    {**extra, "_ttl_inserted_at": datetime.now(UTC)},
+                    upsert=True,
+                )
                 await coll.delete_one({"_id": extra["_id"]})
                 removed += 1
         return removed
@@ -1386,10 +1391,13 @@ class MongoDBAdapter(BaseAdapter):
             for collection in await database.list_collection_names():
                 policy = ttl_policy_for_collection(collection)
                 if policy is None:
-                    raise DatabaseError(
-                        f"MongoDB collection {database_name}.{collection} "
-                        "has no registered TTL policy"
+                    # One unregistered collection must not stop the heal of the rest (#989).
+                    logger.error(
+                        "MongoDB collection %s.%s has no registered TTL policy; skipped",
+                        database_name,
+                        collection,
                     )
+                    continue
                 await self.ensure_indexes(collection, database=database)
                 index_information = await database[collection].index_information()
                 if not any(
