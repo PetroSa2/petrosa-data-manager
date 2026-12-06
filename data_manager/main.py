@@ -371,6 +371,8 @@ class DataManagerApp:
         while not self._shutdown_event.is_set():
             try:
                 # A little jitter so pods that hit the same Atlas blip don't retry in step.
+                # event-wait: wait_for can swallow a cancel that lands as the event is set;
+                # safe because the return below ends the loop when the event wins.
                 await asyncio.wait_for(
                     self._shutdown_event.wait(),
                     timeout=delay * (1 + random.uniform(0, 0.1)),

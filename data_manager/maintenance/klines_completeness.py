@@ -113,6 +113,8 @@ async def completeness_loop(
                         )
             MYSQL_KLINES_COMPLETENESS_LAST_RUN.set(end.timestamp())
         try:
+            # event-wait: wait_for can swallow a cancel that lands as the event is set;
+            # safe because the loop guard re-checks the event. Keep that guard.
             await asyncio.wait_for(stop_event.wait(), timeout=delay)
         except TimeoutError:
             continue

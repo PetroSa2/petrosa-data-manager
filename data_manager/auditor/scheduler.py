@@ -154,6 +154,9 @@ class AuditScheduler:
                 )
                 audit_leader_status.set(0)
                 try:
+                    # event-wait: wait_for can swallow a cancel that lands as the event is set;
+                    # safe because stop() clears self.running before it sets the event,
+                    # and the loop guard reads it. Keep that order.
                     await asyncio.wait_for(
                         self._stop_event.wait(),
                         timeout=self.leader_election.heartbeat_interval,
@@ -209,6 +212,9 @@ class AuditScheduler:
                 audit_leader_status.set(0)
                 while self.running and not self.leader_election.is_leader:
                     try:
+                        # event-wait: wait_for can swallow a cancel that lands as the event is set;
+                        # safe because stop() clears self.running before it sets the event,
+                        # and the loop guard reads it. Keep that order.
                         await asyncio.wait_for(
                             self._stop_event.wait(),
                             timeout=self.leader_election.heartbeat_interval,

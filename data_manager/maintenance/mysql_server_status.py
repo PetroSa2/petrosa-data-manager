@@ -115,6 +115,8 @@ async def mysql_server_status_loop(
         if adapter is not None:
             await asyncio.to_thread(collect_mysql_server_status, adapter)
         try:
+            # event-wait: wait_for can swallow a cancel that lands as the event is set;
+            # safe because the loop guard re-checks the event. Keep that guard.
             await asyncio.wait_for(
                 stop_event.wait(), timeout=COLLECTION_INTERVAL_SECONDS
             )
