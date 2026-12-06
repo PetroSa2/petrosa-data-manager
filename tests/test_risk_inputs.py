@@ -231,7 +231,9 @@ def test_equity_curve_sigma_peak_and_transfer_adjustment():
         w *= 1.01 if i % 2 == 0 else 0.99
         balances.append(w)
     now = datetime(2026, 8, 1, tzinfo=UTC) + timedelta(days=n + 1)
-    curve = ri.equity_curve(_wallet_rows(balances), window_days=60, now=now)
+    curve = ri.equity_curve(
+        _wallet_rows(balances), window_days=60, now=now, peak_window=365
+    )
     assert curve["n_returns"] == n
     assert curve["sufficient"] is True
     expected = ri.sample_std([0.01 if i % 2 == 0 else -0.01 for i in range(n)])
@@ -253,6 +255,85 @@ def test_equity_curve_sigma_peak_and_transfer_adjustment():
     assert (
         without["sigma_daily"] > 2 * expected
     )  # unadjusted, the deposit looks like a +50% day
+
+
+def _curve_31(**kw):
+    """31 daily closes: the maximum (2000) on day 10, 20 days before the last day, then a slide."""
+    balances = [1000.0 + i for i in range(31)]
+    balances[10] = 2000.0
+    for i in range(11, 31):
+        balances[i] = 1500.0 - i  # last 7 closes (days 24..30): 1476 .. 1470
+    now = datetime(2026, 8, 1, tzinfo=UTC) + timedelta(days=31)
+    return balances, ri.equity_curve(
+        _wallet_rows(balances), window_days=60, now=now, **kw
+    )
+
+
+def test_peak_is_the_maximum_of_the_last_seven_closes_by_default(monkeypatch):
+    monkeypatch.delenv(ri.PEAK_WINDOW_ENV, raising=False)
+    balances, curve = _curve_31()
+    assert curve["peak"] == max(balances[-7:]) == 1476.0
+    assert curve["peak_window_days"] == 7
+    assert curve["peak_at"].startswith("2026-08-25")
+
+
+def test_peak_window_edge_is_exactly_n_days():
+    balances, curve = _curve_31(
+        peak_window=21
+    )  # days 10..30: the 2000 close is the oldest in
+    assert curve["peak"] == 2000.0
+    _, curve = _curve_31(peak_window=20)  # days 11..30: the 2000 close is one day out
+    assert curve["peak"] == max(balances[11:]) == 1489.0
+
+
+def test_peak_with_window_30_gives_the_old_maximum():
+    _, curve = _curve_31(peak_window=30)
+    assert curve["peak"] == 2000.0
+    assert curve["peak_window_days"] == 30
+
+
+def test_peak_with_fewer_days_than_n_uses_all_days():
+    rows = _wallet_rows([1000.0, 1100.0, 1050.0])
+    curve = ri.equity_curve(rows, window_days=30, now=NOW, peak_window=7)
+    assert curve["peak"] == 1100.0
+
+
+def test_peak_window_counts_calendar_days_a_missing_day_is_not_replaced():
+    rows = _wallet_rows([1000.0, 3000.0, 1100.0, 1200.0, 1300.0])
+    del rows[
+        2
+    ]  # day 2 missing: window of 3 days ending day 4 is days 2..4, so 3000 (day 1) is out
+    curve = ri.equity_curve(rows, window_days=30, now=NOW, peak_window=3)
+    assert curve["peak"] == 1300.0
+    wide = ri.equity_curve(rows, window_days=30, now=NOW, peak_window=4)
+    assert wide["peak"] == 3000.0  # days 1..4 reach back to the 3000 close
+
+
+def test_rebase_still_applies_inside_the_window():
+    balances, _ = _curve_31()
+    rebase = {"peak": "1490", "peak_at": "2026-08-25T12:00:00+00:00"}
+    now = datetime(2026, 8, 1, tzinfo=UTC) + timedelta(days=31)
+    curve = ri.equity_curve(
+        _wallet_rows(balances), window_days=60, now=now, rebase=rebase, peak_window=7
+    )
+    assert curve["peak"] == 1490.0  # higher than every windowed close after peak_at
+    assert curve["peak_rebase"]["peak"] == 1490.0
+
+
+@pytest.mark.parametrize("raw", ["0", "366", "-3", "abc", "7.5"])
+def test_invalid_peak_window_falls_back_to_7_with_a_warning(monkeypatch, caplog, raw):
+    monkeypatch.setenv(ri.PEAK_WINDOW_ENV, raw)
+    with caplog.at_level("WARNING"):
+        assert ri.peak_window_days() == 7
+    assert ri.PEAK_WINDOW_ENV in caplog.text
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [("1", 1), ("30", 30), ("365", 365), (" 14 ", 14)]
+)
+def test_valid_peak_window_is_read_from_the_environment(monkeypatch, raw, expected):
+    monkeypatch.setenv(ri.PEAK_WINDOW_ENV, raw)
+    assert ri.peak_window_days() == expected
 
 
 def test_equity_curve_with_gaps_and_few_days_is_insufficient():
@@ -324,6 +405,7 @@ def test_endpoint_returns_every_requested_symbol_with_flags(client):
     # the shape tradeengine's equity-peak tracker reads: equity.peak and equity.peak_at
     assert body["equity"]["peak"] == 1010.0
     assert body["equity"]["peak_at"] is not None
+    assert body["equity"]["peak_window_days"] == 7
     assert body["equity"]["stored_peak"]["peak"] == 1234.5
     assert body["equity"]["sufficient"] is False  # three days of snapshots
     assert body["symbols_unavailable"] == []

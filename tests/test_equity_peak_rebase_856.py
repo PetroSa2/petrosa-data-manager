@@ -43,6 +43,12 @@ BALANCES = [10080, 10084, 10083, 10083, 10190, 10181, 10060, 9991, 9994, 9998] +
 REBASE_AT = "2026-10-20T19:50:00+00:00"  # between the closes of 10-19 and 10-20
 
 
+@pytest.fixture(autouse=True)
+def _whole_history_peak(monkeypatch):
+    """These cases predate the rolling peak (#946): keep them on the whole curve."""
+    monkeypatch.setenv(ri.PEAK_WINDOW_ENV, "365")
+
+
 def _rebase(peak: float = 9950.0, at: str = REBASE_AT) -> dict:
     return {"adjustment_id": "adj-1", "peak": str(peak), "peak_at": at}
 
