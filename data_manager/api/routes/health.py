@@ -21,6 +21,7 @@ from pydantic import BaseModel
 import constants
 import data_manager.api.app as api_module
 from data_manager.db.repositories import HealthRepository
+from data_manager.utils.event_loop_monitor import event_loop_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,20 @@ logger = logging.getLogger(__name__)
 # within _READINESS_CACHE_SECONDS reuse it, so they never pile up pings.
 _READINESS_CACHE_SECONDS = 5.0
 _readiness_cache: tuple[float, bool, dict] | None = None
+_readiness_lock = asyncio.Lock()
 
 router = APIRouter()
+
+
+def readiness_snapshot() -> dict[str, str]:
+    """Return the latest readiness state without performing a probe."""
+    if _readiness_cache is None:
+        return {"mongodb": "unknown", "mysql": "unknown"}
+    components = _readiness_cache[2]
+    return {
+        "mongodb": str(components.get("mongodb", "unknown")),
+        "mysql": str(components.get("mysql", "unknown")),
+    }
 
 
 def _get_health_repo() -> "HealthRepository | None":
@@ -96,29 +109,70 @@ async def readiness() -> ReadinessStatus | JSONResponse:
     if _readiness_cache and now - _readiness_cache[0] < _READINESS_CACHE_SECONDS:
         ready, components = _readiness_cache[1], _readiness_cache[2]
     else:
-        components = {
-            "nats": "healthy",
-            "auditor": "healthy",
-            "analytics": "healthy",
-        }
-        manager = api_module.db_manager
-        mongo = getattr(manager, "mongodb_adapter", None) if manager else None
-        mysql = getattr(manager, "mysql_adapter", None) if manager else None
-        components["mysql"] = (
-            "healthy" if mysql is not None and mysql.is_connected() else "unavailable"
-        )
-        components["mongodb"] = "unavailable"
-        ready = False
-        if mongo and getattr(mongo, "db", None) is not None:
-            try:
-                await asyncio.wait_for(
-                    mongo.db.command("ping"), constants.READINESS_MONGO_TIMEOUT_SECONDS
+        async with _readiness_lock:
+            now = time.monotonic()
+            if (
+                _readiness_cache
+                and now - _readiness_cache[0] < _READINESS_CACHE_SECONDS
+            ):
+                ready, components = _readiness_cache[1], _readiness_cache[2]
+            else:
+                components = {
+                    "nats": "healthy",
+                    "auditor": "healthy",
+                    "analytics": "healthy",
+                }
+                manager = api_module.db_manager
+                mongo = getattr(manager, "mongodb_adapter", None) if manager else None
+                mysql = getattr(manager, "mysql_adapter", None) if manager else None
+                mysql_connected = False
+                mysql_started = time.monotonic()
+                if mysql is not None:
+                    try:
+                        mysql_connected = await asyncio.wait_for(
+                            asyncio.to_thread(mysql.is_connected),
+                            constants.READINESS_MYSQL_TIMEOUT_SECONDS,
+                        )
+                    except TimeoutError:
+                        logger.warning(
+                            "MySQL readiness status timed out after %.3fs",
+                            constants.READINESS_MYSQL_TIMEOUT_SECONDS,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "MySQL readiness status check failed", exc_info=True
+                        )
+                components["mysql"] = "healthy" if mysql_connected else "unavailable"
+                components["mongodb"] = "unavailable"
+                ready = False
+                mongo_started = time.monotonic()
+                readiness_db = (
+                    getattr(mongo, "readiness_db", None) if mongo is not None else None
                 )
-                components["mongodb"] = "healthy"
-                ready = True
-            except Exception:
-                logger.warning("MongoDB readiness ping failed", exc_info=True)
-        _readiness_cache = (now, ready, components)
+                if readiness_db is None and mongo is not None:
+                    readiness_db = getattr(mongo, "db", None)
+                if readiness_db is not None:
+                    try:
+                        await asyncio.wait_for(
+                            readiness_db.command("ping"),
+                            constants.READINESS_MONGO_TIMEOUT_SECONDS,
+                        )
+                        components["mongodb"] = "healthy"
+                        ready = True
+                    except Exception:
+                        logger.warning("MongoDB readiness ping failed", exc_info=True)
+                loop = event_loop_snapshot()
+                logger.info(
+                    "readiness: stage=dependency_checks outcome=%s "
+                    "mysql_duration=%.3fs mongo_duration=%.3fs "
+                    "event_loop_state=%s event_loop_lag_ms=%s",
+                    "healthy" if ready else "degraded",
+                    time.monotonic() - mysql_started,
+                    time.monotonic() - mongo_started,
+                    loop["state"],
+                    loop["lag_ms"],
+                )
+                _readiness_cache = (time.monotonic(), ready, components)
     payload = ReadinessStatus(
         ready=ready, components=components, timestamp=datetime.now(UTC)
     )
@@ -165,19 +219,15 @@ async def connection_stats():
 
     stats = api_module.db_manager.get_connection_stats()
 
-    # Add connection pool information.
-    # petrosa-data-manager#299: read the live engine_options off the MySQL
-    # adapter instead of hardcoding stale values here — hardcoding drifted
-    # from reality once (this endpoint reported pool_recycle=1800 while the
-    # adapter had already been right-sized), so the endpoint is now the
-    # single source of truth's mirror, not a second source.
+    # Add connection pool information from the role-aware factory settings.
     mysql_adapter = getattr(api_module.db_manager, "mysql_adapter", None)
+    pool_options = getattr(mysql_adapter, "pool_options", None) or {}
     mysql_engine_options = getattr(mysql_adapter, "engine_options", None) or {}
     connection_info = {
         "mysql": {
-            "pool_size": mysql_engine_options.get("pool_size", 5),
-            "max_overflow": mysql_engine_options.get("max_overflow", 7),
-            "pool_timeout": mysql_engine_options.get("pool_timeout", 30),
+            "pool_size": pool_options.get("pool_size", 5),
+            "max_overflow": pool_options.get("max_overflow", 7),
+            "pool_timeout": pool_options.get("pool_timeout", 5),
             "pool_recycle": mysql_engine_options.get(
                 "pool_recycle", constants.MYSQL_POOL_RECYCLE
             ),
@@ -215,6 +265,40 @@ async def health_summary():
             "source": "data-manager",
         },
         "parameters": {},
+    }
+
+
+@router.get("/calibration")
+async def calibration_health():
+    """Report whether the latest confidence calibration data is fresh."""
+    manager = api_module.db_manager
+    mongodb = getattr(manager, "mongodb_adapter", None) if manager else None
+    if mongodb is None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable", "fresh": False},
+        )
+    from data_manager.services.calibration_service import get_latest_calibration
+
+    try:
+        report = await get_latest_calibration(
+            mongodb,
+            mysql_adapter=getattr(manager, "mysql_adapter", None),
+            strict_history=False,
+        )
+    except Exception:
+        logger.warning("calibration health query failed", exc_info=True)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable", "fresh": False},
+        )
+    return {
+        "status": "healthy" if report["fresh"] else "degraded",
+        "fresh": report["fresh"],
+        "latest_at": report["latest_at"],
+        "max_age_minutes": report["max_age_minutes"],
+        "age_minutes": report["age_minutes"],
+        "history_unavailable": report.get("history_unavailable", False),
     }
 
 

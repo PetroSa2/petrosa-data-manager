@@ -9,18 +9,20 @@ motor>=3.3.0
 # Core dependencies
 nats-py>=2.7.0
 numpy>=1.26.0
-opentelemetry-api>=1.22.0
+opentelemetry-api>=1.30.0
 opentelemetry-exporter-otlp>=1.22.0
 opentelemetry-exporter-otlp-proto-grpc>=1.22.0
 opentelemetry-instrumentation-fastapi>=0.45b0
 opentelemetry-instrumentation-logging>=0.41b0
-opentelemetry-sdk>=1.22.0
+opentelemetry-sdk>=1.30.0
 
 # Data processing
 pandas>=2.2.0
 
 # Unified OpenTelemetry package for Petrosa services
 petrosa-otel[all]>=1.1.0
+# The LlmCallRecord contract published by the LLM gateway (dm#841); pinned, checked by a contract test
+petrosa-contracts==0.2.0
 prometheus-client>=0.19.0
 
 # Validation and configuration
@@ -28,6 +30,7 @@ pydantic>=2.5.0
 pydantic-settings>=2.1.0
 pymongo>=4.6.0
 pymysql>=1.1.0
+psycopg[binary]>=3.2
 python-json-logger>=2.0.7
 
 # ML and advanced analytics (optional)

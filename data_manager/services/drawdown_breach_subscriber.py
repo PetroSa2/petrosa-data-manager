@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover — py310 compat
 from pydantic import ValidationError
 
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.db.repositories.drawdown_breach_repository import (
     DrawdownBreachRepository,
 )
@@ -158,46 +159,47 @@ class DrawdownBreachSubscriber:
 
     async def _on_message(self, msg: Any) -> None:
         """NATS message callback — parse + persist. Never raises."""
-        try:
-            data = msg.data if hasattr(msg, "data") else msg
-            payload = json.loads(data.decode() if isinstance(data, bytes) else data)
-        except Exception as exc:
-            logger.error(
-                "drawdown_breach_subscriber.parse_failed: %s", exc, exc_info=True
-            )
-            return
-
-        try:
-            normalized = _normalize_event(payload)
-            breach = DrawdownBreach.model_validate(normalized)
-        except (ValueError, ValidationError) as exc:
-            logger.error(
-                "drawdown_breach_subscriber.validation_failed",
-                extra={"error": str(exc), "payload": payload},
-            )
-            return
-
-        if self._repo is None:
-            logger.warning(
-                "drawdown_breach_subscriber.no_repo: dropping breach %s",
-                breach.breach_id,
-            )
-            return
-
-        try:
-            inserted = await self._repo.insert(breach)
-            if inserted:
-                logger.info(
-                    "drawdown_breach.persisted",
-                    extra={
-                        "breach_id": breach.breach_id,
-                        "strategy_id": breach.strategy_id,
-                        "envelope_version": breach.envelope_version,
-                    },
+        with observe_message(msg, getattr(msg, "subject", self._subject)):
+            try:
+                data = msg.data if hasattr(msg, "data") else msg
+                payload = json.loads(data.decode() if isinstance(data, bytes) else data)
+            except Exception as exc:
+                logger.error(
+                    "drawdown_breach_subscriber.parse_failed: %s", exc, exc_info=True
                 )
-        except Exception as exc:
-            logger.error(
-                "drawdown_breach_subscriber.persist_failed",
-                extra={"breach_id": breach.breach_id, "error": str(exc)},
-                exc_info=True,
-            )
+                return
+
+            try:
+                normalized = _normalize_event(payload)
+                breach = DrawdownBreach.model_validate(normalized)
+            except (ValueError, ValidationError) as exc:
+                logger.error(
+                    "drawdown_breach_subscriber.validation_failed",
+                    extra={"error": str(exc), "payload": payload},
+                )
+                return
+
+            if self._repo is None:
+                logger.warning(
+                    "drawdown_breach_subscriber.no_repo: dropping breach %s",
+                    breach.breach_id,
+                )
+                return
+
+            try:
+                inserted = await self._repo.insert(breach)
+                if inserted:
+                    logger.info(
+                        "drawdown_breach.persisted",
+                        extra={
+                            "breach_id": breach.breach_id,
+                            "strategy_id": breach.strategy_id,
+                            "envelope_version": breach.envelope_version,
+                        },
+                    )
+            except Exception as exc:
+                logger.error(
+                    "drawdown_breach_subscriber.persist_failed",
+                    extra={"breach_id": breach.breach_id, "error": str(exc)},
+                    exc_info=True,
+                )
