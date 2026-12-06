@@ -30,5 +30,14 @@
     "tailwindcss": "^3.4.13",
     "typescript": "^5.5.4",
     "vite": "^8.3.0"
+  },
+  "overrides": {
+    "minimatch@^3": {
+      "brace-expansion": "1.1.21"
+    },
+    "minimatch@^10": {
+      "brace-expansion": "5.0.12"
+    },
+    "cross-spawn": "7.1.1"
   }
 }
