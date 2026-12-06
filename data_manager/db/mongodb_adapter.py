@@ -1384,6 +1384,7 @@ class MongoDBAdapter(BaseAdapter):
     async def ensure_ttl_coverage(self) -> None:
         """Ensure and verify TTL coverage for every live application collection."""
         system_databases = {"admin", "config", "local"}
+        unregistered: list[str] = []
         for database_name in await self.client.list_database_names():
             if database_name in system_databases:
                 continue
@@ -1391,7 +1392,9 @@ class MongoDBAdapter(BaseAdapter):
             for collection in await database.list_collection_names():
                 policy = ttl_policy_for_collection(collection)
                 if policy is None:
-                    # One unregistered collection must not stop the heal of the rest (#989).
+                    # Heal the rest first, then raise below so the component stays
+                    # down and the retry continues (#989).
+                    unregistered.append(f"{database_name}.{collection}")
                     logger.error(
                         "MongoDB collection %s.%s has no registered TTL policy; skipped",
                         database_name,
@@ -1411,6 +1414,11 @@ class MongoDBAdapter(BaseAdapter):
                         f"MongoDB collection {database_name}.{collection} "
                         "has no verified TTL index"
                     )
+        if unregistered:
+            raise DatabaseError(
+                "MongoDB collections have no registered TTL policy: "
+                + ", ".join(unregistered)
+            )
 
     # -------------------------------------------------------------------------
     # Read-only introspection helpers (petrosa_k8s#794 storage-inventory audit)

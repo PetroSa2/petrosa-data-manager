@@ -946,7 +946,7 @@ class TestEnsureIndexes:
             await adapter.ensure_ttl_coverage()
 
     @pytest.mark.asyncio
-    async def test_ttl_coverage_skips_unregistered_collection_and_heals_rest_989(
+    async def test_ttl_coverage_heals_rest_then_raises_for_unregistered_989(
         self, adapter, caplog
     ):
         coll = MagicMock()
@@ -968,7 +968,11 @@ class TestEnsureIndexes:
         adapter.client.__getitem__ = MagicMock(return_value=database)
         adapter.ensure_indexes = AsyncMock()
 
-        await adapter.ensure_ttl_coverage()
+        with pytest.raises(
+            DatabaseError,
+            match=r"no registered TTL policy: petrosa\.no_such_registered_collection_989$",
+        ):
+            await adapter.ensure_ttl_coverage()
 
         adapter.ensure_indexes.assert_awaited_once_with("positions", database=database)
         assert "no_such_registered_collection_989 has no registered TTL" in caplog.text

@@ -408,3 +408,23 @@ async def test_start_publishes_only_after_initialize(monkeypatch):
     manager.initialize.assert_awaited_once()
     app._ensure_mongodb_indexes_or_report.assert_awaited_once()
     assert published == [manager]
+
+
+@pytest.mark.asyncio
+async def test_unregistered_collection_keeps_ttl_component_down_and_retrying_989(gauge):
+    from data_manager.db.mongodb_adapter import MongoDBAdapter
+
+    adapter = MongoDBAdapter("mongodb://localhost:27017/test_db")
+    database = MagicMock()
+    database.list_collection_names = AsyncMock(return_value=["no_such_collection_989"])
+    adapter.client = MagicMock()
+    adapter.client.list_database_names = AsyncMock(return_value=["petrosa"])
+    adapter.client.__getitem__ = MagicMock(return_value=database)
+    app = DataManagerApp()
+    app._ensure_mongodb_indexes = adapter.ensure_ttl_coverage
+    app._start_ttl_coverage_retry = MagicMock()
+
+    await app._ensure_mongodb_indexes_or_report()
+
+    assert gauge.last("mongodb_ttl_coverage") == 0
+    app._start_ttl_coverage_retry.assert_called_once_with()
