@@ -239,12 +239,17 @@ async def lifespan(app: FastAPI):
     )
 
     async def warm_rounds() -> None:
-        from data_manager.api.routes.analysis import warm_scoped_rounds
+        from data_manager.api.routes.analysis import (
+            ROUND_ALL_STRATEGIES,
+            warm_scoped_rounds,
+        )
 
         try:
             # The API starts before the database is published, so wait (bounded) for the handle.
             await asyncio.wait_for(wait_for_database(), _ROUNDS_WARMUP_DB_WAIT_SECONDS)
-            await warm_scoped_rounds(await _configured_strategy_ids())
+            await warm_scoped_rounds(
+                [*await _configured_strategy_ids(), ROUND_ALL_STRATEGIES]
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

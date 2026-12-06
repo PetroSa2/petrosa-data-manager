@@ -82,12 +82,12 @@ async def test_a_stale_entry_is_served_at_once_and_refreshed_in_the_background(
 
 
 @pytest.mark.asyncio
-async def test_the_30_day_scoped_read_and_the_global_read_are_not_cached(monkeypatch):
+async def test_the_30_day_reads_are_not_cached(monkeypatch):
     calls = []
     _slow_compute(monkeypatch, 0, calls)
     await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=30.0)
-    await analysis.get_closed_rounds(strategy_id=None, window_days=90.0)
-    assert calls == [(STRATEGY, 30.0), (None, 90.0)]
+    await analysis.get_closed_rounds(strategy_id=None, window_days=30.0)
+    assert calls == [(STRATEGY, 30.0), (None, 30.0)]
     assert analysis._ROUND_SCOPED_CACHE == {}
 
 
@@ -401,7 +401,7 @@ async def test_lifespan_warms_in_the_background_and_does_not_delay_startup(
     ):
         assert monotonic() - started < 1
         await asyncio.sleep(0.05)
-    assert seen == [["a"]]
+    assert seen == [["a", analysis.ROUND_ALL_STRATEGIES]]
 
 
 class _Adapter:
@@ -437,8 +437,12 @@ async def test_warm_up_started_before_the_database_is_published_warms_once_it_ap
             await asyncio.sleep(
                 0.1
             )  # let the last compute finish and the done line log
-    assert calls == [("a", 90.0), ("b", 90.0)]  # sequential, in seed order
-    assert any("warm-up done warmed=2 of 2" in r.getMessage() for r in caplog.records)
+    assert calls == [
+        ("a", 90.0),
+        ("b", 90.0),
+        (None, 90.0),
+    ]  # sequential, seed order, then all
+    assert any("warm-up done warmed=3 of 3" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -797,3 +801,37 @@ async def test_an_entry_past_the_max_age_drops_its_partial_streak(monkeypatch):
     with pytest.raises(HTTPException):
         await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=90.0)
     assert key not in analysis._ROUND_SCOPED_PARTIAL_STREAK
+
+
+@pytest.mark.asyncio
+async def test_a_long_window_without_strategy_is_cached_and_computed_for_all(
+    monkeypatch,
+):
+    """#955: strategy_id omitted with window_days above 30 never computes on the request path."""
+    calls = []
+    gate = asyncio.Event()
+
+    async def compute(db_manager, strategy_id, window_days, **kwargs):
+        calls.append((strategy_id, window_days))
+        await gate.wait()
+        return {"status": "ok", "strategies": {}, "metadata": {}}
+
+    monkeypatch.setattr(analysis, "compute_closed_rounds", compute)
+    monkeypatch.setattr(api_module, "report_precomputer", None, raising=False)
+    with pytest.raises(HTTPException) as cold:
+        await analysis.get_closed_rounds(strategy_id=None, window_days=90.0)
+    assert cold.value.detail == "report_warming"
+    gate.set()
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    body = await analysis.get_closed_rounds(strategy_id=None, window_days=90.0)
+    assert body["metadata"]["stale"] is False
+    assert calls == [(None, 90.0)]  # one all-strategies compute for both reads
+
+
+@pytest.mark.asyncio
+async def test_the_warm_up_also_warms_the_all_strategies_window(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0, calls)
+    warmed = await analysis.warm_scoped_rounds(["a", analysis.ROUND_ALL_STRATEGIES])
+    assert warmed == 2
+    assert calls == [("a", 90.0), (None, 90.0)]
