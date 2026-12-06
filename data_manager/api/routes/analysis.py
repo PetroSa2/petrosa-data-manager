@@ -2371,6 +2371,7 @@ async def compute_closed_rounds(
             closed_entry_orders=closed_entry_orders,
             apply_overlay=mode == "apply",
             exchange_history=exchange_history,
+            round_rows_for=strategy_id,
         )
         record_report_stage(
             "rounds",

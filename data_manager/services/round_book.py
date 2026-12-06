@@ -54,6 +54,8 @@ class _Lot:
 
 
 ZERO = Decimal("0")
+#: Most per-round rows one report carries (petrosa-data-manager#958); the newest exits are kept.
+ROUND_ROWS_CAP = 1000
 QUOTE_ASSETS = ("USDT", "USDC", "BUSD", "FDUSD", "USD")
 
 
@@ -112,6 +114,14 @@ class _Cycle:
     #: True once any fill of the round is a synthetic exit (petrosa-data-manager#603)
     synthetic: bool = False
     log: list[FillEntry] = field(default_factory=list)
+    # Per-round row data (petrosa-data-manager#958)
+    side: str | None = (
+        None  # LONG or SHORT; for a netted round, the side of its first entry
+    )
+    entry_qty: Decimal = ZERO
+    exit_qty: Decimal = ZERO
+    exit_notional: Decimal = ZERO
+    close_reason: str | None = None
 
 
 @dataclass
@@ -132,6 +142,29 @@ class ClosedRound:
     #: True when the round was closed by a synthetic exit (petrosa-data-manager#603)
     synthetic: bool = False
     log: tuple[FillEntry, ...] = ()
+    side: str | None = None
+    entry_qty: Decimal = ZERO
+    exit_qty: Decimal = ZERO
+    exit_notional: Decimal = ZERO
+    close_reason: str | None = None
+
+    def as_row(self) -> dict[str, Any]:
+        """The round as one audit row (petrosa-data-manager#958); prices are quantity-weighted averages."""
+        return {
+            "entry_time": self.opened_at.astimezone(UTC).isoformat(),
+            "exit_time": self.closed_at.astimezone(UTC).isoformat(),
+            "symbol": self.symbol,
+            "side": self.side or self.position_side,
+            "quantity": float(self.entry_qty),
+            "entry_price": float(self.entry_notional / self.entry_qty)
+            if self.entry_qty
+            else None,
+            "exit_price": float(self.exit_notional / self.exit_qty)
+            if self.exit_qty
+            else None,
+            "close_reason": self.close_reason,
+            "pnl": float(self.realized_dec),
+        }
 
     @property
     def holding_seconds(self) -> float:
@@ -347,6 +380,12 @@ class RoundBook:
             if _dec(lot.qty) == ZERO:
                 opposite.popleft()
         cycle.realized += realized
+        if matched > ZERO:
+            cycle.exit_qty += matched
+            cycle.exit_notional += matched * _dec(price)
+            cycle.close_reason = self._close_reason() or cycle.close_reason
+        elif cycle.side is None:
+            cycle.side = "LONG" if side == "buy" else "SHORT"
         if self._entry_ref is not None:
             self._entry_ref.realized = cycle.realized_dec - realized_before
             self._entry_ref.is_entry = matched <= ZERO
@@ -361,6 +400,7 @@ class RoundBook:
             same.append(self._lot(float(remaining), price, when))
             if not flipped:
                 cycle.entry_notional += _dec(remaining) * _dec(price)
+                cycle.entry_qty += remaining
         if matched > ZERO and not opposite:
             # The position went flat (or flipped): the round is closed at this fill.
             self._record_close(
@@ -379,6 +419,11 @@ class RoundBook:
                     decision_ids=tuple(cycle.decision_ids),
                     synthetic=cycle.synthetic,
                     log=tuple(cycle.log),
+                    side=cycle.side,
+                    entry_qty=cycle.entry_qty,
+                    exit_qty=cycle.exit_qty,
+                    exit_notional=cycle.exit_notional,
+                    close_reason=cycle.close_reason,
                 ),
                 cycle,
                 strategy_id,
@@ -386,6 +431,8 @@ class RoundBook:
             if remaining > ZERO:
                 book.cycle = _Cycle(opened_at=when)
                 book.cycle.entry_notional = remaining * _dec(price)
+                book.cycle.entry_qty = remaining
+                book.cycle.side = "LONG" if side == "buy" else "SHORT"
                 # Only the flipping order's decision id: its fee, its fee-unknown count and its position id
                 # already belong to the round it closed (dm#597).
                 self._tag(book.cycle, decision_only=True)
@@ -414,6 +461,8 @@ class RoundBook:
             book.cycle.entry_fills += 1
             self._tag(book.cycle)
             book.cycle.entry_notional += _dec(qty) * _dec(price)
+            book.cycle.entry_qty += _dec(qty)
+            book.cycle.side = leg
             self._entry[strategy_id] += 1
             lots.append(self._lot(qty, price, when))
             return
@@ -428,6 +477,7 @@ class RoundBook:
         self._tag(cycle)
         self._exit[strategy_id] += 1
         remaining = _dec(qty)
+        exit_qty_before = remaining
         realized_before = cycle.realized_dec
         while remaining > ZERO and lots:
             lot = lots[0]
@@ -447,6 +497,10 @@ class RoundBook:
             remaining -= take
             if _dec(lot.qty) == ZERO:
                 lots.popleft()
+        taken = exit_qty_before - remaining
+        cycle.exit_qty += taken
+        cycle.exit_notional += taken * _dec(price)
+        cycle.close_reason = self._close_reason() or cycle.close_reason
         if self._entry_ref is not None:
             self._entry_ref.realized = cycle.realized_dec - realized_before
             self._entry_ref.is_entry = False
@@ -468,6 +522,11 @@ class RoundBook:
                     decision_ids=tuple(cycle.decision_ids),
                     synthetic=cycle.synthetic,
                     log=tuple(cycle.log),
+                    side=cycle.side,
+                    entry_qty=cycle.entry_qty,
+                    exit_qty=cycle.exit_qty,
+                    exit_notional=cycle.exit_notional,
+                    close_reason=cycle.close_reason,
                 ),
                 cycle,
                 strategy_id,
@@ -478,6 +537,15 @@ class RoundBook:
     def _field_of(row: dict[str, Any], name: str) -> Any:
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         return row.get(name) if row.get(name) is not None else payload.get(name)
+
+    def _close_reason(self) -> str | None:
+        """The close reason of the fill being applied, or None when the row carries none."""
+        row = getattr(self, "_row", None) or {}
+        if row.get("synthetic"):
+            return "synthetic_exit"
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        value = row.get("close_reason") or payload.get("close_reason")
+        return str(value) if value else None
 
     @classmethod
     def _fee_of(cls, row: dict[str, Any]) -> Decimal | None:
@@ -799,6 +867,7 @@ class RoundBook:
         exchange: dict[str, Any] | None = None,
         closed_entry_orders: set[str] | None = None,
         apply_overlay: bool = False,
+        round_rows_for: str | None = None,
     ) -> dict[str, Any]:
         """Per-strategy fills, rounds, rate and holding time, plus the unattributed fills and a check."""
         now = now or datetime.now(UTC)
@@ -963,6 +1032,17 @@ class RoundBook:
             strategies[strategy_id] = strategy
         attributed = sum(self._fills.values())
         unattributed = sum(self.unattributed.values())
+        extra: dict[str, Any] = {}
+        if round_rows_for is not None:
+            # Additive and only when asked for: built from the in-memory rounds, so it adds no read.
+            ordered = sorted(
+                closed_by.get(round_rows_for, []),
+                key=lambda r: r.closed_at,
+                reverse=True,
+            )
+            extra["round_rows"] = [r.as_row() for r in ordered[:ROUND_ROWS_CAP]]
+            if len(ordered) > ROUND_ROWS_CAP:
+                extra["round_rows_truncated"] = True
         return {
             "strategies": strategies,
             "unattributed": dict(self.unattributed),
@@ -984,6 +1064,7 @@ class RoundBook:
                 for s in strategies.values()
             ),
             **(overlay_meta if overlay_enabled else {}),
+            **extra,
         }
 
 
@@ -1143,6 +1224,7 @@ def build_report(
     closed_entry_orders: set[str] | None = None,
     apply_overlay: bool = False,
     exchange_history: dict[str, Any] | None = None,
+    round_rows_for: str | None = None,
 ) -> dict[str, Any]:
     """Replay fill rows (any order) and return the per-strategy report.
 
@@ -1156,4 +1238,5 @@ def build_report(
         exchange=exchange,
         closed_entry_orders=closed_entry_orders,
         apply_overlay=apply_overlay,
+        round_rows_for=round_rows_for,
     )
