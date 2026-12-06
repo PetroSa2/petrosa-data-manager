@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+
+import constants
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,15 @@ class PersistenceSpec:
     reason: str | None = None
     pending: bool = False
     min_retention: str | None = None
+
+
+@dataclass(frozen=True)
+class TTLPolicy:
+    """TTL index contract for one application collection."""
+
+    field: str
+    seconds: int
+    partial_filter_expression: dict[str, object] | None = None
 
 
 def durable(
@@ -54,6 +66,7 @@ def operational(
 
 
 REGISTRY: dict[str, PersistenceSpec] = {
+    "report_cache": transient_only(reason="recomputable CIO report response cache"),
     "signals": durable(
         mysql_table="signals",
         key="signal_key",
@@ -95,7 +108,26 @@ REGISTRY: dict[str, PersistenceSpec] = {
     ),
     "leader_election": transient_only(reason="coordination lease; safe to recreate"),
     "distributed_locks": transient_only(reason="coordination lock; safe to recreate"),
-    "service_leases": transient_only(reason="coordination lease API; safe to recreate"),
+    "strategy_positions": operational(
+        reason="live per-strategy position state written by tradeengine through the "
+        "data-manager API; state, so its TTL never trips"
+    ),
+    "position_contributions": operational(
+        reason="live strategy-to-exchange position contributions written by tradeengine "
+        "through the data-manager API; state, so its TTL never trips"
+    ),
+    "exchange_positions": operational(
+        reason="live exchange-level position state written by tradeengine through the "
+        "data-manager API (create/update_exchange_position); state, so its TTL never trips"
+    ),
+    "trading_state_mysql_sequences": operational(
+        reason="per-row MySQL copy version counters for trading state; must outlive "
+        "the rows they version, so the TTL index never trips"
+    ),
+    "service_leases": transient_only(
+        reason="coordination lease API; fencing tokens survive release but reset after "
+        "expires_at is removed by the 3600-second TTL index"
+    ),
     "config_rate_limits": transient_only(
         reason="bounded sliding-window rate-limit cache"
     ),
@@ -127,9 +159,23 @@ REGISTRY: dict[str, PersistenceSpec] = {
     "strategy_lifecycle_events": transient_only(
         reason="operational strategy lifecycle state (served via /api/v1/strategies/{id}/lifecycle)"
     ),
+    "strategy_lifecycle_states": transient_only(
+        reason="operational strategy lifecycle read model served to live strategies"
+    ),
     "cio_auto_resume_registry": operational(reason="cio auto-resume durable state"),
     "risk_equity_peak": operational(
         reason="tradeengine equity peak for the drawdown-from-peak rule"
+    ),
+    "llm_call_records": durable(
+        mysql_table="llm_call_records",
+        key="request_id+attempt_no",
+        reason="LLM gateway call records (dm#841); MySQL holds the historic copy",
+    ),
+    "strategy_stats_snapshots": transient_only(
+        reason="per-strategy stats precomputed from the exchange ground truth (#842); recomputable"
+    ),
+    "performance_snapshots": transient_only(
+        reason="per-strategy netting performance snapshots; recomputable"
     ),
     "trading_configs_global": transient_only(
         reason="runtime configuration; managed by deployment"
@@ -170,6 +216,10 @@ REGISTRY: dict[str, PersistenceSpec] = {
 }
 
 PREFIX_REGISTRY: tuple[tuple[str, PersistenceSpec], ...] = (
+    ("app_config", transient_only(reason="runtime configuration state")),
+    ("service_config", transient_only(reason="runtime configuration state")),
+    ("strategy_config", transient_only(reason="runtime configuration state")),
+    ("trading_config", transient_only(reason="runtime configuration state")),
     (
         "funding_rates",
         durable(mysql_table="funding_rates", key="symbol+timestamp", pending=True),
@@ -243,6 +293,120 @@ def entry_for_collection(collection: str) -> PersistenceSpec | None:
     return None
 
 
+_STATE_COLLECTION_PREFIXES = (
+    "app_config",
+    "service_config",
+    "strategy_config",
+    "trading_config",
+)
+_STATE_COLLECTIONS = frozenset(
+    {
+        "positions",
+        "daily_pnl",
+        "leader_election",
+        "distributed_locks",
+        "service_leases",
+        "config_rate_limits",
+        "strategy_lifecycle_states",
+        "cio_auto_resume_registry",
+        "risk_equity_peak",
+        "envelopes",
+        "pending_envelope_changes",
+        "leverage_bounds",
+        "leverage_status",
+        "restore_exercises",
+        "trading_state_mysql_sequences",
+        "exchange_positions",
+        "strategy_positions",
+        "position_contributions",
+    }
+)
+
+
+#: dm#841, labelled fallback: LLM call records stay in Mongo 7 days once copied to MySQL (the history).
+LLM_CALL_RECORDS_TTL_SECONDS = int(
+    os.getenv("LLM_CALL_RECORDS_TTL_SECONDS", str(7 * 86400))
+)
+
+#: Labelled fallback: 6 h, far above two 15-minute refresh cycles of the stats snapshot (#842).
+STRATEGY_STATS_SNAPSHOT_TTL_SECONDS = int(
+    os.getenv("STRATEGY_STATS_SNAPSHOT_TTL_SECONDS", "21600")
+)
+
+
+def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
+    """Return the retention contract for a registered application collection."""
+
+    if entry_for_collection(collection) is None:
+        return None
+    if collection == "intents":
+        return TTLPolicy("received_at", constants.INTENTS_TTL_SECONDS)
+    if collection == "cio_decisions":
+        return TTLPolicy("received_at", constants.CIO_DECISIONS_TTL_SECONDS)
+    if collection == "alerts":
+        return TTLPolicy("_ttl_inserted_at", constants.ALERTS_TTL_SECONDS)
+    if collection == "health_metrics":
+        return TTLPolicy("timestamp", constants.HEALTH_METRICS_TTL_SECONDS)
+    if collection == "audit_logs":
+        return TTLPolicy("timestamp", constants.AUDIT_LOGS_TTL_SECONDS)
+    if collection.startswith("analytics_"):
+        return TTLPolicy("metadata.computed_at", constants.ANALYTICS_TTL_SECONDS)
+    if collection.startswith("klines_"):
+        interval_seconds = {
+            "1m": 60,
+            "5m": 300,
+            "15m": 900,
+            "30m": 1800,
+            "1h": 3600,
+            "4h": 14400,
+            "1d": 86400,
+        }.get(collection.removeprefix("klines_"), 86400)
+        return TTLPolicy("timestamp", 400 * interval_seconds + 86400)
+    if collection.startswith("trades"):
+        return TTLPolicy(
+            "timestamp",
+            constants.TRADES_TTL_SECONDS,
+            {"mysql_copied_at": {"$exists": True}},
+        )
+    if collection == "execution_events":
+        return TTLPolicy(
+            "timestamp",
+            constants.EXECUTION_EVENTS_TTL_SECONDS,
+            {"mysql_copied_at": {"$exists": True}},
+        )
+    if collection == "llm_call_records":
+        # Only once the MySQL historic copy exists (``mysql_copied_at``), as for execution_events (dm#841).
+        return TTLPolicy(
+            "started_at",
+            LLM_CALL_RECORDS_TTL_SECONDS,
+            {"mysql_copied_at": {"$exists": True}},
+        )
+    if collection == "strategy_stats_snapshots":
+        # Longer than two refresh cycles (15 min each), so staleness is decided by the serving logic
+        # ("unavailable" after two missed cycles), never by a document expiring underneath it (#842).
+        return TTLPolicy("computed_at", STRATEGY_STATS_SNAPSHOT_TTL_SECONDS)
+    if collection == "performance_snapshots":
+        return TTLPolicy("computed_at", STRATEGY_STATS_SNAPSHOT_TTL_SECONDS)
+    if collection == "config_rate_limits":
+        return TTLPolicy(
+            "timestamp",
+            int(os.getenv("MONGODB_CONFIG_RATE_LIMITS_TTL_SECONDS", "3600")),
+        )
+    if collection in _STATE_COLLECTIONS or collection.startswith(
+        _STATE_COLLECTION_PREFIXES
+    ):
+        return TTLPolicy(
+            "_ttl_expires_at",
+            30 * 86400,
+            {"_ttl_expires_at": {"$exists": True}},
+        )
+    if collection in {"signals", "pnl_events"}:
+        return TTLPolicy("_ttl_inserted_at", 30 * 86400)
+    if collection == "funding_rates":
+        return TTLPolicy("timestamp", 30 * 86400)
+    return TTLPolicy("_ttl_inserted_at", 30 * 86400)
+
+
 def durable_mysql_tables() -> frozenset[str]:
     """Return MySQL tables protected from destructive maintenance jobs."""
 
@@ -259,6 +423,11 @@ def _literal_strings(node: ast.AST) -> set[str]:
             values.update(_literal_strings(element))
         return values
     return set()
+
+
+#: Helper methods that take a collection name and return ``db[name]`` (for example
+#: ``TradingStateRepository._collection``). A name passed to them is a collection name too.
+_COLLECTION_ACCESSORS = frozenset({"_collection", "get_collection"})
 
 
 def scan_mongo_collection_names(root: str | Path) -> set[str]:
@@ -291,6 +460,14 @@ def scan_mongo_collection_names(root: str | Path) -> set[str]:
                             found.update(values)
 
         for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _COLLECTION_ACCESSORS
+                and node.args
+            ):
+                found.update(_literal_strings(node.args[0]))
+                continue
             if not isinstance(node, ast.Subscript):
                 continue
             base = node.value
@@ -321,11 +498,13 @@ __all__ = [
     "PREFIX_REGISTRY",
     "REGISTRY",
     "PersistenceSpec",
+    "TTLPolicy",
     "durable",
     "durable_mysql_tables",
     "entry_for_collection",
     "scan_mongo_collection_names",
     "transient_only",
+    "ttl_policy_for_collection",
     "operational",
     "unregistered_collections",
 ]

@@ -2,13 +2,21 @@
 
 import random
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pymongo.errors import NetworkTimeout
 
 from data_manager.maintenance import round_report
-from data_manager.services.round_book import RoundBook, build_report
+from data_manager.services.round_book import (
+    RoundBook,
+    _number,
+    build_report,
+    build_synthetic_exits,
+    replay_book,
+)
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 NOW = datetime(2026, 10, 7, tzinfo=UTC)
@@ -29,6 +37,326 @@ def _fill(strategy, side, qty, price, minutes, symbol="ETHUSDT", **extra):
 
 def _report(rows, **kwargs):
     return build_report(rows, now=NOW, **kwargs)
+
+
+def _snapshot(at=NOW, rows=None):
+    return {
+        "as_of_ms": int(at.timestamp() * 1000),
+        "rows": rows or [],
+    }
+
+
+INTEGER_FLOAT_BOOK_GOLDEN = {
+    "accounted": True,
+    "strategies": {
+        "s1": {
+            "fills": 2,
+            "entry_fills": 1,
+            "exit_fills": 1,
+            "fills_in_closed_rounds": 0,
+            "fills_in_open_rounds": 2,
+            "closed_rounds": 0,
+            "open_rounds": 1,
+            "window_days": 30.0,
+            "closed_rounds_in_window": 0,
+            "closed_round_rate_per_day": 0.0,
+            "median_holding_seconds": None,
+            "n": 0,
+            "realized_pnl_closed_rounds": 0,
+            "wins": 0,
+            "losses": 0,
+            "first_fill_at": "2026-10-01T00:00:00+00:00",
+            "last_closed_at": None,
+            "oldest_open_round_opened_at": "2026-10-01T00:00:00+00:00",
+            "position_side_unknown": 2,
+            "legacy_exit_side_mapped": 0,
+        },
+        "s2": {
+            "fills": 2,
+            "entry_fills": 1,
+            "exit_fills": 1,
+            "fills_in_closed_rounds": 0,
+            "fills_in_open_rounds": 2,
+            "closed_rounds": 0,
+            "open_rounds": 1,
+            "window_days": 30.0,
+            "closed_rounds_in_window": 0,
+            "closed_round_rate_per_day": 0.0,
+            "median_holding_seconds": None,
+            "n": 0,
+            "realized_pnl_closed_rounds": 0,
+            "wins": 0,
+            "losses": 0,
+            "first_fill_at": "2026-10-01T00:00:00+00:00",
+            "last_closed_at": None,
+            "oldest_open_round_opened_at": "2026-10-01T00:00:00+00:00",
+            "position_side_unknown": 0,
+            "legacy_exit_side_mapped": 0,
+        },
+    },
+    "totals": {
+        "fills": 4,
+        "attributed_to_a_strategy": 4,
+        "unattributed": 0,
+        "position_side_unknown": 2,
+        "legacy_exit_side_mapped": 0,
+    },
+    "unattributed": {},
+}
+
+
+def _accounting_projection(result):
+    return {
+        "accounted": result["accounted"],
+        "strategies": {
+            strategy_id: {
+                key: value
+                for key, value in strategy.items()
+                if key in INTEGER_FLOAT_BOOK_GOLDEN["strategies"][strategy_id]
+            }
+            for strategy_id, strategy in result["strategies"].items()
+        },
+        "totals": result["totals"],
+        "unattributed": result["unattributed"],
+    }
+
+
+def test_orphan_overlay_allocates_exchange_quantity_newest_first_across_strategies():
+    rows = [
+        _fill("old", "buy", 1.0, 100.0, 0, symbol="BTCUSDT", order_id="old-order"),
+        _fill("new", "buy", 1.0, 101.0, 60, symbol="BTCUSDT", order_id="new-order"),
+    ]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "1"}]
+        ),
+        closed_entry_orders=set(),
+    )
+
+    old_leg = report["strategies"]["old"]["legs"]["BTCUSDT"]["LONG"]
+    new_leg = report["strategies"]["new"]["legs"]["BTCUSDT"]["LONG"]
+    assert old_leg["orphaned_quantity"] == pytest.approx(1.0)
+    assert new_leg["held_quantity"] == pytest.approx(1.0)
+    assert old_leg["open_lot_quantity"] == pytest.approx(
+        old_leg["held_quantity"]
+        + old_leg["orphaned_quantity"]
+        + old_leg["ledger_closed_quantity"]
+    )
+
+
+def test_orphan_overlay_stale_snapshot_marks_nothing_and_preserves_statistics():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, order_id="entry")]
+    before = _report(rows)
+    after = _report(
+        rows,
+        exchange=_snapshot(NOW - timedelta(seconds=1801), []),
+        closed_entry_orders=set(),
+    )
+    assert after["orphan_overlay"] == "disabled_stale"
+    assert after["strategies"]["s1"]["orphaned_quantity"] == 0
+    assert (
+        after["strategies"]["s1"]["closed_rounds"]
+        == before["strategies"]["s1"]["closed_rounds"]
+    )
+
+
+def test_orphan_overlay_handles_flat_snapshot_and_ledger_closed_lots():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, order_id="closed")]
+    report = _report(
+        rows,
+        exchange=_snapshot(rows=[]),
+        closed_entry_orders={"closed"},
+    )
+    leg = report["strategies"]["s1"]["legs"]["ETHUSDT"]["LONG"]
+    assert leg["ledger_closed_quantity"] == pytest.approx(1.0)
+    assert leg["orphaned_quantity"] == pytest.approx(0.0)
+
+
+def test_orphan_overlay_maps_both_signs_and_holds_lots_newer_than_snapshot():
+    snapshot_at = NOW - timedelta(minutes=5)
+    rows = [
+        _fill("long", "buy", 1.0, 100.0, 0, symbol="BTCUSDT", order_id="long"),
+        _fill("short", "sell", 1.0, 100.0, 1, symbol="ETHUSDT", order_id="short"),
+        _fill(
+            "fresh",
+            "buy",
+            1.0,
+            100.0,
+            (NOW - T0).total_seconds() / 60,
+            symbol="BTCUSDT",
+            order_id="fresh",
+        ),
+    ]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            snapshot_at,
+            [
+                {"symbol": "BTCUSDT", "position_side": "BOTH", "quantity": "1"},
+                {"symbol": "ETHUSDT", "position_side": "BOTH", "quantity": "-1"},
+            ],
+        ),
+        closed_entry_orders=set(),
+    )
+    assert (
+        report["strategies"]["short"]["legs"]["ETHUSDT"]["SHORT"]["exchange_quantity"]
+        == 1
+    )
+    assert (
+        report["strategies"]["fresh"]["legs"]["BTCUSDT"]["LONG"]["held_quantity"] == 1
+    )
+
+
+def test_orphan_overlay_does_not_mutate_book_or_closed_rounds():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0, order_id="entry"),
+        _fill("s1", "sell", 1.0, 101.0, 5, order_id="exit"),
+    ]
+    book = RoundBook()
+    for row in rows:
+        book.apply(row)
+    before = repr(book._books)
+    baseline = book.report(now=NOW)
+    with_overlay = book.report(
+        now=NOW,
+        exchange=_snapshot(rows=[]),
+        closed_entry_orders=set(),
+    )
+    assert repr(book._books) == before
+    assert (
+        with_overlay["strategies"]["s1"]["closed_rounds"]
+        == baseline["strategies"]["s1"]["closed_rounds"]
+    )
+    assert (
+        with_overlay["strategies"]["s1"]["wins"] == baseline["strategies"]["s1"]["wins"]
+    )
+
+
+def test_report_mode_preserves_open_round_fields_until_apply():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, order_id="entry")]
+    baseline = _report(rows)
+    report_mode = _report(
+        rows,
+        exchange=_snapshot(rows=[]),
+        closed_entry_orders=set(),
+    )
+    apply_mode = _report(
+        rows,
+        exchange=_snapshot(rows=[]),
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )
+    base_stats = baseline["strategies"]["s1"]
+    report_stats = report_mode["strategies"]["s1"]
+    assert {key: report_stats[key] for key in base_stats} == base_stats
+    assert apply_mode["strategies"]["s1"]["open_rounds"] == 0
+
+
+def test_apply_mode_preserves_open_rounds_when_snapshot_is_not_usable():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, order_id="entry")]
+    baseline = _report(rows)["strategies"]["s1"]
+    for snapshot in (
+        _snapshot(NOW - timedelta(seconds=1801)),
+        {"as_of_ms": None, "rows": []},
+    ):
+        applied = _report(
+            rows,
+            exchange=snapshot,
+            closed_entry_orders=set(),
+            apply_overlay=True,
+        )["strategies"]["s1"]
+        assert applied["open_rounds"] == baseline["open_rounds"]
+        assert (
+            applied["oldest_open_round_opened_at"]
+            == baseline["oldest_open_round_opened_at"]
+        )
+
+
+def test_apply_mode_keeps_a_partly_held_lot_in_the_open_round():
+    rows = [_fill("s1", "buy", 2.0, 100.0, 0, symbol="BTCUSDT", order_id="entry")]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "1"}]
+        ),
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )
+    stats = report["strategies"]["s1"]
+    leg = stats["legs"]["BTCUSDT"]["LONG"]
+    assert stats["open_rounds"] == 1
+    assert stats["oldest_open_round_opened_at"] == (T0).isoformat()
+    assert leg["held_quantity"] == pytest.approx(1.0)
+    assert leg["orphaned_quantity"] == pytest.approx(1.0)
+
+
+def test_orphan_overlay_uses_relative_quantity_tolerance():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT")]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[
+                {
+                    "symbol": "BTCUSDT",
+                    "position_side": "LONG",
+                    "quantity": "0.99999999995",
+                }
+            ]
+        ),
+        closed_entry_orders=set(),
+    )
+    assert report["strategies"]["s1"]["orphaned_quantity"] == 0
+
+
+def test_late_exit_closes_a_book_even_when_the_overlay_would_have_orphaned_it():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT"),
+        _fill("s1", "sell", 1.0, 101.0, 1, symbol="BTCUSDT"),
+    ]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "0"}]
+        ),
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )
+    assert report["strategies"]["s1"]["closed_rounds"] == 1
+    assert report["strategies"]["s1"]["orphaned_lots"] == 0
+
+
+def test_overlay_keeps_same_leg_symbols_separate_and_matches_missing_order_ids_by_identity():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT"),
+        _fill("s1", "buy", 1.0, 100.0, 1, symbol="ETHUSDT"),
+    ]
+    report = _report(
+        rows,
+        exchange=_snapshot(rows=[]),
+        closed_entry_orders=set(),
+    )
+    assert (
+        report["strategies"]["s1"]["legs"]["BTCUSDT"]["LONG"]["orphaned_quantity"] == 1
+    )
+    assert (
+        report["strategies"]["s1"]["legs"]["ETHUSDT"]["LONG"]["orphaned_quantity"] == 1
+    )
+
+
+def test_orphan_overlay_reports_partial_lot_excess_without_mutating_quantity():
+    rows = [_fill("s1", "buy", 2.0, 100.0, 0, symbol="BTCUSDT", order_id="entry")]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "1"}]
+        ),
+        closed_entry_orders=set(),
+    )
+    leg = report["strategies"]["s1"]["legs"]["BTCUSDT"]["LONG"]
+    assert leg["held_quantity"] == pytest.approx(1.0)
+    assert leg["orphaned_quantity"] == pytest.approx(1.0)
+    assert leg["open_lot_quantity"] == pytest.approx(2.0)
 
 
 def test_a_strategy_with_only_entries_shows_why_it_has_no_rounds():
@@ -238,7 +566,138 @@ async def test_the_endpoint_reports_the_rounds_and_says_when_it_was_truncated():
     assert report["strategies"]["s1"]["closed_rounds"] == 1
     assert report["metadata"]["fills_read"] == 2
     assert report["metadata"]["truncated"] is False
-    assert collection.find.call_args.args[0]["strategy_id"] == "s1"
+    assert "strategy_id" not in collection.find.call_args.args[0]
+    assert set(report["strategies"]) == {"s1"}
+
+
+@pytest.mark.asyncio
+async def test_rounds_endpoint_apply_excludes_ledger_closed_lots(monkeypatch):
+    import data_manager.api.app as api_module
+    import data_manager.db.repositories.ledger_repository as ledger_module
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    class FakeRepository:
+        def __init__(self, *_args):
+            pass
+
+        def round_overlay_snapshot(self):
+            return _snapshot(datetime.now(UTC), [])
+
+        def closed_entry_order_ids(self):
+            return {"closed"}
+
+        async def live_closed_entry_order_ids(self):
+            return set()
+
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, order_id="closed")]
+    cursor = MagicMock()
+    cursor.sort.return_value = cursor
+    cursor.to_list = AsyncMock(return_value=rows)
+    collection = MagicMock()
+    collection.find.return_value = cursor
+    api_module.db_manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(db={"execution_events": collection}),
+        mysql_adapter=object(),
+    )
+    monkeypatch.setattr(ledger_module, "LedgerRepository", FakeRepository)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
+    try:
+        report = await get_closed_rounds(strategy_id="s1", window_days=30.0)
+    finally:
+        api_module.db_manager = None
+
+    stats = report["strategies"]["s1"]
+    leg = stats["legs"]["ETHUSDT"]["LONG"]
+    assert stats["open_rounds"] == 0
+    assert stats["ledger_closed_rounds"] == 1
+    assert leg["ledger_closed_quantity"] == pytest.approx(1.0)
+
+
+def _routed_collection(by_strategy_filter):
+    """An execution_events collection whose find() answers per query (all fills, or one strategy)."""
+    calls = []
+
+    def find(query, *args, **kwargs):
+        calls.append(query)
+        cursor = MagicMock()
+        cursor.sort.return_value = cursor
+        cursor.to_list = AsyncMock(
+            side_effect=lambda length=None: by_strategy_filter(query, length)
+        )
+        return cursor
+
+    collection = MagicMock()
+    collection.find.side_effect = find
+    return collection, calls
+
+
+@pytest.mark.asyncio
+async def test_filtered_call_takes_its_figures_from_its_own_fills_when_all_fills_are_cut(
+    monkeypatch,
+):
+    """The read of all fills is cut at the cap: the strategy's figures come from a read of ITS fills."""
+    import data_manager.api.app as api_module
+    import data_manager.api.routes.analysis as analysis_route
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    own = [_fill("s1", "buy", 1.0, 100.0, i * 10) for i in range(3)] + [
+        _fill("s1", "sell", 3.0, 101.0, 100)
+    ]
+    # the cut read holds only the first fills of the account, none of them a close of s1
+    cut = [_fill("s2", "buy", 1.0, 100.0, 0)]
+
+    def answer(query, length):
+        return own if query.get("strategy_id") == "s1" else cut
+
+    collection, calls = _routed_collection(answer)
+    api_module.db_manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(db={"execution_events": collection})
+    )
+    monkeypatch.setattr(analysis_route, "_ROUND_MAX_FILLS", 1)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    try:
+        report = await get_closed_rounds(strategy_id="s1", window_days=30.0)
+    finally:
+        api_module.db_manager = None
+
+    assert report["orphan_overlay"] == "disabled_truncated"
+    assert set(report["strategies"]) == {"s1"}
+    assert report["strategies"]["s1"]["closed_rounds"] == 1  # from its own fills
+    assert report["strategies"]["s1"]["fills"] == 4
+    assert report["metadata"]["fills_read"] == 4
+    assert [("strategy_id" in call) for call in calls] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_filtered_call_slices_the_complete_replay_and_keeps_the_totals_of_its_strategy(
+    monkeypatch,
+):
+    import data_manager.api.app as api_module
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0),
+        _fill("s1", "sell", 1.0, 101.0, 5),
+        _fill("s2", "buy", 1.0, 100.0, 0),
+        {"event_type": "filled", "strategy_id": "unknown", "symbol": "ETHUSDT"},
+    ]
+    collection, calls = _routed_collection(lambda query, length: rows)
+    api_module.db_manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(db={"execution_events": collection})
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    try:
+        unfiltered = await get_closed_rounds(strategy_id=None, window_days=30.0)
+        filtered = await get_closed_rounds(strategy_id="s1", window_days=30.0)
+    finally:
+        api_module.db_manager = None
+
+    assert set(filtered["strategies"]) == {"s1"}
+    assert filtered["strategies"]["s1"] == unfiltered["strategies"]["s1"]
+    assert filtered["totals"]["fills"] == 2
+    assert filtered["unattributed"] == {}
+    assert filtered["accounted"] is True
+    assert unfiltered["totals"]["unattributed"] == 1
 
 
 @pytest.mark.asyncio
@@ -350,6 +809,192 @@ def test_fills_without_a_position_side_are_netted_and_counted():
     assert report["accounted"] is True
 
 
+def test_netted_flip_tags_the_flipping_fill_on_the_new_round():
+    book = RoundBook()
+    book.apply(_fill("s1", "buy", 1.0, 100.0, 0, decision_id="E"))
+    book.apply(_fill("s1", "sell", 2.0, 101.0, 1, decision_id="X"))
+    assert book.closed[0].decision_ids == ("E", "X")
+    cycle = book._books[("s1", "ETHUSDT", "NET")].cycle
+    assert cycle is not None
+    assert cycle.decision_ids == ["X"]
+    book.apply(_fill("s1", "buy", 1.0, 100.0, 2, decision_id="Z"))
+    assert cycle.decision_ids == ["X", "Z"]
+
+
+def _flip_rows(fee=True):
+    extra = {"fee": "{}", "fee_asset": "USDT"} if fee else {}
+
+    def with_fee(amount, **kwargs):
+        return {
+            **kwargs,
+            **{k: v.format(amount) if k == "fee" else v for k, v in extra.items()},
+        }
+
+    return [
+        _fill(
+            "s1",
+            "buy",
+            1.0,
+            100.0,
+            0,
+            decision_id="E",
+            position_id="P1",
+            **with_fee("0.10"),
+        ),
+        _fill(
+            "s1",
+            "sell",
+            2.0,
+            101.0,
+            1,
+            decision_id="X",
+            position_id="P1",
+            **with_fee("0.20"),
+        ),
+        _fill(
+            "s1",
+            "buy",
+            1.0,
+            99.0,
+            2,
+            decision_id="Z",
+            position_id="P2",
+            **with_fee("0.10"),
+        ),
+    ]
+
+
+def test_a_netted_flip_does_not_double_count_the_flipping_fills_fee_or_position_id():
+    book = RoundBook()
+    for row in _flip_rows():
+        book.apply(row)
+    first, second = book.closed
+    assert (first.fees, first.fills, first.fee_unknown_fills) == (Decimal("0.30"), 2, 0)
+    assert (second.fees, second.fills, second.fee_unknown_fills) == (
+        Decimal("0.10"),
+        1,
+        0,
+    )
+    assert first.fees + second.fees == Decimal(
+        "0.40"
+    )  # the fill fees, each counted once
+    assert first.position_ids == ("P1",)
+    assert second.position_ids == (
+        "P2",
+    )  # the flipping fill's position id stays with the round it closed
+    assert first.decision_ids == ("E", "X")
+    assert second.decision_ids == (
+        "X",
+        "Z",
+    )  # only its decision id travels to the new round
+
+
+def test_a_netted_flip_does_not_double_count_unknown_fees():
+    book = RoundBook()
+    for row in _flip_rows(fee=False):
+        book.apply(row)
+    first, second = book.closed
+    assert (first.fills, first.fee_unknown_fills) == (2, 2)
+    assert (second.fills, second.fee_unknown_fills) == (1, 1)
+    for closed in book.closed:
+        assert closed.fee_unknown_fills <= closed.fills
+    assert sum(c.fee_unknown_fills for c in book.closed) == 3  # one per fill
+
+
+def test_the_open_round_after_a_flip_carries_no_fee_and_no_position_id_of_the_flipping_fill():
+    book = RoundBook()
+    for row in _flip_rows()[:2]:
+        book.apply(row)
+    cycle = book._books[("s1", "ETHUSDT", "NET")].cycle
+    assert cycle is not None
+    assert (cycle.fees, cycle.fee_unknown_fills, cycle.fills) == (Decimal("0"), 0, 0)
+    assert cycle.position_ids == [] and cycle.decision_ids == ["X"]
+
+
+def _netted_oracle(rows):
+    """The rounds of one netted (strategy, symbol), worked out independently of RoundBook: a fill belongs to the
+    round open before it; a fill that takes the position to zero or across it closes that round, and across it
+    only its decision id starts the next one."""
+    position = 0.0
+    rounds = [
+        {
+            "fees": Decimal("0"),
+            "unknown": 0,
+            "fills": 0,
+            "positions": [],
+            "decisions": [],
+        }
+    ]
+    closed = []
+    for row in rows:
+        current = rounds[-1]
+        current["fills"] += 1
+        if row.get("fee") is None:
+            current["unknown"] += 1
+        else:
+            current["fees"] += abs(Decimal(row["fee"]))
+        for key, bucket in (("position_id", "positions"), ("decision_id", "decisions")):
+            if row.get(key) and row[key] not in current[bucket]:
+                current[bucket].append(row[key])
+        before = position
+        position += row["fill_qty"] if row["side"] == "buy" else -row["fill_qty"]
+        if before != 0 and (position == 0 or (before > 0) != (position > 0)):
+            closed.append(current)
+            fresh = {
+                "fees": Decimal("0"),
+                "unknown": 0,
+                "fills": 0,
+                "positions": [],
+                "decisions": [],
+            }
+            if position != 0 and row.get("decision_id"):
+                fresh["decisions"].append(row["decision_id"])
+            rounds.append(fresh)
+    return closed
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_round_fees_fee_unknowns_and_ids_match_an_independent_oracle_under_random_netted_flips(
+    seed,
+):
+    rng = random.Random(seed)
+    rows = {key: [] for key in (("a", "ETHUSDT"), ("a", "BTCUSDT"), ("b", "ETHUSDT"))}
+    sequence = []
+    for i in range(120):
+        strategy, symbol = rng.choice(list(rows))
+        row = _fill(
+            strategy,
+            rng.choice(["buy", "sell"]),
+            rng.choice([0.5, 1.0, 1.5, 2.0]),
+            100 + rng.random(),
+            i,
+            symbol=symbol,
+            decision_id=f"D{i}",
+            position_id=f"P{rng.randint(1, 6)}",
+        )
+        if rng.random() < 0.8:
+            row["fee"] = f"{rng.randint(1, 99) / 100:.2f}"
+            row["fee_asset"] = "USDT"
+        rows[(strategy, symbol)].append(row)
+        sequence.append(row)
+    book = RoundBook()
+    for row in sequence:
+        book.apply(row)
+    for (strategy, symbol), group in rows.items():
+        expected = _netted_oracle(group)
+        actual = [
+            c for c in book.closed if (c.strategy_id, c.symbol) == (strategy, symbol)
+        ]
+        assert len(actual) == len(expected), (seed, strategy, symbol)
+        for closed, want in zip(actual, expected, strict=True):
+            assert closed.fees == want["fees"], (seed, closed.decision_ids)
+            assert closed.fee_unknown_fills == want["unknown"]
+            assert closed.fills == want["fills"]
+            assert closed.fee_unknown_fills <= closed.fills
+            assert list(closed.position_ids) == want["positions"]
+            assert list(closed.decision_ids) == want["decisions"]
+
+
 def test_hedge_and_netted_fills_stay_fully_accounted_under_random_input():
     rng = random.Random(7)
     rows = []
@@ -371,3 +1016,1263 @@ def test_hedge_and_netted_fills_stay_fully_accounted_under_random_input():
     report = _report(rows)
     assert report["accounted"] is True
     assert report["totals"]["fills"] == 400
+
+
+# --- the per-strategy fields the CIO's posterior and cold-start rules read (cio#297) -----------------
+
+
+def test_report_carries_wins_losses_and_the_round_timestamps():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0),
+        _fill("s1", "sell", 1.0, 110.0, 10),  # win
+        _fill("s1", "buy", 1.0, 100.0, 20),
+        _fill("s1", "sell", 1.0, 90.0, 30),  # loss
+        _fill("s1", "buy", 1.0, 100.0, 40),
+        _fill("s1", "sell", 1.0, 100.0, 50),  # flat: neither
+        _fill("s1", "buy", 1.0, 100.0, 60),  # open round
+    ]
+    stats = _report(rows)["strategies"]["s1"]
+    assert (stats["wins"], stats["losses"], stats["closed_rounds"]) == (1, 1, 3)
+    assert stats["first_fill_at"] == (T0).isoformat()
+    assert stats["last_closed_at"] == (T0 + timedelta(minutes=50)).isoformat()
+    assert (
+        stats["oldest_open_round_opened_at"] == (T0 + timedelta(minutes=60)).isoformat()
+    )
+
+
+def test_a_strategy_with_only_entries_has_no_closed_timestamp_and_an_old_open_round():
+    rows = [_fill("s1", "buy", 1.0, 100.0, i) for i in range(5)]
+    stats = _report(rows)["strategies"]["s1"]
+    assert (stats["wins"], stats["losses"]) == (0, 0)
+    assert stats["last_closed_at"] is None
+    assert (
+        stats["first_fill_at"] == stats["oldest_open_round_opened_at"] == T0.isoformat()
+    )
+
+
+def test_ledger_repository_reads_overlay_inputs_without_writes():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.rows[0] if self.rows else None
+
+        def all(self):
+            return self.rows
+
+        def scalars(self):
+            return self
+
+    repo = LedgerRepository(object(), None)
+
+    def run(statement, _params=None):
+        if "snapshot" in statement:
+            return Result([{"as_of_ms": 1_000}])
+        if "ledger_exchange_positions" in statement:
+            return Result(
+                [{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "1"}]
+            )
+        return Result(["entry-order"])
+
+    repo._run = run
+    assert repo.round_overlay_snapshot() == {
+        "as_of_ms": 1_000,
+        "rows": [{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "1"}],
+    }
+    assert repo.closed_entry_order_ids() == {"entry-order"}
+
+
+@pytest.mark.asyncio
+async def test_endpoint_loads_overlay_inputs_and_reports_fresh_mode(monkeypatch):
+    import data_manager.api.app as api_module
+    import data_manager.db.repositories.ledger_repository as ledger_module
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT", order_id="entry")]
+    cursor = MagicMock()
+    cursor.sort.return_value = cursor
+    cursor.to_list = AsyncMock(return_value=rows)
+    collection = MagicMock()
+    collection.find.return_value = cursor
+
+    class FakeRepository:
+        def __init__(self, *_args):
+            pass
+
+        def round_overlay_snapshot(self):
+            return {"as_of_ms": int(datetime.now(UTC).timestamp() * 1000), "rows": []}
+
+        def closed_entry_order_ids(self):
+            return set()
+
+        async def live_closed_entry_order_ids(self):
+            return set()
+
+    monkeypatch.setattr(ledger_module, "LedgerRepository", FakeRepository)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    api_module.db_manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(db={"execution_events": collection}),
+        mysql_adapter=object(),
+    )
+    try:
+        report = await get_closed_rounds(strategy_id=None, window_days=30.0)
+    finally:
+        api_module.db_manager = None
+    assert report["orphan_overlay"] == "enabled"
+    assert report["exchange_snapshot"] == "fresh"
+    assert report["strategies"]["s1"]["orphaned_lots"] == 1
+
+
+# ----------------------------------------------------------------------------------------------
+# Provability and production shapes (petrosa-data-manager#576, spec 3.8)
+# ----------------------------------------------------------------------------------------------
+OPEN_ROUND_KEYS = {
+    "open_rounds",
+    "oldest_open_round_opened_at",
+    "first_fill_at",
+    "fills_in_open_rounds",
+}
+
+
+def _iceberg_fills():
+    """26 BUY entries and 3 SELLs on BTCUSDT, none carrying a position side (a NET book)."""
+    rows = [
+        _fill(
+            "iceberg_detector",
+            "buy",
+            0.001,
+            100000.0 + i,
+            i * 100,
+            symbol="BTCUSDT",
+            order_id=f"ice-buy-{i}",
+        )
+        for i in range(26)
+    ]
+    rows += [
+        _fill(
+            "iceberg_detector",
+            "sell",
+            0.001,
+            100500.0 + i,
+            3000 + i * 10,
+            symbol="BTCUSDT",
+            order_id=f"ice-sell-{i}",
+        )
+        for i in range(3)
+    ]
+    return rows
+
+
+def _production_fills():
+    rows = _iceberg_fills()
+    # ichimoku: seven closed hedge-mode rounds, then an open one that the exchange still holds
+    for n in range(7):
+        base = 5000 + n * 60
+        rows.append(
+            _fill(
+                "ichimoku",
+                "buy",
+                1.0,
+                2000.0,
+                base,
+                symbol="ETHUSDT",
+                position_side="LONG",
+                order_id=f"ich-in-{n}",
+                fee=0.1,
+                fee_asset="USDT",
+                payload={"position_id": f"ich-{n}", "decision_id": f"dec-{n}"},
+            )
+        )
+        rows.append(
+            _fill(
+                "ichimoku",
+                "sell",
+                1.0,
+                2010.0 - 30 * (n % 2),
+                base + 30,
+                symbol="ETHUSDT",
+                position_side="LONG",
+                order_id=f"ich-out-{n}",
+                fee=0.1,
+                fee_asset="USDT",
+                payload={"position_id": f"ich-{n}", "decision_id": f"dec-{n}"},
+            )
+        )
+    rows.append(
+        _fill(
+            "ichimoku",
+            "buy",
+            2.0,
+            2000.0,
+            6000,
+            symbol="ETHUSDT",
+            position_side="LONG",
+            order_id="ich-open",
+        )
+    )
+    # rsi: entries only, on a leg the exchange no longer holds
+    rows += [
+        _fill(
+            "rsi",
+            "sell",
+            0.5,
+            50.0,
+            200 + i * 30,
+            symbol="SOLUSDT",
+            position_side="SHORT",
+            order_id=f"rsi-{i}",
+        )
+        for i in range(4)
+    ]
+    # volume_surge: a closed round plus entries (netted) on a second symbol
+    rows += [
+        _fill("volume", "buy", 1.0, 10.0, 300, symbol="XRPUSDT", order_id="vol-1"),
+        _fill("volume", "sell", 1.0, 11.0, 320, symbol="XRPUSDT", order_id="vol-2"),
+        _fill("volume", "buy", 3.0, 10.0, 400, symbol="XRPUSDT", order_id="vol-3"),
+    ]
+    return rows
+
+
+def _production_exchange():
+    return _snapshot(
+        rows=[
+            {"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "0.0006"},
+            {"symbol": "ETHUSDT", "position_side": "LONG", "quantity": "2"},
+        ]
+    )
+
+
+def _net_r(book):
+    from data_manager.services.strategy_net_r import score_rounds, strategy_net_r
+
+    return strategy_net_r(score_rounds(book.closed))
+
+
+def test_replay_with_and_without_the_overlay_gives_identical_figures_for_every_strategy():
+    rows = _production_fills()
+    plain = _report(rows)
+    report_mode = _report(
+        rows, exchange=_production_exchange(), closed_entry_orders={"ich-open"}
+    )
+    applied = _report(
+        rows,
+        exchange=_production_exchange(),
+        closed_entry_orders={"ich-open"},
+        apply_overlay=True,
+    )
+
+    assert set(plain["strategies"]) == {"iceberg_detector", "ichimoku", "rsi", "volume"}
+    for strategy, base in plain["strategies"].items():
+        # report mode: every field of the plain report is identical
+        assert {k: report_mode["strategies"][strategy][k] for k in base} == base
+        # apply mode: only the open-round fields may move
+        for key in set(base) - OPEN_ROUND_KEYS:
+            assert applied["strategies"][strategy][key] == base[key], (strategy, key)
+    assert report_mode["totals"] == plain["totals"] == applied["totals"]
+    assert report_mode["unattributed"] == plain["unattributed"]
+    assert report_mode["accounted"] is True
+    assert applied["accounted"] is True
+
+    def book_of(**kwargs):
+        book = RoundBook()
+        for row in sorted(rows, key=lambda r: r["fill_time"]):
+            book.apply(row)
+        before = (repr(book._books), repr(book.closed), _net_r(book))
+        book.report(now=NOW, **kwargs)
+        return before, (repr(book._books), repr(book.closed), _net_r(book))
+
+    before, after = book_of(
+        exchange=_production_exchange(),
+        closed_entry_orders={"ich-open"},
+        apply_overlay=True,
+    )
+    assert before == after  # books, closed rounds and strategy_net_r untouched
+    assert before[2]["strategies"]["ichimoku"]["closed_rounds"] == 7
+
+
+def test_iceberg_oldest_lots_are_orphaned_when_the_exchange_holds_0_0006():
+    rows = _iceberg_fills()
+    exchange = _snapshot(
+        rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "0.0006"}]
+    )
+    plain = _report(rows)["strategies"]["iceberg_detector"]
+    report_mode = _report(rows, exchange=exchange, closed_entry_orders=set())
+    applied = _report(
+        rows, exchange=exchange, closed_entry_orders=set(), apply_overlay=True
+    )
+
+    leg = report_mode["strategies"]["iceberg_detector"]["legs"]["BTCUSDT"]["LONG"]
+    # 26 BUY - 3 SELL (FIFO, oldest lots consumed) = 23 lots of 0.001 open
+    assert leg["open_lot_quantity"] == pytest.approx(0.023)
+    assert leg["exchange_quantity"] == pytest.approx(0.0006)
+    assert leg["held_quantity"] == pytest.approx(0.0006)
+    assert leg["orphaned_quantity"] == pytest.approx(0.0224)
+    # the 22 oldest lots are fully orphaned; the newest one is only partly (0.0004 of 0.001)
+    assert len(leg["orphaned"]) == 23
+    assert leg["orphaned"][0]["quantity"] == pytest.approx(0.0004)  # newest first
+    assert leg["orphaned"][-1]["order_id"] == "ice-buy-3"  # oldest open lot
+    assert leg["held_quantity"] + leg["orphaned_quantity"] == pytest.approx(0.023)
+    # report mode keeps the stale 256 h figures; apply moves to the held lot
+    assert (
+        report_mode["strategies"]["iceberg_detector"]["oldest_open_round_opened_at"]
+        == plain["oldest_open_round_opened_at"]
+    )
+    stats = applied["strategies"]["iceberg_detector"]
+    assert stats["open_rounds"] == 1
+    assert (
+        stats["oldest_open_round_opened_at"]
+        == (T0 + timedelta(minutes=25 * 100)).isoformat()
+    )
+    assert stats["oldest_open_round_opened_at"] != plain["oldest_open_round_opened_at"]
+    assert stats["closed_rounds"] == plain["closed_rounds"]
+
+
+def test_a_net_leg_of_short_lots_is_allocated_on_the_short_side():
+    rows = [
+        _fill("s1", "sell", 1.0, 100.0, 0, symbol="BTCUSDT", order_id="a"),
+        _fill("s1", "sell", 1.0, 100.0, 60, symbol="BTCUSDT", order_id="b"),
+        _fill("s1", "buy", 0.5, 99.0, 90, symbol="BTCUSDT", order_id="c"),
+    ]
+    report = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[{"symbol": "BTCUSDT", "position_side": "SHORT", "quantity": "-0.6"}]
+        ),
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )
+
+    stats = report["strategies"]["s1"]
+    assert set(stats["legs"]["BTCUSDT"]) == {"SHORT"}  # the side of the current lots
+    leg = stats["legs"]["BTCUSDT"]["SHORT"]
+    assert leg["open_lot_quantity"] == pytest.approx(1.5)  # 2.0 sold - 0.5 bought back
+    assert leg["exchange_quantity"] == pytest.approx(0.6)
+    assert leg["held_quantity"] == pytest.approx(0.6)
+    assert leg["orphaned_quantity"] == pytest.approx(0.9)
+    assert stats["open_rounds"] == 1
+    assert (
+        stats["oldest_open_round_opened_at"] == (T0 + timedelta(minutes=60)).isoformat()
+    )
+
+
+def test_report_and_apply_differ_only_in_the_open_round_fields_on_multi_lot_books():
+    rows = (
+        [
+            _fill(
+                "a", "buy", 1.0, 100.0, i * 30, symbol="BTCUSDT", position_side="LONG"
+            )
+            for i in range(4)
+        ]
+        + [
+            _fill(
+                "b",
+                "buy",
+                2.0,
+                100.0,
+                15 + i * 30,
+                symbol="BTCUSDT",
+                position_side="LONG",
+            )
+            for i in range(3)
+        ]
+        + [_fill("a", "buy", 1.0, 5.0, 10, symbol="ETHUSDT", position_side="LONG")]
+    )
+    exchange = _snapshot(
+        rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "3"}]
+    )
+    plain = _report(rows)
+    report_mode = _report(rows, exchange=exchange, closed_entry_orders=set())
+    applied = _report(
+        rows, exchange=exchange, closed_entry_orders=set(), apply_overlay=True
+    )
+
+    for strategy in ("a", "b"):
+        base = plain["strategies"][strategy]
+        in_report = report_mode["strategies"][strategy]
+        in_apply = applied["strategies"][strategy]
+        assert {k: in_report[k] for k in base} == base
+        assert (
+            in_report["legs"] == in_apply["legs"]
+        )  # the same allocation in both modes
+        assert in_report["orphaned_quantity"] == in_apply["orphaned_quantity"]
+    # BTCUSDT: lots of a at 0,30,60,90 and of b at 15,45,75 (2.0 each); the exchange holds 3.0 of the newest
+    b_leg = applied["strategies"]["b"]["legs"]["BTCUSDT"]["LONG"]
+    a_leg = applied["strategies"]["a"]["legs"]["BTCUSDT"]["LONG"]
+    assert b_leg["held_quantity"] + a_leg["held_quantity"] == pytest.approx(3.0)
+    assert b_leg["held_quantity"] == pytest.approx(2.0)  # b@75 (2.0) is the newest lot
+    assert a_leg["held_quantity"] == pytest.approx(1.0)  # a@90 (1.0)
+    # a: the BTCUSDT book keeps its held lot (the newest, minute 90); its ETHUSDT lot is orphaned (no row)
+    assert applied["strategies"]["a"]["open_rounds"] == 1
+    assert (
+        applied["strategies"]["a"]["oldest_open_round_opened_at"]
+        == (T0 + timedelta(minutes=90)).isoformat()
+    )
+    assert applied["strategies"]["a"]["fills_in_orphaned_rounds"] == 1
+    assert applied["accounted"] is True
+
+
+def test_a_real_late_exit_after_the_snapshot_closes_the_orphaned_lot():
+    entry = _fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT", order_id="entry")
+    snapshot_at = T0 + timedelta(hours=4)
+    now = snapshot_at + timedelta(minutes=10)
+    exchange = _snapshot(
+        at=snapshot_at,
+        rows=[],  # flat at the snapshot: the lot is orphaned
+    )
+    late_exit = _fill(
+        "s1", "sell", 1.0, 101.0, 4 * 60 + 5, symbol="BTCUSDT", order_id="late-exit"
+    )
+
+    before = build_report(
+        [entry],
+        now=now,
+        exchange=exchange,
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )["strategies"]["s1"]
+    after = build_report(
+        [entry, late_exit],
+        now=now,
+        exchange=exchange,
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )
+
+    assert before["orphaned_lots"] == 1
+    assert before["open_rounds"] == 0
+    stats = after["strategies"]["s1"]
+    assert stats["closed_rounds"] == 1
+    assert stats["orphaned_lots"] == 0
+    assert stats["open_rounds"] == 0
+    assert after["unattributed"] == {}  # no exit_without_entry noise
+    assert after["accounted"] is True
+    assert "SHORT" not in stats["legs"].get(
+        "BTCUSDT", {}
+    )  # no ghost short on a NET book
+
+
+def test_apply_mode_counts_the_fills_of_a_fully_orphaned_book_so_the_check_balances():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT"),
+        _fill("s1", "buy", 1.0, 100.0, 10, symbol="BTCUSDT"),
+    ]
+    applied = _report(
+        rows, exchange=_snapshot(rows=[]), closed_entry_orders=set(), apply_overlay=True
+    )
+
+    stats = applied["strategies"]["s1"]
+    assert stats["open_rounds"] == 0
+    assert stats["fills_in_open_rounds"] == 0
+    assert stats["fills_in_orphaned_rounds"] == 2
+    assert applied["accounted"] is True
+    # report mode and the plain report are unchanged: no new field, the fills stay in the open round
+    plain = _report(rows)["strategies"]["s1"]
+    report_mode = _report(rows, exchange=_snapshot(rows=[]), closed_entry_orders=set())[
+        "strategies"
+    ]["s1"]
+    assert "fills_in_orphaned_rounds" not in report_mode
+    assert report_mode["fills_in_open_rounds"] == plain["fills_in_open_rounds"] == 2
+
+
+def test_a_lot_orphaned_to_within_the_tolerance_is_not_an_open_round():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT")]
+    applied = _report(
+        rows,
+        exchange=_snapshot(
+            rows=[{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": "1e-12"}]
+        ),
+        closed_entry_orders=set(),
+        apply_overlay=True,
+    )
+
+    stats = applied["strategies"]["s1"]
+    assert stats["open_rounds"] == 0
+    assert stats["oldest_open_round_opened_at"] is None
+    assert stats["fills_in_orphaned_rounds"] == 1
+    assert applied["accounted"] is True
+
+
+def test_decimal_float_dust_closes_a_round():
+    stats = _report(
+        [
+            _fill("s1", "buy", 0.1, 100.0, 0),
+            _fill("s1", "buy", 0.2, 100.0, 1),
+            _fill("s1", "sell", 0.3, 90.0, 2),
+        ]
+    )["strategies"]["s1"]
+
+    assert stats["closed_rounds"] == 1
+    assert stats["open_rounds"] == 0
+    assert stats["losses"] == 1
+    assert stats["realized_pnl_closed_rounds"] == pytest.approx(-3.0)
+
+
+def test_decimal_float_dust_closes_a_split_exit_round():
+    stats = _report(
+        [
+            _fill("s1", "buy", 0.3, 100.0, 0),
+            _fill("s1", "sell", 0.1, 90.0, 1),
+            _fill("s1", "sell", 0.2, 90.0, 2),
+        ]
+    )["strategies"]["s1"]
+
+    assert stats["closed_rounds"] == 1
+    assert stats["open_rounds"] == 0
+    assert stats["losses"] == 1
+    assert stats["realized_pnl_closed_rounds"] == pytest.approx(-3.0)
+
+
+def test_large_quantity_dust_closes_a_round():
+    stats = _report(
+        [
+            _fill("s1", "buy", 50_000_000.1, 100.0, 0),
+            _fill("s1", "buy", 0.2, 100.0, 1),
+            _fill("s1", "sell", 50_000_000.3, 90.0, 2),
+        ]
+    )["strategies"]["s1"]
+
+    assert stats["closed_rounds"] == 1
+    assert stats["open_rounds"] == 0
+
+
+def test_real_hedge_remainder_stays_open():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0, position_side="LONG"),
+        _fill(
+            "s1",
+            "sell",
+            0.99999999,
+            90.0,
+            1,
+            position_side="LONG",
+        ),
+    ]
+    book = RoundBook()
+    for row in rows:
+        book.apply(row)
+    stats = _report(rows)["strategies"]["s1"]
+
+    assert stats["closed_rounds"] == 0
+    assert stats["open_rounds"] == 1
+    open_lots = book.open_lots("s1")
+    assert len(open_lots) == 1
+    assert open_lots[0][:2] == ("ETHUSDT", "LONG")
+    assert open_lots[0][2].qty == pytest.approx(1e-8)
+
+
+def test_integer_quantities_are_unchanged_when_overlay_is_off_or_report_only():
+    rows = [
+        _fill("s1", "buy", 2, 100, 0, symbol="BTCUSDT"),
+        _fill("s1", "sell", 1, 110, 1, symbol="BTCUSDT"),
+        _fill("s2", "buy", 2, 100, 0, symbol="ETHUSDT", position_side="LONG"),
+        _fill("s2", "sell", 1, 110, 1, symbol="ETHUSDT", position_side="LONG"),
+    ]
+    plain = _report(rows)
+    report_mode = _report(rows, exchange=_snapshot(rows=[]), closed_entry_orders=set())
+    for result in (plain, report_mode):
+        assert _accounting_projection(result) == INTEGER_FLOAT_BOOK_GOLDEN
+
+
+def _leg_oracle(rows):
+    lots = []
+    realized = Decimal("0")
+    fills = 0
+    closed = []
+    for row in rows:
+        quantity = Decimal(str(row["fill_qty"]))
+        if row["side"] == "buy":
+            fills += 1
+            lots.append([quantity, Decimal(str(row["fill_price"]))])
+            continue
+        if not lots:
+            continue
+        fills += 1
+        remaining = quantity
+        while remaining > 0 and lots:
+            lot_quantity, lot_price = lots[0]
+            take = min(lot_quantity, remaining)
+            realized += (Decimal(str(row["fill_price"])) - lot_price) * take
+            lot_quantity -= take
+            remaining -= take
+            if lot_quantity <= 0:
+                lots.pop(0)
+            else:
+                lots[0][0] = lot_quantity
+        if not lots and fills:
+            closed.append((realized, fills))
+            realized = Decimal("0")
+            fills = 0
+    return closed
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_hedge_fifo_fuzz_matches_the_independent_leg_model(seed):
+    rng = random.Random(seed)
+    rows = [
+        _fill(
+            "s1",
+            rng.choice(["buy", "sell"]),
+            rng.choice([0.1, 0.2, 0.3, 0.4]),
+            rng.choice([90.0, 100.0, 110.0]),
+            index,
+            symbol="BTCUSDT",
+            position_side="LONG",
+        )
+        for index in range(100)
+    ]
+    book = RoundBook()
+    for row in rows:
+        book.apply(row)
+    expected = _leg_oracle(rows)
+
+    assert len(book.closed) == len(expected)
+    for actual, (realized, fills) in zip(book.closed, expected, strict=True):
+        assert actual.realized == pytest.approx(float(realized))
+        assert actual.fills == fills
+
+
+# ----------------------------------------------------------------------------------------------
+# dm#603 F1: the closed entry order ids come from the LIVE Mongo position stores too
+# ----------------------------------------------------------------------------------------------
+class _FakeCursor:
+    def __init__(self, rows):
+        self.rows = rows
+        self.limit_value = None
+        self.batch_size_value = None
+
+    def limit(self, value):
+        self.limit_value = value
+        return self
+
+    def batch_size(self, value):
+        self.batch_size_value = value
+        return self
+
+    async def to_list(self, length=None):
+        return list(self.rows[:length] if length is not None else self.rows)
+
+
+class _FakeCollection:
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+        self.cursor = None
+
+    def find(self, query, projection=None):
+        self.calls.append((query, projection))
+        self.cursor = _FakeCursor(self.rows)
+        return self.cursor
+
+
+class _StatusFilteringCollection:
+    """Honours the Mongo ``status`` ``$in`` filter so a real-exit ``closed`` row can be shown excluded."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+        self.cursors = []
+
+    def find(self, query, projection=None):
+        self.calls.append((query, projection))
+        cursor = _FakeCursor(
+            [row for row in self.rows if row.get("status") == query["status"]]
+        )
+        self.cursors.append(cursor)
+        return cursor
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_read_both_mongo_position_stores():
+    from data_manager.db.repositories.ledger_repository import (
+        EXTERNAL_CLOSE_POSITION_STATUSES,
+        LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT,
+        LedgerRepository,
+    )
+
+    positions = _FakeCollection([{"entry_order_id": "p1"}, {"entry_order_id": 42}])
+    strategy_positions = _FakeCollection(
+        [{"entry_order_id": "sp1"}, {"entry_order_id": None}, {}]
+    )
+    repo = LedgerRepository(
+        None,
+        SimpleNamespace(
+            db={"positions": positions, "strategy_positions": strategy_positions}
+        ),
+    )
+    assert await repo.live_closed_entry_order_ids() == {"p1", "42", "sp1"}
+    assert EXTERNAL_CLOSE_POSITION_STATUSES == (
+        "closed_externally",
+        "reconciled_to_exchange",
+    )
+    assert "closed" not in EXTERNAL_CLOSE_POSITION_STATUSES
+    for collection in (positions, strategy_positions):
+        # One flat equality per status, never a $in (#955).
+        assert [query for query, _ in collection.calls] == [
+            {"status": status, "entry_order_id": {"$ne": None}}
+            for status in EXTERNAL_CLOSE_POSITION_STATUSES
+        ]
+        assert all(p == {"entry_order_id": 1, "_id": 0} for _, p in collection.calls)
+        assert collection.cursor.limit_value <= LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
+        assert collection.cursor.batch_size_value == 5000
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_reject_an_unbounded_result():
+    from data_manager.db.repositories.ledger_repository import (
+        LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT,
+        LedgerRepository,
+    )
+
+    rows = [
+        {"entry_order_id": str(index)}
+        for index in range(LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1)
+    ]
+    repo = LedgerRepository(
+        None,
+        SimpleNamespace(
+            db={
+                "positions": _FakeCollection(rows),
+                "strategy_positions": _FakeCollection([]),
+            }
+        ),
+    )
+    with pytest.raises(RuntimeError, match="exceeded"):
+        await repo.live_closed_entry_order_ids()
+
+
+@pytest.mark.asyncio
+async def test_live_closed_ids_drop_real_exits_but_keep_ghost_and_reconciler_closes():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    positions = _StatusFilteringCollection(
+        [
+            {"entry_order_id": "real-exit", "status": "closed"},
+            {"entry_order_id": "ghost", "status": "closed_externally"},
+            {"entry_order_id": "reconciled", "status": "reconciled_to_exchange"},
+        ]
+    )
+    repo = LedgerRepository(
+        None,
+        SimpleNamespace(
+            db={"positions": positions, "strategy_positions": _FakeCollection([])}
+        ),
+    )
+    assert await repo.live_closed_entry_order_ids() == {"ghost", "reconciled"}
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_fail_loudly_without_mongo():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    with pytest.raises(RuntimeError, match="MongoDB is not available"):
+        await LedgerRepository(None, None).live_closed_entry_order_ids()
+
+
+def _overlay_route_case(monkeypatch, *, historic, live):
+    """/analysis/rounds with one entry fill and an exchange snapshot that holds nothing of it."""
+    import data_manager.api.app as api_module
+    import data_manager.db.repositories.ledger_repository as ledger_module
+
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0, symbol="BTCUSDT", order_id="entry")]
+    cursor = MagicMock()
+    cursor.sort.return_value = cursor
+    cursor.to_list = AsyncMock(return_value=rows)
+    collection = MagicMock()
+    collection.find.return_value = cursor
+    seen = {}
+
+    class FakeRepository:
+        def __init__(self, mysql, mongodb):
+            seen["mongodb"] = mongodb
+
+        def round_overlay_snapshot(self):
+            return {"as_of_ms": int(datetime.now(UTC).timestamp() * 1000), "rows": []}
+
+        def closed_entry_order_ids(self):
+            return set(historic)
+
+        async def live_closed_entry_order_ids(self):
+            if isinstance(live, Exception):
+                raise live
+            return set(live)
+
+    monkeypatch.setattr(ledger_module, "LedgerRepository", FakeRepository)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mongodb = SimpleNamespace(db={"execution_events": collection})
+    api_module.db_manager = SimpleNamespace(
+        mongodb_adapter=mongodb, mysql_adapter=object()
+    )
+    return api_module, seen, mongodb
+
+
+@pytest.mark.asyncio
+async def test_rounds_read_timeout_returns_partial_report(monkeypatch):
+    import data_manager.api.app as api_module
+    import data_manager.api.routes.analysis as analysis_route
+
+    class TimeoutCollection:
+        def find(self, query, projection=None):
+            assert query["timestamp"]["$gte"] < query["timestamp"]["$lte"]
+            assert projection["payload"] == 1
+            raise NetworkTimeout("read timed out")
+
+    mongodb = SimpleNamespace(db={"execution_events": TimeoutCollection()})
+    api_module.db_manager = SimpleNamespace(mongodb_adapter=mongodb)
+    monkeypatch.setattr(analysis_route, "_round_overlay_mode", lambda: "off")
+    try:
+        report = await analysis_route.get_closed_rounds(
+            strategy_id="order_flow_imbalance", window_days=90.0
+        )
+    finally:
+        api_module.db_manager = None
+
+    assert report["status"] == "partial"
+    assert report["metadata"]["covered_window"]["start"]
+    assert report["metadata"]["covered_window"]["end"]
+
+
+@pytest.mark.asyncio
+async def test_an_entry_closed_only_in_the_live_store_is_ledger_closed_not_an_orphan(
+    monkeypatch,
+):
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    api_module, seen, mongodb = _overlay_route_case(
+        monkeypatch, historic=[], live=["entry"]
+    )
+    try:
+        report = await get_closed_rounds(strategy_id=None, window_days=30.0)
+    finally:
+        api_module.db_manager = None
+    stats = report["strategies"]["s1"]
+    assert stats["orphaned_lots"] == 0
+    assert stats["ledger_closed_rounds"] == 1
+    assert seen["mongodb"] is mongodb  # the repository is given the live store
+
+
+@pytest.mark.asyncio
+async def test_an_entry_closed_only_in_the_historic_tables_stays_ledger_closed(
+    monkeypatch,
+):
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    api_module, _, _ = _overlay_route_case(monkeypatch, historic=["entry"], live=[])
+    try:
+        report = await get_closed_rounds(strategy_id=None, window_days=30.0)
+    finally:
+        api_module.db_manager = None
+    assert report["strategies"]["s1"]["ledger_closed_rounds"] == 1
+    assert report["strategies"]["s1"]["orphaned_lots"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_entry_closed_nowhere_is_still_an_orphan(monkeypatch):
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    api_module, _, _ = _overlay_route_case(
+        monkeypatch, historic=["other"], live=["another"]
+    )
+    try:
+        report = await get_closed_rounds(strategy_id=None, window_days=30.0)
+    finally:
+        api_module.db_manager = None
+    assert report["strategies"]["s1"]["orphaned_lots"] == 1
+    assert report["strategies"]["s1"]["ledger_closed_rounds"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_live_store_leaves_the_overlay_off_instead_of_false_orphans(
+    monkeypatch,
+):
+    from data_manager.api.routes.analysis import get_closed_rounds
+
+    # The entry is closed ONLY in the live store, the live read fails and the exchange is flat: the lot must not be
+    # classified as orphaned (the overlay is skipped, the report is partial).
+    api_module, _, _ = _overlay_route_case(
+        monkeypatch, historic=[], live=RuntimeError("mongo down")
+    )
+    try:
+        report = await get_closed_rounds(strategy_id=None, window_days=30.0)
+    finally:
+        api_module.db_manager = None
+    assert report["orphan_overlay"] == "partial"
+    assert report["status"] == "partial"
+    assert report["strategies"]["s1"].get("orphaned_lots", 0) == 0
+
+
+def _ms(at):
+    return int(at.timestamp() * 1000)
+
+
+def _position_row(symbol="ETHUSDT", leg="LONG", quantity=0.0, mark=110.0):
+    return {
+        "symbol": symbol,
+        "position_side": leg,
+        "quantity": quantity,
+        "mark_price": mark,
+    }
+
+
+def _history(rows, cut_over=T0, at=T0 + timedelta(minutes=5)):
+    return {
+        "cut_over_ms": _ms(cut_over),
+        "snapshots": [{"as_of_ms": _ms(at), "rows": rows}],
+    }
+
+
+def test_a_post_cut_over_round_closes_synthetically_at_the_mark():
+    rows = [_fill("s", "buy", 1.0, 100.0, 1, position_side="LONG")]
+    report = _report(rows, exchange_history=_history([_position_row()]))
+    strategy = report["strategies"]["s"]
+    assert strategy["closed_rounds"] == 1
+    assert strategy["synthetic_rounds"] == 1
+    assert strategy["realized_pnl_closed_rounds"] == pytest.approx(10.0)
+    assert strategy["fills_in_excluded_pre_history_rounds"] == 0
+    assert report["accounted"] is True
+
+
+def test_a_pre_cut_over_round_is_excluded_not_counted():
+    rows = [_fill("s", "buy", 1.0, 100.0, -10, position_side="LONG")]
+    report = _report(rows, exchange_history=_history([_position_row()]))
+    strategy = report["strategies"]["s"]
+    assert strategy["closed_rounds"] == 0
+    assert strategy["synthetic_rounds"] == 0
+    assert strategy["excluded_pre_history_rounds"] == 1
+    assert strategy["excluded_pre_history_lots"] == 1
+    assert strategy["fills_in_excluded_pre_history_rounds"] == 2
+    assert strategy["realized_pnl_closed_rounds"] == 0
+    assert report["accounted"] is True
+
+
+def test_the_excess_closes_the_oldest_lots_first_across_strategies():
+    rows = [
+        _fill("old", "buy", 1.0, 100.0, 1, position_side="LONG"),
+        _fill("new", "buy", 1.0, 100.0, 2, position_side="LONG"),
+    ]
+    history = _history([_position_row(quantity=1.0)])
+    report = _report(rows, exchange_history=history)
+    assert report["strategies"]["old"]["closed_rounds"] == 1
+    assert report["strategies"]["old"]["synthetic_rounds"] == 1
+    assert report["strategies"]["new"]["closed_rounds"] == 0
+    assert report["accounted"] is True
+
+
+def test_no_exchange_history_leaves_the_book_untouched():
+    rows = [_fill("s", "buy", 1.0, 100.0, 1, position_side="LONG")]
+    report = _report(rows, exchange_history={"cut_over_ms": None, "snapshots": []})
+    assert report["strategies"]["s"]["closed_rounds"] == 0
+    assert report["strategies"]["s"]["synthetic_rounds"] == 0
+    assert report["accounted"] is True
+
+
+def test_a_symbol_the_exchange_stops_reporting_closes_at_the_last_seen_mark():
+    rows = [_fill("s", "buy", 1.0, 100.0, 1, position_side="LONG")]
+    history = {
+        "cut_over_ms": _ms(T0),
+        "snapshots": [
+            {
+                "as_of_ms": _ms(T0 + timedelta(minutes=5)),
+                "rows": [_position_row(mark=120.0)],
+            },
+            {"as_of_ms": _ms(T0 + timedelta(minutes=10)), "rows": []},
+        ],
+    }
+    report = _report(rows, exchange_history=history)
+    strategy = report["strategies"]["s"]
+    assert strategy["closed_rounds"] == 1
+    assert strategy["synthetic_rounds"] == 1
+    assert strategy["realized_pnl_closed_rounds"] == pytest.approx(20.0)
+    assert report["accounted"] is True
+
+
+def test_a_real_replayable_exit_wins_over_a_later_snapshot_decrease():
+    rows = [
+        _fill("s", "buy", 1.0, 100.0, 1, position_side="LONG"),
+        _fill("s", "sell", 1.0, 105.0, 2, position_side="LONG"),
+    ]
+    history = {
+        "cut_over_ms": _ms(T0),
+        "snapshots": [
+            {
+                "as_of_ms": _ms(T0 + timedelta(minutes=5)),
+                "rows": [_position_row(quantity=1.0)],
+            },
+            {"as_of_ms": _ms(T0 + timedelta(minutes=10)), "rows": []},
+        ],
+    }
+    report = _report(rows, exchange_history=history)
+    assert report["strategies"]["s"]["synthetic_rounds"] == 0
+    assert report["strategies"]["s"]["realized_pnl_closed_rounds"] == pytest.approx(5.0)
+    assert report["accounted"] is True
+
+
+def test_synthetic_exit_closes_the_short_residual_after_a_netted_flip():
+    rows = [
+        _fill("s", "buy", 1.0, 100.0, 1),
+        _fill("s", "sell", 2.0, 110.0, 2),
+    ]
+    history = {
+        "cut_over_ms": _ms(T0),
+        "snapshots": [
+            {
+                "as_of_ms": _ms(T0 + timedelta(minutes=5)),
+                "rows": [
+                    {
+                        "symbol": "ETHUSDT",
+                        "position_side": "SHORT",
+                        "quantity": -1.0,
+                        "mark_price": 105.0,
+                    }
+                ],
+            },
+            {"as_of_ms": _ms(T0 + timedelta(minutes=10)), "rows": []},
+        ],
+    }
+    book = replay_book(rows, exchange_history=history)
+    assert book.closed
+    assert [round.synthetic for round in book.closed] == [False, True]
+    assert book.closed[-1].realized == pytest.approx(5.0)
+    assert book.report(now=T0 + timedelta(days=1))["accounted"] is True
+
+
+def test_round_exchange_history_groups_the_series_and_finds_the_cut_over():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.rows[0] if self.rows else None
+
+        def all(self):
+            return self.rows
+
+    repo = LedgerRepository(object(), None)
+
+    calls = []
+
+    def run(statement, _params=None):
+        calls.append(statement)
+        return Result(
+            [
+                {"row_kind": "snapshot", "as_of_ms": 1_000},
+                {"row_kind": "snapshot", "as_of_ms": 2_000},
+                {"row_kind": "snapshot", "as_of_ms": 3_000},
+                {
+                    "row_kind": "position",
+                    "as_of_ms": 1_000,
+                    "symbol": "BTCUSDT",
+                    "position_side": "LONG",
+                    "quantity": "1",
+                    "mark_price": "100",
+                },
+                {
+                    "row_kind": "position",
+                    "as_of_ms": 2_000,
+                    "symbol": "BTCUSDT",
+                    "position_side": "LONG",
+                    "quantity": "0",
+                    "mark_price": "110",
+                },
+            ]
+        )
+
+    repo._run = run
+    history = repo.round_exchange_history()
+    assert len(calls) == 1
+    assert history["cut_over_ms"] == 1_000
+    assert [s["as_of_ms"] for s in history["snapshots"]] == [1_000, 2_000, 3_000]
+    assert history["snapshots"][1]["rows"][0]["mark_price"] == "110"
+
+    version, combined_history = repo.round_exchange_history_with_version()
+    assert len(calls) == 2
+    assert version == (1_000, 3_000, 3)
+    assert combined_history == history
+
+
+def test_round_exchange_history_keeps_an_empty_snapshot_timestamp():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.rows[0] if self.rows else None
+
+        def all(self):
+            return self.rows
+
+    repo = LedgerRepository(object(), None)
+
+    def run(statement, _params=None):
+        return Result(
+            [
+                {"row_kind": "snapshot", "as_of_ms": 1_000},
+                {"row_kind": "snapshot", "as_of_ms": 2_000},
+                {
+                    "row_kind": "position",
+                    "as_of_ms": 1_000,
+                    "symbol": "BTCUSDT",
+                    "position_side": "LONG",
+                    "quantity": "1",
+                    "mark_price": "100",
+                },
+            ]
+        )
+
+    repo._run = run
+    history = repo.round_exchange_history()
+    assert history["snapshots"][1] == {"as_of_ms": 2_000, "rows": []}
+
+
+def test_round_exchange_history_without_snapshots_is_empty():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.rows[0] if self.rows else None
+
+        def all(self):
+            return self.rows
+
+    repo = LedgerRepository(object(), None)
+    calls = []
+
+    def run(statement, _params=None):
+        calls.append(statement)
+        return Result([])
+
+    repo._run = run
+    assert repo.round_exchange_history() == {"cut_over_ms": None, "snapshots": []}
+    assert len(calls) == 1
+
+
+def test_fuzz_synthetic_exits_always_leave_the_book_accounted():
+    """An independent model over random fills and snapshots (petrosa-data-manager#603).
+
+    Whatever the sequence of entries, exits, partial lots and exchange quantity drops, the one canonical
+    replay must still account for every fill: closed + open + orphaned + excluded == attributed.
+    """
+    rng = random.Random(603)
+    for _ in range(80):
+        rows = []
+        minute = 0
+        for _ in range(rng.randint(1, 8)):
+            minute += rng.randint(1, 3)
+            rows.append(
+                _fill(
+                    "s",
+                    rng.choice(["buy", "sell"]),
+                    rng.randint(1, 3),
+                    100.0 + rng.random(),
+                    minute,
+                    position_side="LONG",
+                )
+            )
+        snapshots = [
+            {
+                "as_of_ms": _ms(T0 + timedelta(minutes=100 + step)),
+                "rows": [
+                    {
+                        "symbol": "ETHUSDT",
+                        "position_side": "LONG",
+                        "quantity": rng.choice([0, 1, 2, 3]),
+                        "mark_price": 105.0,
+                    }
+                ],
+            }
+            for step in range(rng.randint(1, 3))
+        ]
+        history = {
+            "cut_over_ms": _ms(T0 - timedelta(minutes=1)),
+            "snapshots": snapshots,
+        }
+        report = _report(rows, exchange_history=history)
+        assert report["accounted"] is True
+
+
+def test_independent_fifo_model_matches_monotonic_snapshot_exits():
+    rng = random.Random(603_2)
+    for _ in range(40):
+        rows = []
+        total = 0
+        for index in range(rng.randint(1, 6)):
+            quantity = rng.randint(1, 3)
+            total += quantity
+            rows.append(
+                _fill(
+                    "s", "buy", quantity, 100.0 + index, index + 1, position_side="LONG"
+                )
+            )
+        first = rng.randint(0, total)
+        second = rng.randint(0, first)
+        history = {
+            "cut_over_ms": _ms(T0),
+            "snapshots": [
+                {
+                    "as_of_ms": _ms(T0 + timedelta(minutes=10)),
+                    "rows": [_position_row(quantity=first)],
+                },
+                {
+                    "as_of_ms": _ms(T0 + timedelta(minutes=20)),
+                    "rows": [_position_row(quantity=second)],
+                },
+            ],
+        }
+        book = replay_book(rows, exchange_history=history)
+        expected = total - second
+        actual = sum(
+            _number(row.get("fill_qty")) or 0.0
+            for row in build_synthetic_exits(rows, history)
+        )
+        assert actual == pytest.approx(expected)
+        assert book.report(now=T0 + timedelta(days=1))["accounted"] is True
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_limit_counts_rows_across_statuses(
+    monkeypatch,
+):
+    """#955: two reads per store (one per status) share one row cap, so splitting by status cannot lift it."""
+    from data_manager.db.repositories import ledger_repository
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    monkeypatch.setattr(ledger_repository, "LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT", 3)
+    positions = _StatusFilteringCollection(
+        [
+            {"status": "closed_externally", "entry_order_id": "a"},
+            {"status": "closed_externally", "entry_order_id": "b"},
+            {"status": "reconciled_to_exchange", "entry_order_id": "c"},
+            {"status": "reconciled_to_exchange", "entry_order_id": "d"},
+        ]
+    )
+    repo = LedgerRepository(
+        None,
+        SimpleNamespace(
+            db={"positions": positions, "strategy_positions": _FakeCollection([])}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="exceeded 3 rows"):
+        await repo.live_closed_entry_order_ids()
+    # The second read asks for no more than what is left of the cap, plus the sentinel row.
+    assert positions.cursors[1].limit_value == 2

@@ -14,7 +14,17 @@ from pydantic import BaseModel, Field
 
 # `event_type` must match the publisher contract — kept as a constant set so
 # we can validate without coupling to an Enum (publishers may add new ones).
-KNOWN_EVENT_TYPES = {"placed", "filled", "rejected", "partial_fill"}
+KNOWN_EVENT_TYPES = {
+    "placed",
+    "filled",
+    "rejected",
+    "partial_fill",
+    "position_closed",
+    "position_force_closed_no_stops",
+    "unattributed_exchange_close",
+}
+
+DECISION_BOUND_EVENT_TYPES = {"placed", "filled", "rejected", "partial_fill"}
 
 
 class ExecutionEvent(BaseModel):
@@ -22,12 +32,12 @@ class ExecutionEvent(BaseModel):
 
     Publisher is `petrosa-tradeengine`. Aligns with the cross-service
     identifier contract (petrosa_k8s/docs/cross-service-identifier-contract.md):
-    `decision_id` is required so that order outcomes can be joined back to
-    the CIO decision that produced them. `order_id` and `event_type` are
-    also required for the audit-trail to be meaningful.
+    Order outcomes require `decision_id` so they can be joined back to the CIO
+    decision that produced them. Close notifications may be unattributed and
+    therefore carry an empty decision or order identifier.
     """
 
-    decision_id: str = Field(..., description="CIO decision identifier")
+    decision_id: str = Field(default="", description="CIO decision identifier")
     strategy_id: str = Field(..., description="Strategy that produced the decision")
     order_id: str = Field(..., description="Exchange / engine order identifier")
     event_type: str = Field(
@@ -71,13 +81,31 @@ class ExecutionEvent(BaseModel):
     )
 
     @staticmethod
+    def validation_error_field(msg_data: dict[str, Any]) -> str | None:
+        """Return the first missing required field for an execution event."""
+        if not (msg_data.get("strategy_id") or msg_data.get("strategy")):
+            return "strategy_id"
+        event_type = msg_data.get("event_type")
+        if not isinstance(event_type, str) or not event_type:
+            return "event_type"
+        if event_type in DECISION_BOUND_EVENT_TYPES:
+            if not msg_data.get("decision_id"):
+                return "decision_id"
+            if not msg_data.get("order_id"):
+                return "order_id"
+        if not msg_data.get("timestamp"):
+            return "timestamp"
+        return None
+
+    @staticmethod
     def from_nats_message(
         msg_data: dict[str, Any], subject: str | None = None
     ) -> "ExecutionEvent | None":
         """Parse a NATS JSON body into an ExecutionEvent. Returns None if invalid.
 
-        Required: `decision_id`, `strategy_id`, `order_id`, `event_type`,
-        `timestamp`. All others are best-effort.
+        Order events require `decision_id`, `strategy_id`, `order_id`,
+        `event_type`, and `timestamp`. Close notifications may omit the first
+        two identifiers because they can be unattributed.
         """
         decision_id = msg_data.get("decision_id")
         strategy_id = msg_data.get("strategy_id") or msg_data.get("strategy")
@@ -85,9 +113,7 @@ class ExecutionEvent(BaseModel):
         event_type = msg_data.get("event_type")
         raw_ts = msg_data.get("timestamp")
 
-        if not decision_id or not strategy_id or not order_id or not event_type:
-            return None
-        if not raw_ts:
+        if ExecutionEvent.validation_error_field(msg_data):
             return None
 
         try:
