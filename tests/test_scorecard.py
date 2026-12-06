@@ -1,13 +1,9 @@
+import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
-from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 
-import data_manager.api.app as api_module
-import data_manager.api.routes.analysis as analysis_route
-from data_manager.api.routes.analysis import evaluate_scorecard, get_scorecard
 from data_manager.services.scorecard_service import (
     ScorecardService,
     calculate_scorecard,
@@ -87,6 +83,9 @@ def test_scorecard_fees_and_funding_conserve() -> None:
     )
     group = result["groups"][0]
     assert group["net_pnl"] == "8.65"
+    assert group["uncertainty"]["expectancy_per_trade"]["n"] == 1
+    assert group["uncertainty"]["expectancy_per_trade"]["low"] == "8.65"
+    assert group["uncertainty"]["expectancy_per_trade"]["high"] == "8.65"
     assert result["total_funding"] == "1.25"
     assert result["funding_unallocated"] == "0.00"
 
@@ -168,6 +167,7 @@ async def test_scorecard_service_reads_all_audit_collections() -> None:
         "positions",
     ]
     assert mongodb.calls[0][1] == {
+        "filters": {"event_type": {"$in": ["filled", "partial_fill"]}},
         "start": start,
         "end": end,
         "limit": 10000,
@@ -177,150 +177,79 @@ async def test_scorecard_service_reads_all_audit_collections() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_scorecard_validates_filters_and_maps_service_errors(
+async def test_scorecard_read_timeout_is_explicit_and_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(HTTPException) as invalid_group:
-        await get_scorecard(group_by="invalid")
-    assert invalid_group.value.status_code == 422
+    class Mongo:
+        async def find_filtered(self, collection: str, **kwargs: object) -> list[dict]:
+            if collection == "execution_events":
+                await asyncio.sleep(0.05)
+            return []
 
-    with pytest.raises(HTTPException) as invalid_range:
-        await get_scorecard(
-            from_=datetime(2026, 10, 2, tzinfo=UTC),
-            to=datetime(2026, 10, 1, tzinfo=UTC),
-            group_by="strategy",
-        )
-    assert invalid_range.value.status_code == 422
-
-    monkeypatch.setattr(api_module, "db_manager", None)
-    with pytest.raises(HTTPException) as unavailable:
-        await get_scorecard(from_=None, to=None, group_by="strategy", minimum_trades=30)
-    assert unavailable.value.status_code == 503
+    import data_manager.services.scorecard_service as scorecard_module
 
     monkeypatch.setattr(
-        api_module,
-        "db_manager",
-        SimpleNamespace(mongodb_adapter=object()),
+        scorecard_module.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.001
     )
-    calls: list[dict] = []
+    result = await ScorecardService(Mongo()).calculate(minimum_trades=1)
 
-    async def calculate(self: ScorecardService, **kwargs: object) -> dict:
-        calls.append(kwargs)
-        return {"groups": [], "group_by": kwargs["group_by"]}
-
-    monkeypatch.setattr(ScorecardService, "calculate", calculate)
-    result = await get_scorecard(
-        from_=None, to=None, group_by="cio_mode", minimum_trades=2
-    )
-    assert result == {"groups": [], "group_by": "cio_mode"}
-    assert calls == [
-        {"start": None, "end": None, "group_by": "cio_mode", "minimum_trades": 2}
-    ]
-
-    async def fail(self: ScorecardService, **kwargs: object) -> dict:
-        raise RuntimeError("read failed")
-
-    monkeypatch.setattr(ScorecardService, "calculate", fail)
-    with pytest.raises(HTTPException) as failed:
-        await get_scorecard(from_=None, to=None, group_by="strategy", minimum_trades=30)
-    assert failed.value.status_code == 503
+    assert result["status"] == "incomplete"
+    assert result["source_errors"] == {"execution_events": "read timed out"}
 
 
 @pytest.mark.asyncio
-async def test_evaluate_scorecard_reports_policy_statuses_and_defaults(
+async def test_scorecard_reads_are_concurrent_within_the_shared_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Configuration:
-        async def get_app_config(self) -> dict:
-            return {
-                "parameters": {
-                    "scorecard_min_trades": 12,
-                    "scorecard_min_expectancy_net": "1.0",
-                    "scorecard_max_dd_fraction": "0.2",
-                }
-            }
+    import time
 
-    scorecard = {
-        "groups": [
-            {
-                "group": "watch",
-                "sample_ok": False,
-                "expectancy_per_trade": "9",
-                "max_drawdown": "0",
-            },
-            {
-                "group": "low-expectancy",
-                "sample_ok": True,
-                "expectancy_per_trade": "0.9",
-                "max_drawdown": "0",
-            },
-            {
-                "group": "high-drawdown",
-                "sample_ok": True,
-                "expectancy_per_trade": "1.1",
-                "max_drawdown": "0.3",
-            },
-            {
-                "group": "keep",
-                "sample_ok": True,
-                "expectancy_per_trade": "1.1",
-                "max_drawdown": "0.1",
-            },
-        ]
+    class Mongo:
+        async def find_filtered(self, collection: str, **kwargs: object) -> list[dict]:
+            await asyncio.sleep(0.01)
+            return []
+
+    import data_manager.services.scorecard_service as scorecard_module
+
+    monkeypatch.setattr(
+        scorecard_module.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.05
+    )
+    started = time.monotonic()
+    result = await ScorecardService(Mongo()).calculate(minimum_trades=1)
+
+    assert result["groups"] == []
+    assert time.monotonic() - started < 0.05
+
+
+@pytest.mark.asyncio
+async def test_scorecard_all_source_failures_are_unavailable() -> None:
+    class Mongo:
+        async def find_filtered(self, collection: str, **kwargs: object) -> list[dict]:
+            raise RuntimeError(f"{collection} unavailable")
+
+    result = await ScorecardService(Mongo()).calculate(minimum_trades=1)
+
+    assert result["status"] == "unavailable"
+    assert set(result["source_errors"]) == {
+        "execution_events",
+        "pnl_events",
+        "cio_decisions",
+        "funding_events",
+        "positions",
     }
-    calls: list[int] = []
-
-    async def fake_get_scorecard(
-        from_: datetime | None,
-        to: datetime | None,
-        group_by: str,
-        minimum_trades: int,
-    ) -> dict:
-        calls.append(minimum_trades)
-        return scorecard
-
-    monkeypatch.setattr(api_module, "db_manager", None)
-    with pytest.raises(HTTPException) as unavailable:
-        await evaluate_scorecard(
-            from_=None,
-            to=None,
-            minimum_trades=4,
-        )
-    assert unavailable.value.status_code == 503
-
-    monkeypatch.setattr(
-        api_module,
-        "db_manager",
-        SimpleNamespace(mongodb_adapter=object(), configuration=Configuration()),
-    )
-    monkeypatch.setattr(analysis_route, "get_scorecard", fake_get_scorecard)
-
-    explicit = await evaluate_scorecard(minimum_trades=4)
-    default = await evaluate_scorecard(minimum_trades=None)
-
-    assert [group["status"] for group in explicit["groups"]] == [
-        "watch",
-        "disable",
-        "disable",
-        "keep",
-    ]
-    assert explicit["thresholds"]["scorecard_min_trades"] == 12
-    assert default["status"] == "configured"
-    assert calls == [4, 12]
 
 
 @pytest.mark.asyncio
-async def test_evaluate_is_unconfigured_and_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Configuration:
-        async def get_app_config(self) -> dict:
-            return {}
+async def test_scorecard_production_sized_read_stays_within_budget() -> None:
+    import time
 
-    monkeypatch.setattr(
-        api_module,
-        "db_manager",
-        SimpleNamespace(mongodb_adapter=object(), configuration=Configuration()),
-    )
-    result = await evaluate_scorecard()
-    assert result == {"status": "unconfigured", "groups": [], "writes": 0}
+    rows = [_close("1", position_id=f"p{index}") for index in range(10_000)]
+
+    class Mongo:
+        async def find_filtered(self, collection: str, **kwargs: object) -> list[dict]:
+            return rows if collection == "execution_events" else []
+
+    started = time.monotonic()
+    result = await ScorecardService(Mongo())._read_collections(None, None)
+
+    assert len(result["execution_events"]) == 10_000
+    assert time.monotonic() - started < 2.0

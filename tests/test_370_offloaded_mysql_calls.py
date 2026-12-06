@@ -253,6 +253,29 @@ class TestSignalsDualWriteTask:
         assert mysql_adapter.called_on_loop() == []
 
     @pytest.mark.asyncio
+    async def test_slow_signals_dual_write_does_not_block_event_loop(
+        self, db_manager, mysql_adapter
+    ):
+        mysql_adapter.delay_s = 0.5
+        before = set(generic._signal_dual_write_tasks)
+        generic._schedule_signals_mysql_copy([{"symbol": "BTCUSDT", "action": "buy"}])
+        pending = _dual_write_tasks_since(before)
+
+        assert await asyncio.to_thread(mysql_adapter.started.wait, 1)
+        peer_ran = threading.Event()
+
+        async def mark_peer() -> None:
+            peer_ran.set()
+
+        peer_setter = asyncio.create_task(mark_peer())
+        assert await asyncio.to_thread(peer_ran.wait, 0.1)
+        await peer_setter
+        await asyncio.gather(*pending)
+        assert peer_ran.is_set()
+
+        assert mysql_adapter.called_on_loop() == []
+
+    @pytest.mark.asyncio
     async def test_write_failure_is_logged_not_raised(self, db_manager, caplog):
         caplog.set_level(logging.ERROR, logger=generic.logger.name)
         db_manager.mysql_adapter = Mock()
@@ -273,6 +296,39 @@ class TestSignalsDualWriteTask:
         generic._dual_write_signals_to_mysql([{"symbol": "BTCUSDT", "action": "buy"}])
 
         db_manager.mysql_adapter.write.assert_called_once()
+
+    def test_signal_copies_are_serialized(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+
+        def copy(_data):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+            entered.set()
+            release.wait(1)
+
+        with patch.object(
+            generic, "_dual_write_signals_to_mysql_locked", side_effect=copy
+        ):
+            first = threading.Thread(
+                target=generic._dual_write_signals_to_mysql, args=([{}],)
+            )
+            second = threading.Thread(
+                target=generic._dual_write_signals_to_mysql, args=([{}],)
+            )
+            first.start()
+            assert entered.wait(1)
+            second.start()
+            time.sleep(0.05)
+            assert calls == 1
+            release.set()
+            first.join(1)
+            second.join(1)
+
+        assert calls == 2
 
 
 def _mysql_adapter_double(connect=None) -> MagicMock:
@@ -369,6 +425,7 @@ class TestDatabaseManagerMySQLOffLoop:
 
         previous = _mysql_adapter_double()
         previous.is_connected.return_value = False
+        previous.reconnect.side_effect = RuntimeError("still down")
         with (
             patch(
                 "data_manager.db.database_manager.get_adapter",

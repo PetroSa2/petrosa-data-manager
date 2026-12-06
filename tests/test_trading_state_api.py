@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from types import SimpleNamespace
 
@@ -36,6 +37,12 @@ class FakeRepo:
 
     async def put_daily_pnl(self, value, data):
         return data
+
+    async def pending_copy_count(self):
+        return 0
+
+    async def pending_copy_summary(self):
+        return {"positions": 0, "daily_pnl": 0, "oldest_attempted_at": None}
 
 
 @pytest.fixture
@@ -108,10 +115,65 @@ async def test_database_failures_are_503(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mysql_copy_status_exposes_in_memory_state():
+async def test_mysql_copy_status_exposes_durable_state(fake_repo):
     result = await module.mysql_copy_status()
     assert "pending" in result
-    assert result["retry_state"] == "in_memory; lost on restart"
+    assert result["retry_state"] == "mongo_pending_version; restart_resumable"
+    assert result["durable_pending"] == 0
+    assert result["durable_pending_by_table"] == {"positions": 0, "daily_pnl": 0}
+    assert result["durable_oldest_attempted_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_scheduled_replay_failure_is_retrieved_without_loop_error(monkeypatch):
+    class Repo:
+        async def pending_copies(self, table, limit):
+            raise RuntimeError("temporary Mongo failure")
+
+    loop_errors = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: loop_errors.append(context))
+    monkeypatch.setattr(module, "_repo", lambda: Repo())
+    before = module._copy_state["task_failed"]
+
+    module._schedule_mysql_copy()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert loop_errors == []
+    assert module._copy_state["task_failed"] == before + 1
+    assert module._copy_state["pending"] == 0
+    assert module._copy_state["last_failure_reason"] == "replay_error"
+
+
+@pytest.mark.asyncio
+async def test_escaping_task_failure_is_retrieved_by_completion_callback(monkeypatch):
+    async def fail():
+        raise RuntimeError("unexpected task failure")
+
+    loop_errors = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: loop_errors.append(context))
+    monkeypatch.setattr(module, "_run_mysql_copy", fail)
+    before = module._copy_state["task_failed"]
+
+    module._schedule_mysql_copy()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert loop_errors == []
+    assert module._copy_state["task_failed"] == before + 1
+    assert module._copy_state["last_failure_reason"] == "task_exception"
+
+
+def test_task_failure_metrics_cannot_escape_recovery_accounting(monkeypatch):
+    class BrokenMetric:
+        def add(self, *args, **kwargs):
+            raise RuntimeError("metric unavailable")
+
+    monkeypatch.setattr(module, "TRADING_STATE_RECOVERY_EVENTS", BrokenMetric())
+    module._record_task_failure("metric_test")
+    assert module._copy_state["last_failure_reason"] == "metric_test"
 
 
 def test_mysql_copy_is_best_effort(monkeypatch):
@@ -119,19 +181,24 @@ def test_mysql_copy_is_best_effort(monkeypatch):
         def get_column_names(self, table):
             return {"position_id", "status"}
 
-        def update(self, *args):
-            return 0
-
-        def write(self, rows, table):
+        def persist_trading_state(self, table, data, version):
             assert table == "positions"
-            assert rows
+            assert data == {"position_id": "p1", "status": "closed"}
+            assert version == 1
 
     monkeypatch.setattr(
         module.api_module, "db_manager", SimpleNamespace(mysql_adapter=Adapter())
     )
-    module._copy_to_mysql(
-        "positions", {"position_id": "p1", "status": "closed", "unknown": 1}
+    result = module._copy_to_mysql(
+        "positions",
+        {
+            "position_id": "p1",
+            "status": "closed",
+            "unknown": 1,
+            "_mysql_copy_version": 1,
+        },
     )
+    assert result is True
 
 
 def test_mysql_copy_missing_adapter_is_observable(monkeypatch):
@@ -147,12 +214,13 @@ def test_mysql_copy_rejects_unknown_status_and_dead_letters(monkeypatch):
         def get_column_names(self, table):
             return {"position_id", "status"}
 
-        def update(self, *args):
+        def persist_trading_state(self, *args):
             raise AssertionError("invalid values must not reach MySQL")
 
         def write(self, rows, table):
             assert table == "trading_state_mysql_dead_letters"
             assert rows
+            return 1
 
     monkeypatch.setattr(
         module.api_module, "db_manager", SimpleNamespace(mysql_adapter=Adapter())
@@ -163,21 +231,52 @@ def test_mysql_copy_rejects_unknown_status_and_dead_letters(monkeypatch):
 
 
 def test_mysql_copy_retries_and_dead_letters_after_failure(monkeypatch):
+    attempts = []
+
     class Adapter:
         def get_column_names(self, table):
             return {"position_id", "status"}
 
-        def update(self, *args):
+        def persist_trading_state(self, *args):
+            attempts.append(args)
             raise RuntimeError("database unavailable")
 
         def write(self, rows, table):
             assert table == "trading_state_mysql_dead_letters"
             assert rows
+            return 1
 
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None))
     monkeypatch.setattr(
         module.api_module, "db_manager", SimpleNamespace(mysql_adapter=Adapter())
     )
     before = module._copy_state["failed"]
-    module._copy_to_mysql("positions", {"position_id": "p1", "status": "closed"})
+    assert (
+        module._copy_to_mysql(
+            "positions",
+            {"position_id": "p1", "status": "closed", "_mysql_copy_version": 1},
+        )
+        is False
+    )
     assert module._copy_state["failed"] == before + 1
+    assert len(attempts) == module._COPY_RETRIES
+
+
+def test_double_failure_does_not_escape_or_count_success(monkeypatch):
+    from data_manager.db.base_adapter import DatabaseError
+    from data_manager.utils.circuit_breaker import CircuitBreakerOpenError
+
+    class Adapter:
+        def get_column_names(self, table):
+            raise CircuitBreakerOpenError("mysql", 60)
+
+        def write(self, rows, table):
+            raise DatabaseError("missing dead-letter table")
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(
+        module.api_module, "db_manager", SimpleNamespace(mysql_adapter=Adapter())
+    )
+    before = module._copy_state["dead_lettered"]
+    module._copy_to_mysql("positions", {"position_id": "p1", "status": "closed"})
+    assert module._copy_state["dead_lettered"] == before

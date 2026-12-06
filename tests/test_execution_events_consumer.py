@@ -12,7 +12,11 @@ from data_manager.consumer.execution_events_consumer import (
     ExecutionEventsConsumer,
 )
 from data_manager.consumer.nats_client import NATSClient
-from data_manager.models.execution_event import ExecutionEvent
+from data_manager.models.execution_event import KNOWN_EVENT_TYPES, ExecutionEvent
+from data_manager.observability.thin_data_evidence import (
+    EXECUTION_EVENT_VALIDATION_ERRORS,
+    THIN_DATA_CONSUMER_ERRORS,
+)
 
 try:
     from datetime import UTC
@@ -109,6 +113,40 @@ def test_execution_event_accepts_strategy_alias():
     assert event.strategy_id == "strat_momentum_v1"
 
 
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "position_closed",
+        "position_force_closed_no_stops",
+        "unattributed_exchange_close",
+    ],
+)
+def test_execution_event_accepts_close_event_types(event_type):
+    event = ExecutionEvent.from_nats_message(_exec_payload(event_type=event_type))
+    assert event is not None
+    assert event.event_type in KNOWN_EVENT_TYPES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "position_closed",
+        "position_force_closed_no_stops",
+        "unattributed_exchange_close",
+    ],
+)
+async def test_process_message_persists_close_event(
+    execution_events_consumer, mock_db_manager, event_type
+):
+    await execution_events_consumer._process_message(
+        _build_msg(_exec_payload(event_type=event_type))
+    )
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.assert_awaited_once()
+    assert collection.insert_one.await_args.args[0]["event_type"] == event_type
+
+
 def test_execution_event_rejects_missing_required_fields():
     assert ExecutionEvent.from_nats_message({"decision_id": "x"}) is None
     base = _exec_payload()
@@ -118,6 +156,29 @@ def test_execution_event_rejects_missing_required_fields():
         assert ExecutionEvent.from_nats_message(payload) is None, (
             f"Expected None when {field} missing"
         )
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "position_closed",
+        "position_force_closed_no_stops",
+        "unattributed_exchange_close",
+    ],
+)
+def test_execution_event_accepts_unattributed_close_without_order_identifiers(
+    event_type,
+):
+    payload = _exec_payload(
+        event_type=event_type,
+        decision_id="",
+        order_id="",
+        position_id="position-1",
+    )
+    event = ExecutionEvent.from_nats_message(payload)
+    assert event is not None
+    assert event.decision_id == ""
+    assert event.order_id == ""
 
 
 def test_execution_event_rejects_invalid_timestamp():
@@ -182,9 +243,102 @@ async def test_process_message_skips_invalid_payload(
     execution_events_consumer, mock_db_manager
 ):
     msg = _build_msg({"only": "garbage"})
+    before = THIN_DATA_CONSUMER_ERRORS.labels(
+        consumer="execution_events",
+        error_type="invalid_payload",
+        symbol="",
+        timeframe="",
+    )._value.get()
     await execution_events_consumer._process_message(msg)
     collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
     collection.insert_one.assert_not_awaited()
+    assert (
+        THIN_DATA_CONSUMER_ERRORS.labels(
+            consumer="execution_events",
+            error_type="invalid_payload",
+            symbol="",
+            timeframe="",
+        )._value.get()
+        == before
+    )
+    assert (
+        EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+            producer="petrosa-tradeengine",
+            subject="execution.events.strat_momentum_v1",
+            validation_field="strategy_id",
+        )._value.get()
+        >= 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_message_groups_invalid_timestamp(
+    execution_events_consumer, mock_db_manager
+):
+    subject = "execution.events.strat_momentum_v1"
+    before = EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+        producer="petrosa-tradeengine",
+        subject=subject,
+        validation_field="timestamp",
+    )._value.get()
+    await execution_events_consumer._process_message(
+        _build_msg(_exec_payload(timestamp="not-a-timestamp"))
+    )
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.assert_not_awaited()
+    assert (
+        EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+            producer="petrosa-tradeengine",
+            subject=subject,
+            validation_field="timestamp",
+        )._value.get()
+        == before + 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_message_groups_non_object_payload(
+    execution_events_consumer, mock_db_manager
+):
+    subject = "execution.events.strat_momentum_v1"
+    before = EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+        producer="petrosa-tradeengine",
+        subject=subject,
+        validation_field="payload",
+    )._value.get()
+    await execution_events_consumer._process_message(
+        _build_msg(["not", "an", "object"])
+    )
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.assert_not_awaited()
+    assert (
+        EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+            producer="petrosa-tradeengine",
+            subject=subject,
+            validation_field="payload",
+        )._value.get()
+        == before + 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_message_persists_unattributed_close_without_order_id(
+    execution_events_consumer, mock_db_manager
+):
+    msg = _build_msg(
+        _exec_payload(
+            event_type="position_force_closed_no_stops",
+            decision_id="",
+            order_id="",
+            position_id="position-1",
+        )
+    )
+    await execution_events_consumer._process_message(msg)
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.assert_awaited_once()
+    assert collection.insert_one.await_args.args[0]["event_type"] == (
+        "position_force_closed_no_stops"
+    )
 
 
 @pytest.mark.asyncio
@@ -193,10 +347,35 @@ async def test_process_message_handles_invalid_json(
 ):
     msg = MagicMock()
     msg.data.decode.return_value = "{not-json}"
-    msg.subject = "execution.events.strat_momentum_v1"
+    subject = "execution.events.strat_momentum_v1"
+    msg.subject = subject
+    thin_before = THIN_DATA_CONSUMER_ERRORS.labels(
+        consumer="execution_events",
+        error_type="json_decode",
+        symbol="",
+        timeframe="",
+    )._value.get()
+    validation_before = EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+        producer="petrosa-tradeengine", subject=subject, validation_field="json"
+    )._value.get()
     await execution_events_consumer._process_message(msg)
     collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
     collection.insert_one.assert_not_awaited()
+    assert (
+        THIN_DATA_CONSUMER_ERRORS.labels(
+            consumer="execution_events",
+            error_type="json_decode",
+            symbol="",
+            timeframe="",
+        )._value.get()
+        == thin_before
+    )
+    assert (
+        EXECUTION_EVENT_VALIDATION_ERRORS.labels(
+            producer="petrosa-tradeengine", subject=subject, validation_field="json"
+        )._value.get()
+        == validation_before + 1
+    )
 
 
 @pytest.mark.asyncio
@@ -253,11 +432,16 @@ async def test_persist_returns_false_when_mongo_fails(
 async def test_persist_dual_writes_to_mysql(execution_events_consumer, mock_db_manager):
     event = ExecutionEvent.from_nats_message(_exec_payload())
     assert event is not None
+    mock_db_manager.mysql_adapter.write.return_value.failed = 0
     assert await execution_events_consumer._persist(event) is True
     await _drain_mysql_tasks(execution_events_consumer)
-    mock_db_manager.mysql_adapter.write.assert_called_once_with(
-        [event], EXECUTION_EVENTS_COLLECTION
-    )
+    args, kwargs = mock_db_manager.mysql_adapter.write.call_args
+    assert [e.model_dump(exclude={"event_key"}) for e in args[0]] == [
+        event.model_dump()
+    ]
+    assert args[0][0].event_key == f"{event.order_id}:{event.event_type}"
+    assert args[1] == EXECUTION_EVENTS_COLLECTION
+    assert kwargs == {"insert_only": True, "natural_key": "event_key"}
 
 
 @pytest.mark.asyncio
@@ -299,6 +483,26 @@ async def test_start_subscribes_to_configured_subject(
     mock_db_manager.mongodb_adapter.ensure_indexes.assert_awaited_once_with(
         EXECUTION_EVENTS_COLLECTION
     )
+    await execution_events_consumer.stop()
+
+
+@pytest.mark.asyncio
+async def test_start_preinitializes_fill_counters(
+    execution_events_consumer, mock_nats_client_async, monkeypatch
+):
+    import data_manager.consumer.execution_events_consumer as execution_events_consumer_module
+
+    mock_nats_client_async.subscribe.return_value = MagicMock()
+    execution_events_consumer._owns_nats_client = False
+    calls = []
+    monkeypatch.setattr(
+        execution_events_consumer_module,
+        "preinitialize_fill_counters",
+        lambda: calls.append(True),
+    )
+    started = await execution_events_consumer.start()
+    assert started is True
+    assert calls == [True]
     await execution_events_consumer.stop()
 
 
@@ -472,3 +676,113 @@ async def test_fill_without_pnl_emits_count_but_no_win_loss(
     mocks["execution_fill_pnl_total"].add.assert_not_called()
     mocks["execution_fill_wins_total"].add.assert_not_called()
     mocks["execution_fill_losses_total"].add.assert_not_called()
+
+
+# --- #889: fill counters pre-initialized on a fresh registry -----------------
+
+
+def test_fill_counters_preinitialized_on_fresh_registry(monkeypatch):
+    """Every bounded fill counter exists at 0 before the first fill (#889)."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    # conftest disables the OTel SDK for the suite; this test needs a real one.
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+
+    import data_manager.consumer.execution_events_consumer as mod
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        points_by_name = _assert_preinitialized(provider, reader, mod)
+    finally:
+        provider.shutdown()
+
+    assert points_by_name
+
+
+def _assert_preinitialized(provider, reader, mod):
+    import constants
+
+    meter = provider.get_meter("test.fresh-registry")
+    counters = mod._create_fill_counters(meter)
+
+    applied = mod.preinitialize_fill_counters(counters)
+
+    symbols = list(
+        dict.fromkeys(
+            pair.strip() for pair in constants.SUPPORTED_PAIRS if pair.strip()
+        )
+    )
+    assert applied == 1 + 3 * (len(symbols) + 1)
+
+    data = reader.get_metrics_data()
+    points_by_name = {}
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                points_by_name[metric.name] = metric.data.data_points
+
+    assert set(points_by_name) == {
+        name for name, _description in mod._FILL_COUNTER_SPECS
+    }
+    expected = {(None, None)}
+    expected.update(
+        (symbol, side)
+        for symbol in [*symbols, "other"]
+        for side in ("buy", "sell", "other")
+    )
+
+    for name, points in points_by_name.items():
+        seen = {
+            (point.attributes.get("symbol"), point.attributes.get("side"))
+            for point in points
+        }
+        assert seen == expected, name
+        assert all(point.value == 0 for point in points), name
+        for point in points:
+            if point.attributes.get("symbol") is not None:
+                assert point.attributes.get("consumer") == "execution", name
+            else:
+                assert point.attributes == {}, name
+
+    return points_by_name
+
+
+def test_preinitialized_fill_label_set_is_bounded():
+    """Only configured symbols and buy/sell sides are pre-created (#889)."""
+    import data_manager.consumer.execution_events_consumer as mod
+
+    label_sets = mod._fill_label_sets()
+
+    sides = {attrs.get("side") for attrs in label_sets}
+    assert sides == {None, "buy", "sell", "other"}
+    symbols = {attrs.get("symbol") for attrs in label_sets}
+    assert None in symbols
+    assert symbols - {None, "other"} == set(mod.constants.SUPPORTED_PAIRS)
+
+
+@pytest.mark.asyncio
+async def test_fill_metrics_clamp_unknown_symbol_and_side(
+    execution_events_consumer, monkeypatch
+):
+    """A payload symbol/side outside the bounded set lands in `other` (#889)."""
+    mocks = _patch_business_metrics(monkeypatch)
+    msg = _build_msg(_exec_payload(symbol="DOGEUSDT", side="long", pnl=1.0))
+    await execution_events_consumer._process_message(msg)
+
+    attrs = mocks["execution_fills_total"].add.call_args.args[1]
+    assert attrs["symbol"] == "other"
+    assert attrs["side"] == "other"
+
+
+@pytest.mark.asyncio
+async def test_fill_metrics_normalize_side_case(execution_events_consumer, monkeypatch):
+    """An exchange-style uppercase side maps onto the bounded label (#889)."""
+    mocks = _patch_business_metrics(monkeypatch)
+    msg = _build_msg(_exec_payload(side="SELL", pnl=-1.0))
+    await execution_events_consumer._process_message(msg)
+
+    attrs = mocks["execution_fills_total"].add.call_args.args[1]
+    assert attrs["symbol"] == "BTCUSDT"
+    assert attrs["side"] == "sell"

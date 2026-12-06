@@ -4,10 +4,11 @@ MySQL adapter implementation for Data Manager.
 Based on petrosa-binance-data-extractor patterns.
 """
 
+import hashlib
 import logging
 import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +22,7 @@ try:
         Column,
         DateTime,
         Enum,
+        Float,
         Index,
         Integer,
         MetaData,
@@ -30,7 +32,6 @@ try:
         Table,
         Text,
         UniqueConstraint,
-        create_engine,
     )
     from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
     from sqlalchemy.engine import Engine
@@ -43,10 +44,15 @@ except ImportError:
 
 import constants
 from data_manager.db.base_adapter import BaseAdapter, DatabaseError, TemporalValueError
-from data_manager.db.mysql_session import configure_utc_session
+from data_manager.db.engine_factory import (
+    build_engine,
+    create_read_only_engine,
+    mark_engine_closing,
+    role_options,
+)
 from data_manager.db.write_result import WriteResult
 from data_manager.utils.circuit_breaker import DatabaseCircuitBreaker
-from data_manager.utils.retry import retry_transient
+from data_manager.utils.retry import is_permanent_data_error, retry_transient
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +67,13 @@ class MySQLAdapter(BaseAdapter):
     Uses SQLAlchemy for database operations with circuit breaker for reliability.
     """
 
-    def __init__(self, connection_string: str | None = None, **kwargs):
+    def __init__(self, connection_string: str | None = None, *, role: str, **kwargs):
         """
         Initialize MySQL adapter.
 
         Args:
             connection_string: MySQL connection string
-            **kwargs: Additional SQLAlchemy engine options
+            role: Declared workload role controlling the connection budget
         """
         if not SQLALCHEMY_AVAILABLE:
             raise ImportError(
@@ -80,6 +86,7 @@ class MySQLAdapter(BaseAdapter):
             connection_string = self._build_connection_string()
 
         super().__init__(connection_string, **kwargs)
+        self.role = role
 
         # SQLAlchemy specific settings
         self.engine: Engine | None = None
@@ -102,22 +109,24 @@ class MySQLAdapter(BaseAdapter):
         #   connections are recycled before the server closes them.
         # - pool_size + max_overflow is capped so
         #   (pool_size + max_overflow) * HPA maxReplicas (k8s/data-manager/hpa.yaml, =2)
-        #   stays at the ~24-connection ecosystem budget from #1059 (rather
-        #   than the previous 30 = the ENTIRE user cap, leaving zero headroom
-        #   for peer services still on direct MySQL during the migration
-        #   window). 5 + 7 = 12/pod * 2 pods = 24.
+        #   is derived from the shared budget and deployment shape, leaving
+        #   configured headroom for peer MySQL clients. The labelled defaults
+        #   yield 3 + 1 = 4/pod * 2 pods = 8.
+        allowed_kwargs = {"pool_pre_ping", "pool_recycle", "connect_args"}
+        unknown_kwargs = set(kwargs) - allowed_kwargs
+        if unknown_kwargs:
+            names = ", ".join(sorted(unknown_kwargs))
+            raise TypeError(f"Unknown MySQL adapter options: {names}")
+        self.pool_options = role_options(role)
         self.engine_options = {
             "pool_pre_ping": True,
             "pool_recycle": constants.MYSQL_POOL_RECYCLE,
-            "pool_size": 5,  # Conservative for shared resources
-            "max_overflow": 7,  # Right-sized: (5+7)*maxReplicas(2)=24 ecosystem budget
-            "pool_timeout": 30,  # Timeout for connection acquisition
             "connect_args": {
                 "charset": "utf8mb4",
                 "autocommit": False,  # Explicit transaction control
             },
-            **kwargs,
         }
+        self.engine_options.update({key: value for key, value in kwargs.items()})
         if connection_string.startswith("mysql"):
             self.engine_options["connect_args"].update(
                 {
@@ -149,29 +158,63 @@ class MySQLAdapter(BaseAdapter):
 
     def connect(self) -> None:
         """Establish connection to MySQL."""
+        new_engine: Engine | None = None
         try:
-            self.engine = create_engine(self.connection_string, **self.engine_options)
-            if self.connection_string.startswith("mysql"):
-                configure_utc_session(self.engine)
-            # Test connection
-            if self.engine is not None:
-                with self.engine.connect() as conn:
-                    conn.execute(sa.text("SELECT 1"))
+            old_engine = self.engine
+            new_engine = build_engine(
+                self.connection_string,
+                self.role,
+                connect_args=self.engine_options.get("connect_args", {}),
+                pool_recycle=self.engine_options.get(
+                    "pool_recycle", constants.MYSQL_POOL_RECYCLE
+                ),
+            )
+            with new_engine.connect() as conn:
+                conn.execute(sa.text("SELECT 1"))
+            self.engine = new_engine
+            if old_engine is not None:
+                mark_engine_closing(old_engine)
             self._connected = True
             logger.info("Connected to MySQL database")
 
             # Create tables if they don't exist
             self._create_tables()
 
-        except SQLAlchemyError as e:
+        except Exception as e:
+            if new_engine is not None:
+                mark_engine_closing(new_engine)
             raise DatabaseError(f"Failed to connect to MySQL: {e}") from e
 
     def disconnect(self) -> None:
         """Close MySQL connection."""
         if self.engine:
-            self.engine.dispose()
+            mark_engine_closing(self.engine)
             self._connected = False
             logger.info("Disconnected from MySQL")
+
+    def reconnect(self) -> None:
+        """Replace this adapter's engine without replacing the adapter object."""
+        old_engine = self.engine
+        new_engine: Engine | None = None
+        try:
+            new_engine = build_engine(
+                self.connection_string,
+                self.role,
+                connect_args=self.engine_options.get("connect_args", {}),
+                pool_recycle=self.engine_options.get(
+                    "pool_recycle", constants.MYSQL_POOL_RECYCLE
+                ),
+            )
+            with new_engine.connect() as conn:
+                conn.execute(sa.text("SELECT 1"))
+        except Exception:
+            if new_engine is not None:
+                mark_engine_closing(new_engine)
+            raise
+        self.engine = new_engine
+        if old_engine is not None:
+            mark_engine_closing(old_engine)
+        self._connected = True
 
     def _create_tables(self) -> None:
         """Create database tables for metadata, audit, and catalog."""
@@ -298,6 +341,26 @@ class MySQLAdapter(BaseAdapter):
             Index("idx_daily_pnl_date", "date", unique=True),
         )
 
+        self.tables["trading_state_mysql_dead_letters"] = Table(
+            "trading_state_mysql_dead_letters",
+            self.metadata,
+            Column("id", BigInteger, primary_key=True, autoincrement=True),
+            Column("operation", String(32), nullable=False),
+            Column("reason", String(255), nullable=False),
+            Column("payload", JSON, nullable=False),
+            Column("created_at", MySQLDateTime(fsp=6), nullable=False),
+            Index("idx_trading_state_dead_letters_created_at", "created_at"),
+            Index("idx_trading_state_dead_letters_operation", "operation"),
+            mysql_engine="InnoDB",
+        )
+        self.tables["trading_state_mysql_versions"] = Table(
+            "trading_state_mysql_versions",
+            self.metadata,
+            Column("copy_key", String(64), primary_key=True),
+            Column("version", BigInteger, nullable=False),
+            mysql_engine="InnoDB",
+        )
+
         self.tables["trades"] = Table(
             "trades",
             self.metadata,
@@ -383,6 +446,38 @@ class MySQLAdapter(BaseAdapter):
             Index(
                 "idx_execution_events_decision_timestamp", "decision_id", "timestamp"
             ),
+            Index(
+                "idx_execution_events_strategy_timestamp", "strategy_id", "timestamp"
+            ),
+            # petrosa-data-manager#823: the round book reads every strategy's fills in a window.
+            Index("idx_execution_events_type_timestamp", "event_type", "timestamp"),
+            **event_table_args,
+        )
+        # dm#841: LLM gateway call records; Mongo llm_call_records is the operational copy.
+        self.tables["llm_call_records"] = Table(
+            "llm_call_records",
+            self.metadata,
+            Column("record_key", String(191), primary_key=True),
+            Column("request_id", String(128), nullable=False),
+            Column("attempt_no", Integer, nullable=False),
+            Column("caller", String(64), nullable=False),
+            Column("priority_class", String(32), nullable=False),
+            Column("model_alias", String(64), nullable=False),
+            Column("provider_model", String(128)),
+            Column("decision_id", String(128)),
+            Column("investigation_id", String(128)),
+            Column("prompt_version", String(64)),
+            Column("started_at", MySQLDateTime(fsp=6), nullable=False),
+            Column("queue_wait_ms", Float),
+            Column("latency_ms", Float, nullable=False),
+            Column("outcome", String(16), nullable=False),
+            Column("provider_status", Integer),
+            Column("prompt_tokens", Integer),
+            Column("completion_tokens", Integer),
+            Column("received_at", MySQLDateTime(fsp=6), nullable=False),
+            Index("idx_llm_call_records_caller_started", "caller", "started_at"),
+            Index("idx_llm_call_records_alias_started", "model_alias", "started_at"),
+            Index("idx_llm_call_records_decision", "decision_id"),
             **event_table_args,
         )
         self.tables["pnl_events"] = Table(
@@ -445,6 +540,26 @@ class MySQLAdapter(BaseAdapter):
         # Create all tables
         if self.engine is not None:
             self.metadata.create_all(self.engine)
+            # create_all does not add indexes to an existing table: create these explicitly.
+            for index in self.tables["execution_events"].indexes:
+                if index.name in (
+                    "idx_execution_events_strategy_timestamp",
+                    "idx_execution_events_type_timestamp",
+                ):
+                    try:
+                        with self.engine.begin() as connection:
+                            # Fail fast instead of queueing the dual-writes behind a metadata lock
+                            # (lock_wait_timeout defaults to a year); the next start retries.
+                            connection.execute(
+                                sa.text("SET SESSION lock_wait_timeout = 5")
+                            )
+                            index.create(connection, checkfirst=True)
+                    except Exception as exc:
+                        # Another pod building the same index at startup (a race on checkfirst) or
+                        # a slow build must not stop this pod: the index is an optimisation.
+                        logger.warning(
+                            "MySQL index %s not created now: %s", index.name, exc
+                        )
             logger.info("MySQL tables created/verified")
 
     def _create_klines_table(
@@ -659,8 +774,13 @@ class MySQLAdapter(BaseAdapter):
         *,
         insert_only: bool = False,
         natural_key: str | Sequence[str] | None = None,
+        data_errors_spare_breaker: bool = False,
     ) -> WriteResult:
         """Write model instances to MySQL with retry + circuit breaker.
+
+        ``data_errors_spare_breaker=True`` (the execution_events re-copy job) keeps an error caused
+        by the row's own data (`is_permanent_data_error`) out of the shared breaker's count, so a run
+        of poison rows cannot open it for the live writers. Other errors count as always.
 
         Returns a :class:`WriteResult` carrying explicit ``inserted`` /
         ``duplicates`` / ``failed`` counts so callers can distinguish
@@ -833,7 +953,12 @@ class MySQLAdapter(BaseAdapter):
                 raise DatabaseError(f"Error in MySQL write: {exc}") from exc
 
         try:
-            rowcount = self.circuit_breaker.call(_write_with_retry)
+            if data_errors_spare_breaker:
+                rowcount = self.circuit_breaker.call_neutral(
+                    _write_with_retry, is_permanent_data_error
+                )
+            else:
+                rowcount = self.circuit_breaker.call(_write_with_retry)
         except IntegrityError:
             self._record_write_failure(collection, "integrity_error")
             return WriteResult(inserted=0, duplicates=0, failed=total, ignored_count=0)
@@ -960,6 +1085,85 @@ class MySQLAdapter(BaseAdapter):
             failed=failed,
             ignored_count=ignored_count,
         )
+
+    def persist_trading_state(
+        self, collection: str, data: dict[str, Any], version: int
+    ) -> None:
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        from data_manager.db.repositories.ledger_adjustments_repository import (
+            POSITION_MUTABLE_COLUMNS,
+        )
+
+        if collection not in {"positions", "daily_pnl"} or version < 1:
+            raise ValueError("invalid trading state copy")
+        table = self._get_table(collection)
+        versions = self._get_table("trading_state_mysql_versions")
+        key = "date" if collection == "daily_pnl" else "position_id"
+        copy_key = hashlib.sha256(f"{collection}:{data[key]}".encode()).hexdigest()
+        values = {
+            name: self._normalize_temporal_value(value, table.c[name])
+            for name, value in data.items()
+            if name in table.c
+        }
+
+        def persist() -> None:
+            with self._ensure_connected().begin() as conn:
+                condition = table.c[key] == values[key]
+                existing = (
+                    conn.execute(select(table).where(condition).with_for_update())
+                    .mappings()
+                    .first()
+                )
+                if existing and (
+                    existing[key] != values[key]
+                    or ("id" in values and values["id"] != existing.get("id"))
+                ):
+                    raise DatabaseError(
+                        "trading state identity conflicts with stored row"
+                    )
+                ins = mysql_insert(versions).values(copy_key=copy_key, version=0)
+                conn.execute(ins.on_duplicate_key_update(copy_key=versions.c.copy_key))
+                current = conn.execute(
+                    select(versions.c.version)
+                    .where(versions.c.copy_key == copy_key)
+                    .with_for_update()
+                ).scalar_one()
+                if current >= version:
+                    if existing is None:
+                        raise DatabaseError("committed trading state target is missing")
+                    return
+                if existing:
+                    updates = {
+                        name: value
+                        for name, value in values.items()
+                        if name not in {key, "id"}
+                    }
+                    if (
+                        collection == "positions"
+                        and existing.get("status") == "superseded"
+                    ):
+                        for name in POSITION_MUTABLE_COLUMNS:
+                            updates.pop(name, None)
+                    if updates:
+                        conn.execute(table.update().where(condition).values(**updates))
+                else:
+                    inserted = dict(values)
+                    if "id" in table.c and isinstance(table.c.id.type, sa.Integer):
+                        inserted.pop("id", None)
+                    elif "id" in table.c and "id" not in inserted:
+                        inserted["id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, copy_key))
+                    if collection == "daily_pnl":
+                        inserted.setdefault("created_at", datetime.now(UTC))
+                        inserted.setdefault("updated_at", datetime.now(UTC))
+                    conn.execute(table.insert().values(**inserted))
+                conn.execute(
+                    versions.update()
+                    .where(versions.c.copy_key == copy_key)
+                    .values(version=version)
+                )
+
+        self.circuit_breaker.call(persist)
 
     def update(
         self, collection: str, filter_dict: dict[str, Any], data: dict[str, Any]
@@ -1238,6 +1442,7 @@ class MySQLAdapter(BaseAdapter):
         cursor: dict[str, Any] | None = None,
         include_cursor: bool = False,
         unique_sort: bool = False,
+        include_total: bool = True,
     ) -> (
         tuple[list[dict[str, Any]], int]
         | tuple[list[dict[str, Any]], int, dict[str, Any] | None]
@@ -1276,7 +1481,8 @@ class MySQLAdapter(BaseAdapter):
 
         Returns:
             ``(records, total_count)`` — ``total_count`` reflects the full
-            filtered set, not just the page returned.
+            filtered set, not just the page returned. When ``include_total`` is
+            false, the total is ``0`` and only the bounded page query runs.
         """
         if not self._connected:
             raise DatabaseError("Not connected to database")
@@ -1293,7 +1499,10 @@ class MySQLAdapter(BaseAdapter):
                     )
                 if key not in table.c:
                     return [], 0
-                conditions.append(table.c[key] == value)
+                if isinstance(value, list | tuple | set | frozenset):
+                    conditions.append(table.c[key].in_(value))
+                else:
+                    conditions.append(table.c[key] == value)
         keyset = unique_sort or (bool(cursor) and "sort" in cursor)
         effective_sort = list(sort_list or [])
         if keyset and effective_sort:
@@ -1341,10 +1550,12 @@ class MySQLAdapter(BaseAdapter):
             def read_attempt():
                 engine = self._ensure_connected()
                 with engine.connect() as conn:
-                    count_query = select(func.count()).select_from(table)
-                    if conditions:
-                        count_query = count_query.where(and_(*conditions))
-                    total = conn.execute(count_query).scalar()
+                    total = 0
+                    if include_total:
+                        count_query = select(func.count()).select_from(table)
+                        if conditions:
+                            count_query = count_query.where(and_(*conditions))
+                        total = conn.execute(count_query).scalar()
 
                     query = self._select_table_columns(table, columns)
                     if conditions:
@@ -1440,6 +1651,95 @@ class MySQLAdapter(BaseAdapter):
             raise DatabaseError("Database is not connected")
         return self.engine
 
+    def get_server_status(self) -> dict[str, int]:
+        """Read the connection counters needed for server-level monitoring."""
+        engine = self._ensure_connected()
+        with engine.connect() as conn:
+            status_rows = conn.execute(sa.text("SHOW GLOBAL STATUS")).mappings().all()
+            variable_rows = conn.execute(sa.text("SHOW VARIABLES")).mappings().all()
+            try:
+                process_rows = (
+                    conn.execute(
+                        sa.text(
+                            "SELECT COMMAND, COUNT(*) AS connection_count "
+                            "FROM information_schema.PROCESSLIST "
+                            "WHERE USER = SUBSTRING_INDEX(CURRENT_USER(), '@', 1) "
+                            "GROUP BY COMMAND"
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+            except Exception as exc:
+                process_rows = []
+                logger.warning(
+                    "MySQL account process list unavailable exception=%s message=%r",
+                    type(exc).__name__,
+                    str(exc),
+                )
+
+        required_fields = {
+            "Threads_connected",
+            "Max_used_connections",
+            "Aborted_clients",
+            "Aborted_connects",
+            "max_user_connections",
+            "wait_timeout",
+        }
+        values: dict[str, int] = {}
+        invalid_values: list[tuple[str, object]] = []
+        for row in [*status_rows, *variable_rows]:
+            if not isinstance(row, Mapping):
+                continue
+            name_value = row.get("Variable_name")
+            if name_value is None or "Value" not in row:
+                continue
+            name = str(name_value)
+            if name not in required_fields:
+                continue
+            try:
+                values[name] = int(row["Value"])
+            except (TypeError, ValueError):
+                invalid_values.append((name, row["Value"]))
+        if invalid_values:
+            logger.warning(
+                "MySQL server status contained non-numeric values fields=%s",
+                [name for name, _value in invalid_values],
+            )
+        result = {
+            name: values[name]
+            for name in (
+                "Threads_connected",
+                "Max_used_connections",
+                "Aborted_clients",
+                "Aborted_connects",
+                "max_user_connections",
+                "wait_timeout",
+            )
+            if name in values
+        }
+        if process_rows:
+            total = 0
+            idle = 0
+            for row in process_rows:
+                if not isinstance(row, Mapping):
+                    continue
+                try:
+                    count = int(row["connection_count"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                total += count
+                if str(row.get("COMMAND", "")).lower() == "sleep":
+                    idle += count
+            result.update(
+                {
+                    "User_threads_connected": total,
+                    "User_idle_connections": idle,
+                    "User_active_connections": max(0, total - idle),
+                }
+            )
+        return result
+
 
 # ---------------------------------------------------------------------------
 # Read-only introspection helpers (petrosa_k8s#794 storage-inventory audit)
@@ -1459,40 +1759,6 @@ class MySQLAdapter(BaseAdapter):
 _SYSTEM_SCHEMAS = frozenset(
     {"mysql", "information_schema", "performance_schema", "sys"}
 )
-
-
-def create_read_only_engine(connection_string: str) -> "Engine":
-    """Build a bare SQLAlchemy engine that issues NO DDL on creation.
-
-    Unlike :meth:`MySQLAdapter.connect`, this helper does NOT call
-    ``_create_tables`` / ``metadata.create_all``. It only constructs the
-    engine. The caller is responsible for using a ``SELECT``-only DB
-    credential — that is the real safety guarantee; this function is the
-    code-level half (no DDL emitted by the data-manager codebase).
-    """
-    if not SQLALCHEMY_AVAILABLE:
-        raise ImportError(
-            "SQLAlchemy and MySQL driver required. "
-            "Install: pip install sqlalchemy pymysql"
-        )
-    engine = create_engine(
-        connection_string,
-        pool_pre_ping=True,
-        pool_size=2,
-        max_overflow=2,
-        pool_timeout=30,
-        pool_recycle=constants.MYSQL_POOL_RECYCLE,
-        connect_args={
-            "charset": "utf8mb4",
-            "autocommit": True,
-            "init_command": (
-                f"SET SESSION wait_timeout={constants.MYSQL_SESSION_WAIT_TIMEOUT}"
-            ),
-        },
-    )
-    if connection_string.startswith("mysql"):
-        configure_utc_session(engine)
-    return engine
 
 
 def list_schemas(engine: "Engine") -> list[str]:

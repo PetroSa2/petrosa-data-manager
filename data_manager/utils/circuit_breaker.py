@@ -83,6 +83,15 @@ class DatabaseCircuitBreaker:
         Raises:
             Exception: If circuit is open or function fails
         """
+        return self._run(func, None, args, kwargs)
+
+    def call_neutral(self, func: Callable, is_neutral: Callable[[Exception], bool]):
+        """Like `call`, but an error for which `is_neutral` is True neither counts as a failure
+        nor as a success: it is re-raised and the breaker state is left as it was.
+        """
+        return self._run(func, is_neutral, (), {})
+
+    def _run(self, func, is_neutral, args, kwargs):
         if self.state == CircuitBreakerState.OPEN:
             if self._should_attempt_reset():
                 logger.info(
@@ -97,7 +106,8 @@ class DatabaseCircuitBreaker:
             self._on_success()
             return result
         except Exception as e:
-            self._on_failure()
+            if is_neutral is None or not is_neutral(e):
+                self._on_failure()
             raise e
 
     def _on_success(self):

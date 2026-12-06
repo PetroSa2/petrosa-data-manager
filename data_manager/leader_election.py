@@ -71,28 +71,32 @@ class LeaderElectionManager:
             raise
 
     async def _ensure_indexes(self) -> None:
-        """Ensure required indexes exist on leader election collection."""
-        try:
-            if self.mongodb_db is None:
-                return
+        """Ensure required indexes exist on leader election collection.
 
-            leader_collection = self.mongodb_db.leader_election
+        Each index is ensured independently, so one failure (for example an
+        existing index with the same name and different options) does not skip
+        the others. `status` is non-unique: every write targets the single
+        document {"status": "leader"}, and the live collection and
+        scripts/setup_leader_election.py already use a non-unique `status_1`.
+        """
+        if self.mongodb_db is None:
+            return
 
-            # Index on status for quick leader lookup
-            await leader_collection.create_index("status", unique=True)
-
-            # Index on pod_id for pod-specific queries
-            await leader_collection.create_index("pod_id")
-
-            # TTL index on last_heartbeat for automatic cleanup of stale entries
-            await leader_collection.create_index(
-                "last_heartbeat", expireAfterSeconds=self.election_timeout * 2
-            )
-
-            logger.debug("Leader election indexes ensured")
-
-        except Exception as e:
-            logger.warning(f"Failed to create leader election indexes: {e}")
+        leader_collection = self.mongodb_db.leader_election
+        specs = [
+            ("status_1", ("status",), {}),
+            ("pod_id_1", ("pod_id",), {}),
+            (
+                "last_heartbeat_1",
+                ("last_heartbeat",),
+                {"expireAfterSeconds": self.election_timeout * 2},
+            ),
+        ]
+        for name, args, kwargs in specs:
+            try:
+                await leader_collection.create_index(*args, **kwargs)
+            except Exception as e:
+                logger.error(f"Failed to create leader election index {name}: {e}")
 
     async def start(self) -> bool:
         """

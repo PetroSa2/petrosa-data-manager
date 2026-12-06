@@ -13,6 +13,7 @@ from data_manager.db.repositories.base_repository import BaseRepository
 from data_manager.observability.write_metrics import SUMMARY, record_write
 
 LEASES_COLLECTION = "service_leases"
+LEASE_RELEASE_GRACE = timedelta(milliseconds=1)
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -28,9 +29,12 @@ class LeaseRepository(BaseRepository):
         super().__init__(mysql_adapter=None, mongodb_adapter=mongodb_adapter)
 
     def _collection(self):  # type: ignore[no-untyped-def]
-        if self.mongodb is None or self.mongodb.db is None:
+        if self.mongodb is None:
             raise RuntimeError("LeaseRepository requires a connected MongoDB adapter")
-        return self.mongodb.db[LEASES_COLLECTION]
+        database = getattr(self.mongodb, "lease_db", None)
+        if database is None:
+            raise RuntimeError("LeaseRepository requires an isolated lease database")
+        return database[LEASES_COLLECTION]
 
     @staticmethod
     def _document(doc: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -104,8 +108,12 @@ class LeaseRepository(BaseRepository):
     async def release(self, name: str, owner: str) -> bool:
         """Release a lease only when the caller still owns it."""
         started = time.monotonic()
-        result = await self._collection().delete_one({"name": name, "owner": owner})
-        released = bool(result.deleted_count)
+        now = datetime.now(UTC)
+        result = await self._collection().update_one(
+            {"name": name, "owner": owner},
+            {"$set": {"owner": None, "expires_at": now - LEASE_RELEASE_GRACE}},
+        )
+        released = bool(result.modified_count)
         SUMMARY.lease("released" if released else "not_owner")
         record_write(
             LEASES_COLLECTION,

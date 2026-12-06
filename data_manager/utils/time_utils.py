@@ -32,7 +32,12 @@ def as_aware_utc(value: datetime | str) -> datetime:
         matching how MongoDB stores BSON dates internally.
     """
     if isinstance(value, str):
-        value = datetime.fromisoformat(value)
+        normalized = value.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1]
+            if not normalized.endswith("+00:00"):
+                normalized += "+00:00"
+        value = datetime.fromisoformat(normalized)
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
     return value
@@ -81,6 +86,14 @@ def parse_timeframe_to_seconds(timeframe: str) -> int:
         Number of seconds
     """
     return parse_timeframe_to_minutes(timeframe) * 60
+
+
+def last_closed_candle_open(now: datetime, timeframe: str) -> datetime:
+    """Return the open time of the latest fully closed candle."""
+    now = as_aware_utc(now)
+    interval_seconds = parse_timeframe_to_seconds(timeframe)
+    closed_epoch = int(now.timestamp()) // interval_seconds * interval_seconds
+    return datetime.fromtimestamp(closed_epoch - interval_seconds, tz=UTC)
 
 
 def calculate_expected_records(start: datetime, end: datetime, timeframe: str) -> int:

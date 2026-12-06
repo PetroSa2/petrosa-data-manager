@@ -10,6 +10,7 @@ import asyncio
 import logging
 import sys
 from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     from datetime import UTC
@@ -31,11 +32,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def redact_url(url: str) -> str:
+    """Return the URL with any user:password replaced by ***."""
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return urlunsplit(parts._replace(netloc="***@" + parts.netloc.rpartition("@")[2]))
+
+
 async def setup_leader_election_collections():
     """Create and configure MongoDB collections for leader election."""
     try:
         # Connect to MongoDB
-        logger.info(f"Connecting to MongoDB: {constants.MONGODB_URL}")
+        logger.info(f"Connecting to MongoDB: {redact_url(constants.MONGODB_URL)}")
         client = motor.motor_asyncio.AsyncIOMotorClient(constants.MONGODB_URL)
         db = client[constants.MONGODB_DB]
 
@@ -181,7 +190,7 @@ async def main():
     logger.info("=" * 60)
     logger.info("MongoDB Leader Election Setup Script")
     logger.info("=" * 60)
-    logger.info(f"MongoDB URL: {constants.MONGODB_URL}")
+    logger.info(f"MongoDB URL: {redact_url(constants.MONGODB_URL)}")
     logger.info(f"Database: {constants.MONGODB_DB}")
     logger.info(f"Leader election timeout: {constants.LEADER_ELECTION_TIMEOUT}s")
     logger.info(f"Heartbeat interval: {constants.LEADER_ELECTION_HEARTBEAT_INTERVAL}s")
