@@ -65,6 +65,17 @@ async def test_run_once_stores_a_rule_a_snapshot():
     perf = saved["strategies"]["iceberg"]["performance"]
     assert (perf["wins"], perf["losses"]) == (0, 1)
     job._compute.assert_awaited_once_with(job.db_manager, 30.0)
+    # #967: the compact closed episodes ride along so the route can serve any window
+    assert saved["episodes_compact"] == [
+        {
+            "close_time_ms": 1_791_086_400_000,
+            "status": "attributed",
+            "shares": {"iceberg": 1.0},
+            "net_pnl": -5.0,
+            "realized_pnl": -4.9,
+            "commission": 0.1,
+        }
+    ]
 
 
 async def test_run_once_sets_strategy_pnl_gauge(monkeypatch):

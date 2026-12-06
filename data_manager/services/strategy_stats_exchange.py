@@ -24,7 +24,7 @@ Pure: no I/O.
 from __future__ import annotations
 
 import statistics
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 RULE = "A: quantity-share P&L, shared outcome counts for every participant"
@@ -193,6 +193,169 @@ def build_strategy_stats(
     return stats
 
 
+#: Net P&L in USD under which strategy net + unattributed and the ledger net count as equal (float rounding only).
+LEDGER_TOLERANCE_USD = 1e-6
+#: A request may start this much before the snapshot window (the window slides with every refresh).
+WINDOW_START_SLACK = timedelta(hours=1)
+
+
+class WindowNotServed(ValueError):
+    """The requested window cannot be answered from the snapshot (the route answers 422)."""
+
+
+def compact_episodes(ground_truth: dict[str, Any]) -> list[dict[str, Any]]:
+    """The closed episodes reduced to what a windowed P&L read needs, stored in the snapshot (#967)."""
+    out = []
+    for episode in ground_truth.get("episodes") or []:
+        if episode.get("status") in _EXCLUDED or episode.get("close_time_ms") is None:
+            continue
+        out.append(
+            {
+                "close_time_ms": int(episode["close_time_ms"]),
+                "status": episode.get("status"),
+                "shares": _participants(episode),
+                "net_pnl": episode.get("net_pnl"),
+                "realized_pnl": episode.get("realized_pnl"),
+                "commission": episode.get("commission"),
+            }
+        )
+    return out
+
+
+def _as_utc(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def serve_window(
+    snapshot: dict[str, Any], requested_from: datetime, requested_to: datetime
+) -> tuple[datetime, datetime]:
+    """The part of the request the snapshot covers; raises :class:`WindowNotServed` when it covers none of it."""
+    window = snapshot.get("window") or {}
+    start, end = _as_utc(window.get("start")), _as_utc(window.get("end"))
+    if start is None or end is None:
+        raise WindowNotServed("the snapshot window is unknown")
+    req_from = _as_utc(requested_from)
+    req_to = _as_utc(requested_to)
+    if req_from < start - WINDOW_START_SLACK:
+        raise WindowNotServed(
+            f"from is before the snapshot window start {start.isoformat()}"
+        )
+    served_from, served_to = max(req_from, start), min(req_to, end)
+    if served_from >= served_to:
+        raise WindowNotServed("the requested window is outside the snapshot window")
+    return served_from, served_to
+
+
+def windowed_report(
+    snapshot: dict[str, Any], served_from: datetime, served_to: datetime
+) -> dict[str, Any]:
+    """Per-strategy rows, the unattributed row and the ledger check for episodes closed in [from, to)."""
+    from data_manager.api.routes.analysis import outcome_stats
+
+    lo, hi = served_from.timestamp() * 1000.0, served_to.timestamp() * 1000.0
+    per: dict[str, list[tuple[bool, float, float, float, float]]] = {}
+    unknown: dict[str, int] = {}
+    ledger_net = ledger_realized = ledger_fees = 0.0
+    ledger_episodes = net_unknown_episodes = 0
+    unattributed: dict[str, dict[str, float]] = {}
+
+    def add_unattributed(reason: str, net: float) -> None:
+        bucket = unattributed.setdefault(reason, {"count": 0, "net_pnl_usd": 0.0})
+        bucket["count"] += 1
+        bucket["net_pnl_usd"] += net
+
+    for ep in snapshot.get("episodes_compact") or []:
+        if not lo <= ep["close_time_ms"] < hi:
+            continue
+        net = ep.get("net_pnl")
+        shares = ep.get("shares") or {}
+        for strategy in shares:
+            if net is None:
+                unknown[strategy] = unknown.get(strategy, 0) + 1
+        if net is None:
+            net_unknown_episodes += 1
+            continue
+        ledger_episodes += 1
+        ledger_net += net
+        ledger_realized += float(ep.get("realized_pnl") or 0.0)
+        ledger_fees += float(ep.get("commission") or 0.0)
+        for strategy, share in shares.items():
+            per.setdefault(strategy, []).append(
+                (
+                    net > 0,
+                    share * net,
+                    share * float(ep.get("realized_pnl") or 0.0),
+                    share * float(ep.get("commission") or 0.0),
+                    ep["close_time_ms"],
+                )
+            )
+        rest = 1.0 - sum(shares.values())
+        if not shares:
+            add_unattributed(str(ep.get("status")), net)
+        elif rest > 1e-9:
+            add_unattributed("unmapped_share", rest * net)
+
+    rows = []
+    for strategy in sorted(set(per) | set(unknown)):
+        items = sorted(per.get(strategy, []), key=lambda r: r[4])
+        wins = [v for won, v, *_ in items if won]
+        losses = [v for won, v, *_ in items if not won]
+        total = sum(v for _, v, *_ in items)
+        rows.append(
+            {
+                "strategy_id": strategy,
+                "realized_pnl_usd": sum(r for _, _, r, _, _ in items)
+                if items
+                else None,
+                "unrealized_pnl_usd": None,
+                "fees_usd": sum(f for _, _, _, f, _ in items) if items else None,
+                "funding_usd": None,
+                "net_pnl_usd": total if items else None,
+                "trade_count": len(items),
+                "win_rate": outcome_stats([w for w, *_ in items])["win_rate"],
+                "payoff": abs(sum(wins)) / abs(sum(losses))
+                if wins and losses
+                else None,
+                "expectancy_usd": total / len(items) if items else None,
+                "open_rounds": (snapshot.get("strategies") or {})
+                .get(strategy, {})
+                .get("rounds", {})
+                .get("open_rounds", 0),
+                "net_unknown": unknown.get(strategy, 0),
+            }
+        )
+    strategy_net = sum(r["net_pnl_usd"] or 0.0 for r in rows)
+    unattributed_net = sum(b["net_pnl_usd"] for b in unattributed.values())
+    difference = ledger_net - (strategy_net + unattributed_net)
+    return {
+        "strategies": rows,
+        "unattributed": {
+            "count": sum(int(b["count"]) for b in unattributed.values()),
+            "net_pnl_usd": unattributed_net,
+            "by_reason": dict(sorted(unattributed.items())),
+        },
+        "ledger": {
+            "source": "exchange_fill_episodes",
+            "episodes": ledger_episodes,
+            "net_unknown_episodes": net_unknown_episodes,
+            "realized_pnl_usd": ledger_realized,
+            "fees_usd": ledger_fees,
+            "net_pnl_usd": ledger_net,
+            "strategy_net_pnl_usd": strategy_net,
+            "difference_usd": difference,
+            "tolerance_usd": LEDGER_TOLERANCE_USD,
+            "within_tolerance": abs(difference) <= LEDGER_TOLERANCE_USD,
+        },
+    }
+
+
 def strategy_pnl_report(
     snapshot: dict[str, Any],
     *,
@@ -200,7 +363,47 @@ def strategy_pnl_report(
     requested_from: Any = None,
     requested_to: Any = None,
 ) -> dict[str, Any]:
-    """Expose the snapshot's single exchange-truth source as a live P&L report."""
+    """Expose the snapshot's single exchange-truth source as a live P&L report.
+
+    With a requested window and a snapshot that carries ``episodes_compact`` the rows, the ``unattributed`` row
+    and the ``ledger`` check are computed for the served window (``window_served``); ``window`` stays the
+    snapshot's own window. A snapshot from before #967 has no episodes: the snapshot rows are served and
+    ``window_mode`` says ``snapshot``. ``unrealized_pnl_usd`` and ``funding_usd`` stay null: the ground truth
+    holds closed episodes only (no mark price, no funding income read).
+    """
+    windowed = None
+    if (
+        snapshot.get("episodes_compact") is not None
+        and requested_from is not None
+        and requested_to is not None
+    ):
+        served_from, served_to = serve_window(snapshot, requested_from, requested_to)
+        windowed = windowed_report(snapshot, served_from, served_to)
+    report = _snapshot_report(
+        snapshot,
+        strategy_ids=strategy_ids,
+        requested_from=requested_from,
+        requested_to=requested_to,
+    )
+    if windowed is None:
+        report["window_mode"] = "snapshot"
+        return report
+    report.update(windowed)
+    report["window_mode"] = "requested"
+    report["window_served"] = {
+        "from": served_from.isoformat(),
+        "to": served_to.isoformat(),
+    }
+    return report
+
+
+def _snapshot_report(
+    snapshot: dict[str, Any],
+    *,
+    strategy_ids: list[str] | None = None,
+    requested_from: Any = None,
+    requested_to: Any = None,
+) -> dict[str, Any]:
     source = snapshot.get("strategies") or {}
     names = sorted(set(source) | set(strategy_ids or ()))
     rows: list[dict[str, Any]] = []

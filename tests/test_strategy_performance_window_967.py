@@ -1,0 +1,246 @@
+"""strategy/performance honours from/to and reports an unattributed row (petrosa-data-manager#967)."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fastapi import HTTPException
+
+from data_manager.services.strategy_stats_exchange import (
+    WindowNotServed,
+    build_strategy_stats,
+    compact_episodes,
+    serve_window,
+    strategy_pnl_report,
+)
+
+END = datetime(2026, 12, 5, 22, 0, tzinfo=UTC)
+START = END - timedelta(days=30)
+
+
+def _ms(hours_ago: float) -> int:
+    return int((END - timedelta(hours=hours_ago)).timestamp() * 1000)
+
+
+def _ep(i, hours_ago, status, net, *, strategy=None, shares=None, realized=None):
+    return {
+        "episode": i,
+        "status": status,
+        "strategy_id": strategy,
+        "strategy_shares": shares or ({strategy: 1.0} if strategy else {}),
+        "open_time_ms": _ms(hours_ago + 1),
+        "close_time_ms": None if status == "open_at_window_end" else _ms(hours_ago),
+        "net_pnl": net,
+        "realized_pnl": net + 0.1 if net is not None else 5.0,
+        "commission": 0.1,
+        "fill_ids": [i],
+        "ledger_rows": [],
+    }
+
+
+def _snapshot():
+    ground_truth = {
+        "episodes": [
+            _ep(
+                1, 100, "attributed", 4.0, strategy="a"
+            ),  # old: only in the 30 day read
+            _ep(2, 30, "attributed", -1.0, strategy="a"),
+            _ep(3, 10, "attributed", 2.0, strategy="b"),
+            _ep(4, 5, "multi_strategy", 10.0, shares={"a": 0.25, "b": 0.75}),
+            _ep(
+                5, 4, "unmapped", -3.0, shares={"a": 0.5}
+            ),  # half of it has no strategy
+            _ep(6, 3, "unmapped", -2.0),  # all of it has no strategy
+            _ep(7, 2, "attributed", None, strategy="b"),  # non USDT fee: net unknown
+            _ep(8, 1, "open_at_window_end", None, shares={"b": 1.0}),
+            _ep(9, 0.5, "started_before_window", 9.0),
+        ]
+    }
+    return {
+        "computed_at": END.isoformat(),
+        "window": {"start": START.isoformat(), "end": END.isoformat()},
+        "strategies": build_strategy_stats(ground_truth, window_days=30),
+        "episodes_compact": compact_episodes(ground_truth),
+        "reconciliation": {"gap": 0.0},
+    }
+
+
+def _rows(report):
+    return {r["strategy_id"]: r for r in report["strategies"]}
+
+
+def test_compact_episodes_keeps_only_closed_episodes():
+    kept = compact_episodes(
+        {
+            "episodes": [
+                _ep(1, 5, "attributed", 1.0, strategy="a"),
+                _ep(2, 5, "open_at_window_end", None, shares={"a": 1.0}),
+                _ep(3, 5, "started_before_window", 1.0),
+            ]
+        }
+    )
+    assert len(kept) == 1
+    assert kept[0]["shares"] == {"a": 1.0}
+
+
+def test_two_windows_give_different_rows_and_say_which_window():
+    snapshot = _snapshot()
+    month = strategy_pnl_report(snapshot, requested_from=START, requested_to=END)
+    day = strategy_pnl_report(
+        snapshot, requested_from=END - timedelta(hours=24), requested_to=END
+    )
+
+    assert _rows(month)["a"]["trade_count"] == 4  # eps 1, 2, 4, 5
+    assert _rows(day)["a"]["trade_count"] == 2  # eps 4, 5 (ep 2 is 30 h old)
+    assert _rows(day)["a"]["trade_count"] != _rows(month)["a"]["trade_count"]
+    assert month["window_served"]["from"] == START.isoformat()
+    assert day["window_served"]["from"] == (END - timedelta(hours=24)).isoformat()
+    assert day["window_mode"] == "requested"
+    assert (
+        day["window"] == snapshot["window"]
+    )  # the snapshot's own window stays as it was
+
+
+def test_unattributed_row_closes_the_ledger_for_each_window():
+    snapshot = _snapshot()
+    for hours in (24, 24 * 30):
+        report = strategy_pnl_report(
+            snapshot,
+            requested_from=END - timedelta(hours=hours),
+            requested_to=END,
+        )
+        ledger = report["ledger"]
+        strategy_net = sum(r["net_pnl_usd"] for r in report["strategies"])
+        assert ledger["within_tolerance"] is True
+        assert strategy_net + report["unattributed"]["net_pnl_usd"] == pytest.approx(
+            ledger["net_pnl_usd"], abs=ledger["tolerance_usd"]
+        )
+
+    day = strategy_pnl_report(
+        snapshot, requested_from=END - timedelta(hours=24), requested_to=END
+    )
+    unattributed = day["unattributed"]
+    assert unattributed["by_reason"]["unmapped"] == {"count": 1, "net_pnl_usd": -2.0}
+    assert unattributed["by_reason"]["unmapped_share"] == {
+        "count": 1,
+        "net_pnl_usd": -1.5,
+    }
+    assert unattributed["net_pnl_usd"] == pytest.approx(-3.5)
+    assert unattributed["count"] == 2
+    # ledger: eps 3 (2) + 4 (10) + 5 (-3) + 6 (-2); ep 7 has no net
+    assert day["ledger"]["net_pnl_usd"] == pytest.approx(7.0)
+    assert day["ledger"]["net_unknown_episodes"] == 1
+    assert _rows(day)["b"]["net_unknown"] == 1
+
+
+def test_window_rows_use_quantity_share_and_shared_outcome():
+    day = strategy_pnl_report(
+        _snapshot(),
+        requested_from=END - timedelta(hours=24),
+        requested_to=END,
+    )
+    a = _rows(day)["a"]
+    assert a["net_pnl_usd"] == pytest.approx(0.25 * 10.0 + 0.5 * -3.0)
+    assert a["win_rate"] == pytest.approx(1 / 2)
+    assert a["unrealized_pnl_usd"] is None
+
+
+def test_to_is_exclusive_and_clamped_to_the_snapshot():
+    snapshot = _snapshot()
+    report = strategy_pnl_report(
+        snapshot,
+        requested_from=END - timedelta(hours=30),
+        requested_to=END + timedelta(hours=5),
+    )
+    assert report["window_served"]["to"] == END.isoformat()
+    cut = strategy_pnl_report(
+        snapshot,
+        requested_from=END - timedelta(hours=24),
+        requested_to=datetime.fromtimestamp(_ms(10) / 1000, tz=UTC),
+    )
+    assert "b" not in _rows(cut)  # ep 3 closes exactly at `to`: excluded
+
+
+def test_window_the_snapshot_cannot_serve_is_refused():
+    snapshot = _snapshot()
+    with pytest.raises(WindowNotServed):
+        serve_window(snapshot, START - timedelta(days=2), END)
+    with pytest.raises(WindowNotServed):
+        serve_window(snapshot, END + timedelta(hours=1), END + timedelta(hours=2))
+    with pytest.raises(WindowNotServed):
+        serve_window({"window": None}, START, END)
+    # a start a few minutes before the snapshot window (it slides on every refresh) is served
+    assert serve_window(snapshot, START - timedelta(minutes=20), END)[0] == START
+
+
+def test_snapshot_without_episodes_keeps_the_old_body():
+    snapshot = _snapshot()
+    snapshot.pop("episodes_compact")
+    report = strategy_pnl_report(snapshot, requested_from=START, requested_to=END)
+    assert report["window_mode"] == "snapshot"
+    assert "unattributed" not in report
+    assert "window_served" not in report
+
+
+@pytest.mark.asyncio
+async def test_route_answers_422_for_a_window_outside_the_snapshot(monkeypatch):
+    import data_manager.api.routes.strategy_performance as route
+    from data_manager.services import strategy_stats_source
+
+    async def ground_truth(_db):
+        return strategy_stats_source.GROUND_TRUTH
+
+    class Store:
+        def __init__(self, _adapter):
+            pass
+
+        async def latest(self):
+            return {**_snapshot(), "computed_at": datetime.now(UTC)}
+
+    monkeypatch.setattr(strategy_stats_source, "get_source", ground_truth)
+    monkeypatch.setattr(route, "StrategyStatsSnapshotStore", Store)
+    monkeypatch.setattr(route, "is_stale", lambda _s: False)
+    monkeypatch.setattr(
+        route.api_module, "db_manager", type("D", (), {"mongodb_adapter": object()})()
+    )
+    monkeypatch.setattr(route, "_last_snapshot", None)
+
+    with pytest.raises(HTTPException) as err:
+        await route.get_strategy_performance(from_=START - timedelta(days=5), to=END)
+    assert err.value.status_code == 422
+
+
+def test_window_start_is_inclusive_and_an_empty_window_is_refused():
+    snapshot = _snapshot()
+    at = datetime.fromtimestamp(_ms(10) / 1000, tz=UTC)  # ep 3 closes exactly here
+    report = strategy_pnl_report(snapshot, requested_from=at, requested_to=END)
+    assert _rows(report)["b"]["trade_count"] == 2  # ep 3 and ep 4
+    with pytest.raises(WindowNotServed):
+        serve_window(snapshot, END, END)
+
+
+def test_payoff_and_win_rate_follow_the_sign_of_the_net():
+    day = strategy_pnl_report(
+        _snapshot(), requested_from=END - timedelta(hours=24), requested_to=END
+    )
+    # a: win 2.5 (ep 4, share 0.25 of 10), loss 1.5 (ep 5, share 0.5 of -3)
+    assert _rows(day)["a"]["payoff"] == pytest.approx(2.5 / 1.5)
+    assert _rows(day)["b"]["win_rate"] == 1.0
+
+
+def test_shares_above_one_break_the_ledger_check():
+    snapshot = _snapshot()
+    snapshot["episodes_compact"] = [
+        {
+            "close_time_ms": _ms(1),
+            "status": "multi_strategy",
+            "shares": {"a": 0.7, "b": 0.7},
+            "net_pnl": 10.0,
+            "realized_pnl": 10.1,
+            "commission": 0.1,
+        }
+    ]
+    report = strategy_pnl_report(
+        snapshot, requested_from=END - timedelta(hours=24), requested_to=END
+    )
+    assert report["ledger"]["within_tolerance"] is False
+    assert report["ledger"]["difference_usd"] == pytest.approx(-4.0)
