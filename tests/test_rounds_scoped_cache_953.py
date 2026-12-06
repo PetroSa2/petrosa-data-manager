@@ -427,19 +427,23 @@ async def test_warm_up_started_before_the_database_is_published_warms_once_it_ap
     _slow_compute(monkeypatch, 0, calls)
     warm_done = asyncio.Event()
     warmed = []
+    published = []
+    started_after_publish = []
     real_warm = analysis.warm_scoped_rounds
 
     async def signalling_warm(ids):
+        started_after_publish.append(bool(published))
         warmed.append(await real_warm(ids))
         warm_done.set()  # the warm-up returned: its done line is logged
 
     monkeypatch.setattr(analysis, "warm_scoped_rounds", signalling_warm)
     with caplog.at_level(logging.INFO):
         async with api_module.lifespan(None):
-            await asyncio.sleep(0.05)
             assert calls == []  # no database yet: nothing is computed, nothing crashes
+            published.append(True)
             api_module.publish_database(SimpleNamespace(mongodb_adapter=_Adapter()))
             await asyncio.wait_for(warm_done.wait(), timeout=10)
+    assert started_after_publish == [True]  # the warm-up waited for the database
     assert calls == [
         ("a", 90.0),
         ("b", 90.0),
