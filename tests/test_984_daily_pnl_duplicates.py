@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +77,7 @@ async def test_merge_keeps_latest_backs_up_and_warns(db, caplog):
     assert [r["daily_pnl"] for r in kept] == [2.0]
     backup = await db.daily_pnl_duplicates_backup.find({}).to_list(None)
     assert [r["daily_pnl"] for r in backup] == [1.0]
+    assert isinstance(backup[0]["_ttl_inserted_at"], datetime)  # TTL stamp (#989)
     assert "kept=2.0 removed=1.0" in caplog.text
     assert await MongoDBAdapter._merge_duplicate_daily_pnl(db.daily_pnl) == 0
 
