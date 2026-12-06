@@ -157,11 +157,16 @@ class TradingStateRepository(BaseRepository):
             if await collection.find_one({"date": date}):
                 raise TradingStateConflictError("newer trading state write; retry")
             try:
-                await collection.update_one({"date": date}, update, upsert=True)
+                # Guarded on insert too: a row that appears after the find_one above is not matched when it is
+                # newer, so the upsert hits the unique date_1 index instead of overwriting it.
+                await collection.update_one(query, update, upsert=True)
             except DuplicateKeyError as exc:
-                raise TradingStateConflictError(
-                    "newer trading state write; retry"
-                ) from exc
+                # Another writer inserted first: apply our write only if the guard allows it, never blindly.
+                retry = await collection.update_one(query, update)
+                if not retry.matched_count:
+                    raise TradingStateConflictError(
+                        "newer trading state write; retry"
+                    ) from exc
         return (await self.get_daily_pnl(date)) or {"date": date, **data}
 
     async def pending_copies(self, table: str, limit: int) -> list[dict[str, Any]]:

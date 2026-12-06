@@ -89,3 +89,44 @@ async def test_merge_equal_values_does_not_warn(db, caplog):
         await MongoDBAdapter._merge_duplicate_daily_pnl(db.daily_pnl)
     assert "mismatch" not in caplog.text
     assert await db.daily_pnl.count_documents({}) == 1
+
+
+class _RacingCollection:
+    """Delegates to a real collection; after the first empty find_one, a racing writer inserts its row."""
+
+    def __init__(self, real, racer):
+        self._real, self._racer, self._raced = real, racer, False
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    async def find_one(self, *args, **kwargs):
+        found = await self._real.find_one(*args, **kwargs)
+        if found is None and not self._raced:
+            self._raced = True
+            await self._real.insert_one(dict(self._racer))
+        return found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("racer_version", "expected", "conflict"),
+    [(99, 9.0, True), (0, 1.0, False)],
+)
+async def test_row_inserted_between_check_and_write_is_not_overwritten(
+    repo, db, racer_version, expected, conflict
+):
+    await db.daily_pnl.create_index("date", unique=True)
+    racer = {"date": "d", "daily_pnl": 9.0, "_mysql_copy_version": racer_version}
+    real = db.daily_pnl
+    repo._collection = lambda name: (
+        _RacingCollection(real, racer) if name == "daily_pnl" else db[name]
+    )
+    if conflict:
+        with pytest.raises(TradingStateConflictError):
+            await repo.put_daily_pnl("d", {"daily_pnl": 1.0})
+    else:
+        await repo.put_daily_pnl("d", {"daily_pnl": 1.0})
+    rows = await real.find({"date": "d"}).to_list(None)
+    assert len(rows) == 1
+    assert rows[0]["daily_pnl"] == (9.0 if conflict else 1.0)
