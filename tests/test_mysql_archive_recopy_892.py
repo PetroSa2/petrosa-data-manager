@@ -1,0 +1,310 @@
+"""pnl_events and funding_rates never expire from Mongo before a MySQL copy exists (#892)."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from sqlalchemy.exc import DataError
+
+from data_manager.consumer.pnl_consumer import PnlConsumer
+from data_manager.db.base_adapter import DatabaseError
+from data_manager.db.mongodb_adapter import MongoDBAdapter
+from data_manager.maintenance.mysql_archive_recopy import MysqlArchiveRecopy
+from data_manager.models.pnl_event import PnlEvent
+from data_manager.persistence_registry import ttl_policy_for_collection
+
+NOW = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
+COPIED = {"mysql_copied_at": {"$exists": True}}
+
+
+class FakeMysql:
+    """Upsert on the row key, like the real adapter; can fail or reject chosen rows."""
+
+    def __init__(self):
+        self.rows: dict[str, object] = {}
+        self.down = False
+        self.failed_rows = 0
+        self.reject: set[str] = set()
+        self.calls = 0
+
+    @staticmethod
+    def _key(model):
+        return getattr(model, "id", None) or f"{model.decision_id}:{model.pnl_kind}"
+
+    def write(self, models, collection, **kwargs):
+        self.calls += 1
+        if self.down:
+            raise ConnectionError("mysql is down")
+        if any(self._key(m) in self.reject for m in models):
+            raise DatabaseError("Error in MySQL write: Data too long") from DataError(
+                "INSERT", {}, Exception("1406 Data too long for column 'id'")
+            )
+        if self.failed_rows:
+            return SimpleNamespace(inserted=0, duplicates=0, failed=self.failed_rows)
+        for model in models:
+            self.rows[self._key(model)] = model
+        return SimpleNamespace(inserted=len(models), duplicates=0, failed=0)
+
+
+class _Cursor:
+    def __init__(self, found):
+        self.found = found
+
+    def sort(self, field, direction=1):
+        self.found.sort(key=lambda d: d[field], reverse=direction < 0)
+        return self
+
+    def limit(self, n):
+        self.found = self.found[:n]
+        return self
+
+    async def to_list(self, length=None):
+        return list(self.found)
+
+
+class FakeCollection:
+    def __init__(self, documents):
+        self.documents = documents
+        self.queries = []
+
+    def find(self, query, **kwargs):
+        self.queries.append(query)
+        skipped = set(query.get("_id", {}).get("$nin", []))
+        return _Cursor(
+            [
+                d
+                for d in self.documents
+                if "mysql_copied_at" not in d
+                and d["timestamp"] < query["timestamp"]["$lt"]
+                and d["_id"] not in skipped
+            ]
+        )
+
+    async def update_many(self, query, update):
+        for document in self.documents:
+            if document["_id"] in query["_id"]["$in"] and (
+                "mysql_copied_at" not in document
+            ):
+                document.update(update["$set"])
+
+    async def update_one(self, query, update):
+        await self.update_many({**query, "_id": {"$in": [query["_id"]]}}, update)
+
+
+def _pnl_doc(key, age_seconds, **extra):
+    return {
+        "_id": f"{key}:closed:1",
+        "decision_id": key,
+        "strategy_id": "s",
+        "pnl_kind": "closed",
+        "timestamp": NOW - timedelta(seconds=age_seconds),
+        **extra,
+    }
+
+
+def _funding_doc(symbol, age_seconds, **extra):
+    return {
+        "_id": f"oid-{symbol}",
+        "symbol": symbol,
+        "timestamp": NOW - timedelta(seconds=age_seconds),
+        "funding_rate": 0.0001,
+        **extra,
+    }
+
+
+def _job(collection, documents, mysql):
+    coll = FakeCollection(documents)
+    manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(db={collection: coll}), mysql_adapter=mysql
+    )
+    return MysqlArchiveRecopy(manager, collection), coll
+
+
+def _expires(document, policy):
+    """What Mongo's TTL monitor may delete: the partial filter must match the document."""
+    flt = policy.partial_filter_expression or {}
+    return all((field in document) == cond["$exists"] for field, cond in flt.items())
+
+
+@pytest.mark.parametrize("collection", ["pnl_events", "funding_rates"])
+def test_ttl_is_gated_on_mysql_copied_at(collection):
+    policy = ttl_policy_for_collection(collection)
+    assert policy.partial_filter_expression == COPIED
+    assert policy.seconds == 30 * 86400
+    assert not _expires({"_id": "x"}, policy)
+    assert _expires({"_id": "x", "mysql_copied_at": NOW}, policy)
+
+
+def test_signals_ttl_is_unchanged():
+    assert ttl_policy_for_collection("signals").partial_filter_expression is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("collection", "make"), [("pnl_events", _pnl_doc), ("funding_rates", _funding_doc)]
+)
+async def test_failed_copy_is_retried_until_it_lands_and_doc_never_expires_before(
+    collection, make
+):
+    old, fresh, done = make("a", 3600), make("b", 10), make("c", 3600)
+    done["_id"] += "-done"
+    done["mysql_copied_at"] = NOW
+    documents = [old, fresh, done]
+    mysql = FakeMysql()
+    job, _ = _job(collection, documents, mysql)
+    policy = ttl_policy_for_collection(collection)
+
+    mysql.down = True
+    with pytest.raises(ConnectionError):
+        await job.run_once(now=NOW)
+    assert "mysql_copied_at" not in old
+    assert not _expires(old, policy)
+
+    mysql.down = False
+    mysql.failed_rows = 1  # MySQL answers but reports a failed row
+    with pytest.raises(RuntimeError):
+        await job.run_once(now=NOW)
+    assert "mysql_copied_at" not in old
+
+    mysql.down = False
+    mysql.failed_rows = 0
+    assert await job.run_once(now=NOW) == 1
+    assert len(mysql.rows) == 1
+    assert "mysql_copied_at" in old
+    assert _expires(old, policy)
+    assert (
+        "mysql_copied_at" not in fresh
+    )  # inside the grace period: left to the live write
+
+    assert await job.run_once(now=NOW) == 0  # stamped documents are not read again
+    assert mysql.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_failed_rows_reported_by_mysql_are_not_stamped():
+    old = _pnl_doc("a", 3600)
+    mysql = FakeMysql()
+    mysql.failed_rows = 1
+    job, _ = _job("pnl_events", [old], mysql)
+
+    with pytest.raises(RuntimeError):
+        await job.run_once(now=NOW)
+    assert "mysql_copied_at" not in old
+
+
+@pytest.mark.asyncio
+async def test_old_documents_without_the_stamp_are_copied_not_kept_forever():
+    docs = [_funding_doc(f"S{i}", 40 * 86400) for i in range(3)]
+    mysql = FakeMysql()
+    job, _ = _job("funding_rates", docs, mysql)
+
+    assert await job.run_once(now=NOW) == 3
+    assert all("mysql_copied_at" in d for d in docs)
+    assert set(mysql.rows) == {
+        f"S{i}:{d['timestamp'].isoformat()}" for i, d in enumerate(docs)
+    }
+
+
+@pytest.mark.asyncio
+async def test_rejected_row_is_isolated_and_skipped_others_copy():
+    bad, good = _pnl_doc("bad", 3600), _pnl_doc("good", 3600)
+    mysql = FakeMysql()
+    mysql.reject = {"bad:closed"}
+    job, coll = _job("pnl_events", [bad, good], mysql)
+
+    assert await job.run_once(now=NOW) == 1
+    assert "mysql_copied_at" in good
+    assert "mysql_copied_at" not in bad  # kept in Mongo, so it never expires
+    assert await job.run_once(now=NOW) == 0
+    assert coll.queries[-1]["_id"] == {"$nin": [bad["_id"]]}
+
+
+@pytest.mark.asyncio
+async def test_invalid_document_is_skipped_without_blocking_the_batch():
+    broken = _funding_doc("X", 3600)
+    del broken["funding_rate"]
+    good = _funding_doc("Y", 3600)
+    job, _ = _job("funding_rates", [broken, good], FakeMysql())
+
+    assert await job.run_once(now=NOW) == 1
+    assert "mysql_copied_at" not in broken
+    assert "mysql_copied_at" in good
+
+
+@pytest.mark.asyncio
+async def test_no_mysql_adapter_copies_nothing_and_stamps_nothing():
+    old = _pnl_doc("a", 3600)
+    job, _ = _job("pnl_events", [old], None)
+
+    assert await job.run_once(now=NOW) == 0
+    assert "mysql_copied_at" not in old
+
+
+def test_unknown_collection_is_refused():
+    with pytest.raises(ValueError) as err:
+        MysqlArchiveRecopy(SimpleNamespace(), "signals")
+    assert "signals" in str(err.value)
+
+
+def _live_consumer(collection_doc, mysql):
+    coll = FakeCollection([collection_doc])
+    db_manager = SimpleNamespace(
+        mongodb_adapter=SimpleNamespace(db={"pnl_events": coll}), mysql_adapter=mysql
+    )
+    consumer = PnlConsumer.__new__(PnlConsumer)
+    consumer.db_manager = db_manager
+    return consumer
+
+
+def _event():
+    return PnlEvent(decision_id="a", strategy_id="s", timestamp=NOW, pnl_kind="closed")
+
+
+@pytest.mark.asyncio
+async def test_live_write_stamps_only_after_mysql_succeeds():
+    doc = _pnl_doc("a", 0)
+    mysql = FakeMysql()
+    consumer = _live_consumer(doc, mysql)
+
+    mysql.failed_rows = 1
+    await consumer._dual_write_mysql(_event(), doc["_id"])
+    assert "mysql_copied_at" not in doc
+
+    mysql.failed_rows = 0
+    mysql.down = True
+    await consumer._dual_write_mysql(_event(), doc["_id"])
+    assert "mysql_copied_at" not in doc
+
+    mysql.down = False
+    await consumer._dual_write_mysql(_event(), doc["_id"])
+    assert "mysql_copied_at" in doc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection", ["pnl_events", "funding_rates"])
+async def test_existing_plain_ttl_index_is_replaced_by_the_gated_one(collection):
+    """At deploy, ensure_indexes drops the ungated TTL index and creates the gated one."""
+    field = "_ttl_inserted_at" if collection == "pnl_events" else "timestamp"
+    old_ttl = {"key": {field: 1}, "expireAfterSeconds": 30 * 86400}
+    coll = MagicMock()
+    coll.index_information = AsyncMock(return_value={"application_ttl": old_ttl})
+    coll.drop_index = AsyncMock()
+    coll.create_indexes = AsyncMock()
+    coll.aggregate.return_value.to_list = AsyncMock(return_value=[])
+    adapter = MongoDBAdapter.__new__(MongoDBAdapter)
+    adapter._connected = True
+    adapter.db = MagicMock()
+    adapter.db.__getitem__ = MagicMock(return_value=coll)
+
+    await adapter.ensure_indexes(collection)
+
+    coll.drop_index.assert_awaited_once_with("application_ttl")
+    created = [
+        ix.document
+        for ix in coll.create_indexes.call_args.args[0]
+        if "expireAfterSeconds" in ix.document
+    ]
+    assert len(created) == 1
+    assert created[0]["key"] == {field: 1}
+    assert created[0]["partialFilterExpression"] == COPIED

@@ -407,10 +407,21 @@ def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
     if collection == "daily_pnl_duplicates_backup":
         # 90 days: long enough to audit a removed daily_pnl value, short enough to stay temporary.
         return TTLPolicy("_ttl_inserted_at", 90 * 86400)
-    if collection in {"signals", "pnl_events"}:
+    if collection == "pnl_events":
+        # Only once the MySQL historic copy exists (``mysql_copied_at``), as for execution_events (dm#892).
+        return TTLPolicy(
+            "_ttl_inserted_at",
+            30 * 86400,
+            {"mysql_copied_at": {"$exists": True}},
+        )
+    if collection == "signals":
         return TTLPolicy("_ttl_inserted_at", 30 * 86400)
     if collection == "funding_rates":
-        return TTLPolicy("timestamp", 30 * 86400)
+        return TTLPolicy(
+            "timestamp",
+            30 * 86400,
+            {"mysql_copied_at": {"$exists": True}},
+        )
     return TTLPolicy("_ttl_inserted_at", 30 * 86400)
 
 

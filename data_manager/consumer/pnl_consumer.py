@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from opentelemetry import trace
@@ -299,7 +300,7 @@ class PnlConsumer:
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
             try:
                 await adapter.db[PNL_EVENTS_COLLECTION].insert_one(doc)
-                self._schedule_mysql_persist(event)
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
                 logger.debug(
@@ -309,7 +310,7 @@ class PnlConsumer:
                         "pnl_kind": event.pnl_kind,
                     },
                 )
-                self._schedule_mysql_persist(event)
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
         except Exception as e:
             logger.error(
@@ -317,23 +318,32 @@ class PnlConsumer:
             )
             return False
 
-    def _schedule_mysql_persist(self, event: PnlEvent) -> None:
+    def _schedule_mysql_persist(self, event: PnlEvent, doc_id: str) -> None:
         if (
             os.environ.get("PETROSA_PNL_EVENTS_MYSQL_PERSIST_ENABLED", "true").lower()
             == "true"
         ):
-            task = asyncio.create_task(self._dual_write_mysql(event))
+            task = asyncio.create_task(self._dual_write_mysql(event, doc_id))
             self._mysql_persist_tasks.add(task)
             task.add_done_callback(self._mysql_persist_tasks.discard)
 
-    async def _dual_write_mysql(self, event: PnlEvent) -> None:
+    async def _dual_write_mysql(self, event: PnlEvent, doc_id: str) -> None:
         mysql_adapter = (
             getattr(self.db_manager, "mysql_adapter", None) if self.db_manager else None
         )
         if mysql_adapter is None:
             return
         try:
-            await asyncio.to_thread(mysql_adapter.write, [event], PNL_EVENTS_COLLECTION)
+            result = await asyncio.to_thread(
+                mysql_adapter.write, [event], PNL_EVENTS_COLLECTION
+            )
+            if getattr(result, "failed", 0):
+                raise RuntimeError(f"MySQL write failed for {result.failed} rows")
+            # The Mongo TTL only applies once this stamp exists; a failure leaves it to the re-copy job.
+            await self.db_manager.mongodb_adapter.db[PNL_EVENTS_COLLECTION].update_one(
+                {"_id": doc_id, "mysql_copied_at": {"$exists": False}},
+                {"$set": {"mysql_copied_at": datetime.now(UTC)}},
+            )
         except Exception:
             metrics.MYSQL_PERSIST_FAILURES.labels(
                 collection=PNL_EVENTS_COLLECTION
