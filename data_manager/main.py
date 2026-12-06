@@ -803,6 +803,7 @@ class DataManagerApp:
         asyncio.create_task(self._run_strategy_stats_refresh())
         asyncio.create_task(self._run_llm_call_records_copy())
         asyncio.create_task(self._run_execution_events_recopy())
+        asyncio.create_task(self._run_mysql_archive_recopy())
         asyncio.create_task(self._run_ledger_tieout_scheduler())
 
         self.running = True
@@ -1753,6 +1754,30 @@ class DataManagerApp:
             await self.execution_events_recopy.start()
         except Exception as e:
             logger.error(f"Error in execution events recopy: {e}", exc_info=True)
+
+    async def _run_mysql_archive_recopy(self) -> None:
+        """Leader-only MySQL re-copy of pnl_events and funding_rates without mysql_copied_at (dm#892)."""
+        if not await self._wait_for_database("mysql_archive_recopy"):
+            return
+
+        from data_manager.maintenance.mysql_archive_recopy import (
+            CONVERTERS,
+            MysqlArchiveRecopy,
+        )
+
+        self.mysql_archive_recopies = [
+            MysqlArchiveRecopy(
+                self.db_manager, collection, leader_election=self.leader_election
+            )
+            for collection in CONVERTERS
+        ]
+        results = await asyncio.gather(
+            *(job.start() for job in self.mysql_archive_recopies),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.error(f"Error in MySQL archive recopy: {result}")
 
     async def _run_llm_call_records_copy(self) -> None:
         """Leader-only MySQL historic copy of LLM gateway call records (petrosa-data-manager#841)."""

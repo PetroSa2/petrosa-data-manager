@@ -86,6 +86,12 @@ EXECUTION_EVENTS_RECOPY_SKIPPED = Counter(
     ["reason"],
 )
 
+MYSQL_ARCHIVE_RECOPY_SKIPPED = Counter(
+    "data_manager_mysql_archive_recopy_skipped_total",
+    "pnl_events/funding_rates documents the MySQL re-copy skips (reason: invalid_document, mysql_rejected)",
+    ["collection", "reason"],
+)
+
 DATABASE_OPERATION_DURATION = Histogram(
     "data_manager_database_operation_duration_seconds",
     "Database operation duration in seconds",
