@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -774,3 +775,97 @@ async def test_last_good_age_is_the_exact_elapsed_time(monkeypatch):
     )
 
     assert report["overlay_age_seconds"] == 42.5
+
+
+def _repo_reads(snapshot=None, closed=None, live=None):
+    async def default_live(self):
+        return set()
+
+    class Repo:
+        def __init__(self, mysql, mongodb):
+            pass
+
+        def round_exchange_history(self):
+            return {"cut_over_ms": None, "snapshots": []}
+
+        def round_overlay_snapshot(self):
+            return snapshot() if snapshot else _fresh_snapshot()
+
+        def closed_entry_order_ids(self):
+            return closed() if closed else {"o1"}
+
+        live_closed_entry_order_ids = live or default_live
+
+    return Repo
+
+
+def _raise_timeout():
+    raise TimeoutError()
+
+
+async def _slow_live(self):
+    await asyncio.sleep(0.05)
+    return set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reads", "failed"),
+    [
+        ({"snapshot": _raise_timeout}, "round_overlay_snapshot"),
+        ({"closed": _raise_timeout}, "closed_entry_order_ids"),
+        ({"live": _slow_live}, "live_closed_entry_order_ids"),
+    ],
+)
+async def test_overlay_input_timeout_names_the_read_and_every_read_time(
+    monkeypatch, caplog, reads, failed
+):
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_reads(**reads),
+    )
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    with caplog.at_level("WARNING"):
+        report = await analysis.compute_closed_rounds(
+            _manager(FakeCollection(), mysql), None, 30
+        )
+
+    message = next(
+        r.getMessage() for r in caplog.records if "failed read=" in r.getMessage()
+    )
+    assert f"failed read={failed}" in message
+    assert "TimeoutError" in message
+    assert "overlay inputs unavailable" in message
+    for name in (
+        "round_overlay_snapshot",
+        "closed_entry_order_ids",
+        "live_closed_entry_order_ids",
+    ):
+        assert f"{name}=" in message
+    assert report["orphan_overlay"] in ("partial", "missing")
+
+
+@pytest.mark.asyncio
+async def test_overlay_timeout_message_carries_the_seconds_of_finished_reads(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_reads(live=_slow_live),
+    )
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    with caplog.at_level("WARNING"):
+        await analysis.compute_closed_rounds(
+            _manager(FakeCollection(), mysql), None, 30
+        )
+
+    message = next(
+        r.getMessage() for r in caplog.records if "failed read=" in r.getMessage()
+    )
+    assert re.search(r"round_overlay_snapshot=\d+\.\d\ds", message)
+    assert re.search(r"closed_entry_order_ids=\d+\.\d\ds", message)
+    assert "live_closed_entry_order_ids=unfinished>" in message
