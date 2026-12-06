@@ -2457,8 +2457,10 @@ async def get_closed_rounds(
             detail="report_warming",
             headers={"Retry-After": "15"},
         )
-    if window_days > _ROUND_SCOPED_CACHE_MIN_DAYS:
-        # #955: the all-strategies report of a long window is as slow as a strategy's, so it shares the cache.
+    if window_days != _ROUND_DIRECT_DAYS:
+        # #955, #985: every window but 30 shares the scoped cache. A 7-day compute reads the same fills as a 90-day
+        # one (18-24 s measured); the 30-day read is fast only because it is served from the exchange-truth
+        # snapshot or the precomputer above.
         return await _scoped_rounds_cached(
             strategy_id or ROUND_ALL_STRATEGIES, window_days
         )
@@ -2471,7 +2473,7 @@ async def get_closed_rounds(
 # then answers 503 report_warming (the contract of the 30-day global report).
 # shortcut: per-process cache (each replica warms its own), bounded by entry count; move to the report
 # precomputer's Mongo cache if replicas multiply or the first read after a restart must not warm.
-_ROUND_SCOPED_CACHE_MIN_DAYS = 30.0
+_ROUND_DIRECT_DAYS = 30.0  # served above by the snapshot or the precomputer
 ROUND_ALL_STRATEGIES = ""  # cache key of a read without strategy_id (#955)
 _ROUND_SCOPED_CACHE_TTL_SECONDS = float(
     os.getenv("DATA_MANAGER_ROUNDS_SCOPED_CACHE_TTL_SECONDS", "300")

@@ -1,4 +1,4 @@
-"""petrosa-data-manager#953: a strategy rounds window above 30 days never waits for the slow compute."""
+"""petrosa-data-manager#953, #985: a strategy rounds window other than 30 days never waits for the slow compute."""
 
 from __future__ import annotations
 
@@ -843,3 +843,54 @@ async def test_the_warm_up_also_warms_the_all_strategies_window(monkeypatch):
     warmed = await analysis.warm_scoped_rounds(["a", analysis.ROUND_ALL_STRATEGIES])
     assert warmed == 2
     assert calls == [("a", 90.0), (None, 90.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy_id", [STRATEGY, None])
+async def test_a_7_day_read_is_cached_and_matches_the_uncached_compute(
+    monkeypatch, strategy_id
+):
+    """#985: a window of 30 days or less never computes on the request path after the first compute."""
+    calls = []
+    gate = asyncio.Event()
+    report = {"status": "ok", "strategies": {"s": {"closed_rounds": 2}}, "metadata": {}}
+
+    async def compute(db_manager, sid, window_days, **kwargs):
+        calls.append((sid, window_days))
+        await gate.wait()
+        return report
+
+    monkeypatch.setattr(analysis, "compute_closed_rounds", compute)
+    monkeypatch.setattr(api_module, "report_precomputer", None, raising=False)
+    with pytest.raises(HTTPException) as cold:
+        await asyncio.wait_for(
+            analysis.get_closed_rounds(strategy_id=strategy_id, window_days=7.0), 2
+        )
+    assert cold.value.detail == "report_warming"
+    gate.set()
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    first = await analysis.get_closed_rounds(strategy_id=strategy_id, window_days=7.0)
+    second = await analysis.get_closed_rounds(strategy_id=strategy_id, window_days=7.0)
+    assert first["strategies"] == report["strategies"] == second["strategies"]
+    assert calls == [(strategy_id, 7.0)]
+    assert (
+        strategy_id or analysis.ROUND_ALL_STRATEGIES,
+        7.0,
+    ) in analysis._ROUND_SCOPED_CACHE
+
+
+@pytest.mark.asyncio
+async def test_windows_do_not_share_a_cache_entry(monkeypatch):
+    calls = []
+    _slow_compute(monkeypatch, 0, calls)
+    analysis._ROUND_SCOPED_CACHE[(STRATEGY, 7.0)] = (
+        monotonic(),
+        {"status": "ok", "strategies": {"seven": {}}, "metadata": {}},
+    )
+    await asyncio.wait_for(
+        analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=14.0), 1
+    )
+    await asyncio.gather(*analysis._ROUND_SCOPED_IN_FLIGHT.values())
+    body = await analysis.get_closed_rounds(strategy_id=STRATEGY, window_days=7.0)
+    assert body["strategies"] == {"seven": {}}
+    assert calls == [(STRATEGY, 14.0)]
