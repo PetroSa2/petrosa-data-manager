@@ -890,3 +890,30 @@ async def test_finished_live_read_logs_its_duration(caplog):
     assert any(
         "live closed ids read finished in 1.5" in r.getMessage() for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_round_rows_only_come_with_a_strategy_and_match_closed_rounds():
+    rows = [
+        _mysql_row("o1", "BUY", 0.01, 50000, 120),
+        _mysql_row("o2", "SELL", 0.01, 50100, 60),
+    ]
+    scoped = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), FakeMySQL(rows)), "order_flow_imbalance", 90
+    )
+    wide = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), FakeMySQL(rows)), None, 90
+    )
+
+    stats = scoped["strategies"]["order_flow_imbalance"]
+    [row] = scoped["round_rows"]
+    assert len(scoped["round_rows"]) == stats["closed_rounds"] == 1
+    assert (row["side"], row["quantity"], row["entry_price"], row["exit_price"]) == (
+        "LONG",
+        0.01,
+        50000.0,
+        50100.0,
+    )
+    assert row["symbol"] == "BTCUSDT" and "pnl" in row and "close_reason" in row
+    assert "round_rows" not in wide and "round_rows_truncated" not in wide
+    assert set(scoped) - {"round_rows"} == set(wide)
