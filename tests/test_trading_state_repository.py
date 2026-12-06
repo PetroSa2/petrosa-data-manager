@@ -52,7 +52,7 @@ class Collection:
         return Cursor(self.rows)
 
     async def update_one(self, query, update, upsert=False):
-        return SimpleNamespace(modified_count=1, upserted_id=None)
+        return SimpleNamespace(modified_count=1, matched_count=1, upserted_id=None)
 
 
 class Mongo:

@@ -779,6 +779,7 @@ class TestEnsureIndexes:
     ):
         coll = MagicMock()
         coll.create_indexes = AsyncMock()
+        coll.aggregate.return_value.to_list = AsyncMock(return_value=[])  # #984
         adapter.db.__getitem__ = MagicMock(return_value=coll)
 
         await adapter.ensure_indexes(collection)

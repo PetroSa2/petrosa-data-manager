@@ -802,6 +802,45 @@ class MongoDBAdapter(BaseAdapter):
         except PyMongoError as e:
             raise DatabaseError(f"Failed to count records in {collection}: {e}") from e
 
+    @staticmethod
+    async def _merge_duplicate_daily_pnl(coll: Any) -> int:
+        """Keep one row per date so the unique `date_1` index can be built (petrosa-data-manager#984).
+
+        The row with the highest copy version (then newest updated_at, then _id) is the latest write and
+        stays. Each other row is copied to `daily_pnl_duplicates_backup` before it is deleted, and a
+        differing daily_pnl value is logged as a warning with both values. Returns rows removed.
+        """
+        backup = coll.database["daily_pnl_duplicates_backup"]
+        removed = 0
+        groups = await coll.aggregate(
+            [
+                {"$group": {"_id": "$date", "n": {"$sum": 1}}},
+                {"$match": {"n": {"$gt": 1}}},
+            ]
+        ).to_list(length=None)
+        for group in groups:
+            rows = await coll.find({"date": group["_id"]}).to_list(length=None)
+            rows.sort(
+                key=lambda r: (
+                    r.get("_mysql_copy_version") or 0,
+                    str(r.get("updated_at") or ""),
+                    str(r["_id"]),
+                )
+            )
+            keep, extras = rows[-1], rows[:-1]
+            for extra in extras:
+                if extra.get("daily_pnl") != keep.get("daily_pnl"):
+                    logger.warning(
+                        "daily_pnl_duplicate_value_mismatch date=%s kept=%s removed=%s",
+                        group["_id"],
+                        keep.get("daily_pnl"),
+                        extra.get("daily_pnl"),
+                    )
+                await backup.replace_one({"_id": extra["_id"]}, extra, upsert=True)
+                await coll.delete_one({"_id": extra["_id"]})
+                removed += 1
+        return removed
+
     async def ensure_indexes(
         self, collection: str, *, database: Any | None = None
     ) -> None:
@@ -883,6 +922,7 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("_updated_at", ASCENDING)], name="updated_at_asc"),
                 ]
             elif collection == "daily_pnl":
+                await self._merge_duplicate_daily_pnl(coll)
                 indexes = [
                     IndexModel([("date", ASCENDING)], unique=True),
                     IndexModel(
