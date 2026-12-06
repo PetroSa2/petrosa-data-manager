@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import text
@@ -20,6 +22,7 @@ from data_manager.services.ledger_tolerance import (
     fallback_limits,
 )
 
+logger = logging.getLogger(__name__)
 _exchange_info = ExchangeInfoCache()
 
 
@@ -43,7 +46,8 @@ CLOSED_POSITION_STATUSES = ("closed", "closed_externally", "reconciled_to_exchan
 EXTERNAL_CLOSE_POSITION_STATUSES = ("closed_externally", "reconciled_to_exchange")
 # Bound the live overlay read and leave one sentinel row to detect truncation.
 LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT = 100_000
-LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 400
+# 400 meant one round trip per 400 ids on the primary client that also carries the position writes (#968).
+LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 5000
 #: Open row quantity and exchange quantity are tied within this difference.
 QUANTITY_TOLERANCE = Decimal("0.000000001")
 
@@ -782,6 +786,8 @@ class LedgerRepository(BaseRepository):
             raise RuntimeError("MongoDB is not available")
         ids: set[str] = set()
         read_limit = LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
+        started = monotonic()
+        row_counts: dict[str, int] = {}
         for collection in ("positions", "strategy_positions"):
             # One flat equality per status (a prefix of the (status, entry_order_id) index, so the read is covered
             # by the index), not a $in: a $in over an unindexed field scanned the whole collection (#955).
@@ -797,6 +803,7 @@ class LedgerRepository(BaseRepository):
                     .to_list(length=read_limit - collected)
                 )
                 collected += len(rows)
+                row_counts[f"{collection}.{status}"] = len(rows)
                 if collected > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
                     raise RuntimeError(
                         f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"
@@ -805,6 +812,13 @@ class LedgerRepository(BaseRepository):
                     entry_order_id = row.get("entry_order_id")
                     if entry_order_id is not None:
                         ids.add(str(entry_order_id))
+        # WARNING because production runs at that level: this is the only record of the read's real size and time.
+        logger.warning(
+            "live closed entry order ids read: %d ids in %.2fs (rows %s)",
+            len(ids),
+            monotonic() - started,
+            row_counts,
+        )
         return ids
 
     def closed_entry_order_ids(self) -> set[str]:

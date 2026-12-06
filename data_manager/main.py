@@ -91,6 +91,16 @@ def _resolve_auditor_nats_client(consumer) -> Any:
     return None
 
 
+def _warm_analytics_imports() -> None:
+    """Import pandas and numpy before the first request (#968).
+
+    Their cold import took 3.8 to 9.4 s on the first rounds refresh and held the event loop. Run in a worker thread at
+    startup, so no request pays for it.
+    """
+    import numpy  # noqa: F401
+    import pandas  # noqa: F401
+
+
 class DataManagerApp:
     """Main application coordinator."""
 
@@ -452,6 +462,7 @@ class DataManagerApp:
         )
 
         self._start_loop_lag_monitor()
+        await asyncio.to_thread(_warm_analytics_imports)
         self._summary_task = asyncio.create_task(summary_loop(self._shutdown_event))
 
         # Start Prometheus metrics server
