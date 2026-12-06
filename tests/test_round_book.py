@@ -2276,3 +2276,114 @@ async def test_live_closed_entry_order_ids_limit_counts_rows_across_statuses(
         await repo.live_closed_entry_order_ids()
     # The second read asks for no more than what is left of the cap, plus the sentinel row.
     assert positions.cursors[1].limit_value == 2
+
+
+def test_round_rows_carry_the_known_values_of_a_hedge_mode_round():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0, position_side="LONG"),
+        _fill("s1", "buy", 3.0, 104.0, 10, position_side="LONG"),  # add-on
+        _fill("s1", "sell", 4.0, 110.0, 90, position_side="LONG", close_reason="tp"),
+        _fill("s2", "buy", 1.0, 1.0, 5),
+    ]
+
+    report = _report(rows, round_rows_for="s1")
+
+    assert report["round_rows"] == [
+        {
+            "entry_time": (T0).isoformat(),
+            "exit_time": (T0 + timedelta(minutes=90)).isoformat(),
+            "symbol": "ETHUSDT",
+            "side": "LONG",
+            "quantity": 4.0,
+            "entry_price": 103.0,  # (1x100 + 3x104) / 4
+            "exit_price": 110.0,
+            "close_reason": "tp",
+            "pnl": 28.0,  # (110-100) + 3 x (110-104)
+        }
+    ]
+    assert "round_rows_truncated" not in report
+
+
+def test_round_rows_of_netted_fills_infer_the_side_and_a_flip_starts_a_short():
+    rows = [
+        _fill("s1", "sell", 2.0, 50.0, 0),
+        _fill("s1", "buy", 3.0, 40.0, 10),  # closes the short, flips to a long of 1
+        _fill("s1", "sell", 1.0, 45.0, 20),
+    ]
+
+    short, long = sorted(
+        _report(rows, round_rows_for="s1")["round_rows"], key=lambda r: r["entry_time"]
+    )
+
+    assert (short["side"], short["quantity"], short["entry_price"]) == (
+        "SHORT",
+        2.0,
+        50.0,
+    )
+    assert (short["exit_price"], short["pnl"], short["close_reason"]) == (
+        40.0,
+        20.0,
+        None,
+    )
+    assert (long["side"], long["quantity"], long["entry_price"]) == ("LONG", 1.0, 40.0)
+    assert (long["exit_price"], long["pnl"]) == (45.0, 5.0)
+
+
+def test_round_rows_are_newest_exit_first_and_capped(monkeypatch):
+    monkeypatch.setattr("data_manager.services.round_book.ROUND_ROWS_CAP", 2)
+    rows = []
+    for index in range(3):
+        rows.append(_fill("s1", "buy", 1.0, 100.0, index * 10, position_side="LONG"))
+        rows.append(
+            _fill("s1", "sell", 1.0, 101.0, index * 10 + 5, position_side="LONG")
+        )
+
+    report = _report(rows, round_rows_for="s1")
+
+    assert [r["exit_time"] for r in report["round_rows"]] == [
+        (T0 + timedelta(minutes=25)).isoformat(),
+        (T0 + timedelta(minutes=15)).isoformat(),
+    ]
+    assert report["round_rows_truncated"] is True
+    assert report["strategies"]["s1"]["closed_rounds"] == 3
+
+
+def test_a_report_without_a_strategy_keeps_its_keys():
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0), _fill("s1", "sell", 1.0, 101.0, 5)]
+
+    plain = _report(rows)
+    asked = _report(rows, round_rows_for="s1")
+
+    assert "round_rows" not in plain and "round_rows_truncated" not in plain
+    assert set(asked) - set(plain) == {"round_rows"}
+    assert {k: v for k, v in asked.items() if k != "round_rows"} == plain
+    assert _report(rows, round_rows_for="nobody")["round_rows"] == []
+
+
+def test_round_rows_exactly_at_the_cap_are_not_truncated(monkeypatch):
+    monkeypatch.setattr("data_manager.services.round_book.ROUND_ROWS_CAP", 1)
+    rows = [_fill("s1", "buy", 1.0, 100.0, 0), _fill("s1", "sell", 1.0, 101.0, 5)]
+
+    report = _report(rows, round_rows_for="s1")
+
+    assert len(report["round_rows"]) == 1
+    assert "round_rows_truncated" not in report
+
+
+def test_a_long_flipped_to_a_short_and_a_synthetic_exit_are_named():
+    rows = [
+        _fill("s1", "buy", 1.0, 100.0, 0),
+        _fill("s1", "sell", 2.0, 101.0, 10),  # closes the long, opens a short of 1
+        _fill("s1", "buy", 1.0, 99.0, 20, synthetic=True),
+    ]
+
+    first, second = sorted(
+        _report(rows, round_rows_for="s1")["round_rows"], key=lambda r: r["entry_time"]
+    )
+
+    assert (first["side"], first["close_reason"]) == ("LONG", None)
+    assert (second["side"], second["close_reason"], second["pnl"]) == (
+        "SHORT",
+        "synthetic_exit",
+        2.0,
+    )
