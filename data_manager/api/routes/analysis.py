@@ -2232,11 +2232,26 @@ async def compute_closed_rounds(
         if overlay_possible:
             overlay_started = monotonic()
             live_started = monotonic()
+            read_seconds: dict[str, float] = {}
+            failed_reads: list[str] = []
+
+            async def _timed(name, read):
+                started = monotonic()
+                try:
+                    return await read
+                except BaseException:
+                    failed_reads.append(name)
+                    raise
+                finally:
+                    read_seconds[name] = monotonic() - started
+
             live_read = repo.live_closed_entry_order_ids()
             if not asyncio.iscoroutine(live_read):
                 live_task = None
             else:
-                live_task = asyncio.create_task(live_read)
+                live_task = asyncio.create_task(
+                    _timed("live_closed_entry_order_ids", live_read)
+                )
                 live_task.add_done_callback(
                     partial(_remember_live_closed, started=live_started)
                 )
@@ -2244,8 +2259,14 @@ async def compute_closed_rounds(
             historic_closed_entry_orders: set[str] = set()
             try:
                 exchange, historic_closed_entry_orders = await asyncio.gather(
-                    _run_heavy(repo.round_overlay_snapshot),
-                    _run_heavy(repo.closed_entry_order_ids),
+                    _timed(
+                        "round_overlay_snapshot",
+                        _run_heavy(repo.round_overlay_snapshot),
+                    ),
+                    _timed(
+                        "closed_entry_order_ids",
+                        _run_heavy(repo.closed_entry_order_ids),
+                    ),
                 )
                 historic_read = True
                 if live_task is None:
@@ -2253,18 +2274,33 @@ async def compute_closed_rounds(
                 else:
                     # One budget from the start of the live read, which runs beside the historic reads.
                     # shield: a timeout leaves the read running so it still refreshes the last-good copy.
-                    live_closed_entry_orders = await asyncio.wait_for(
-                        asyncio.shield(live_task),
-                        timeout=max(
-                            0.0,
-                            _LIVE_CLOSED_IDS_TIMEOUT_SECONDS
-                            - (monotonic() - live_started),
-                        ),
-                    )
+                    try:
+                        live_closed_entry_orders = await asyncio.wait_for(
+                            asyncio.shield(live_task),
+                            timeout=max(
+                                0.0,
+                                _LIVE_CLOSED_IDS_TIMEOUT_SECONDS
+                                - (monotonic() - live_started),
+                            ),
+                        )
+                    except TimeoutError:
+                        failed_reads.append("live_closed_entry_order_ids")
+                        raise
                 closed_entry_orders = (
                     historic_closed_entry_orders | live_closed_entry_orders
                 )
             except Exception as exc:
+                read_timings = " ".join(
+                    f"{name}={read_seconds[name]:.2f}s"
+                    if name in read_seconds
+                    else f"{name}=unfinished>{monotonic() - live_started:.2f}s"
+                    for name in (
+                        "round_overlay_snapshot",
+                        "closed_entry_order_ids",
+                        "live_closed_entry_order_ids",
+                    )
+                )
+                failed_read = ",".join(dict.fromkeys(failed_reads)) or "unknown"
                 last_good = _live_closed_last_good
                 if (
                     historic_read
@@ -2272,17 +2308,22 @@ async def compute_closed_rounds(
                     and monotonic() - last_good[0] <= _LIVE_CLOSED_IDS_MAX_AGE_SECONDS
                 ):
                     logger.warning(
-                        "rounds: live closed ids refresh failed (%s: %s), serving the last good copy",
+                        "rounds: live closed ids refresh failed (%s: %s), serving the last good copy; "
+                        "failed read=%s; %s",
                         type(exc).__name__,
                         exc,
+                        failed_read,
+                        read_timings,
                     )
                     closed_entry_orders = historic_closed_entry_orders | last_good[1]
                     overlay_last_good_age = monotonic() - last_good[0]
                 else:
                     logger.warning(
-                        "rounds: orphan overlay inputs unavailable: %s: %s",
+                        "rounds: orphan overlay inputs unavailable: %s: %s; failed read=%s; %s",
                         type(exc).__name__,
                         exc,
+                        failed_read,
+                        read_timings,
                     )
                     # Without the live closures a lot closed only in the live store would look orphaned against a flat
                     # exchange, so no overlay input is kept: build_report skips the overlay (a 200, not a 500).
