@@ -15,6 +15,7 @@ disrupting the other three subscribers.
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -40,7 +41,9 @@ except ImportError:
 
 
 import constants
+from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.models.pnl_event import PnlEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -97,6 +100,7 @@ class PnlConsumer:
         )
         self._processing_tasks: list[asyncio.Task] = []
         self._owns_nats_client = nats_client is None
+        self._mysql_persist_tasks: set[asyncio.Task[Any]] = set()
 
     async def start(self) -> bool:
         try:
@@ -142,6 +146,13 @@ class PnlConsumer:
                 task.cancel()
             await asyncio.gather(*self._processing_tasks, return_exceptions=True)
 
+        if self._mysql_persist_tasks:
+            tasks = tuple(self._mysql_persist_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._mysql_persist_tasks.clear()
+
         if self.subscription:
             try:
                 await self.subscription.unsubscribe()
@@ -163,8 +174,10 @@ class PnlConsumer:
             logger.warning(f"Failed to ensure indexes for {PNL_EVENTS_COLLECTION}: {e}")
 
     async def _on_message(self, msg: Any) -> None:
+        subject = getattr(msg, "subject", self.subject)
+        receipt = record_received(msg, subject)
         try:
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
             logger.warning("Pnl queue full; dropping message")
             pnl_messages_failed.add(1, {**_METRIC_ATTRS, "error_type": "queue_full"})
@@ -174,11 +187,12 @@ class PnlConsumer:
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    async with asyncio.timeout(1.0):
+                        msg, receipt = await self._message_queue.get()
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(f"Error in pnl worker {worker_id}: {e}", exc_info=True)
                     pnl_messages_failed.add(
@@ -188,13 +202,15 @@ class PnlConsumer:
             pass
         logger.info(f"Pnl worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
-        # Use time.monotonic() instead of time.monotonic() — the
-        # latter is deprecated in modern asyncio and silently fragile under
-        # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
+        try:
+            await self._handle_message(msg, subject, start_time)
+        finally:
+            record_latency(start_time, subject)
 
+    async def _handle_message(self, msg: Any, subject: str, start_time: float) -> None:
         try:
             data = json.loads(msg.data.decode())
         except (json.JSONDecodeError, AttributeError) as e:
@@ -258,7 +274,7 @@ class PnlConsumer:
                 logger.warning("pnl_event_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
 
-            pnl_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
+        pnl_processing_time.record(time.perf_counter() - start_time, _METRIC_ATTRS)
 
     async def _persist(self, event: PnlEvent) -> bool:
         adapter = (
@@ -268,6 +284,7 @@ class PnlConsumer:
         )
         if adapter is None or getattr(adapter, "db", None) is None:
             return False
+
         try:
             doc = event.model_dump(exclude_none=True)
             # `_id` composes decision_id + pnl_kind + timestamp microseconds so
@@ -282,6 +299,7 @@ class PnlConsumer:
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
             try:
                 await adapter.db[PNL_EVENTS_COLLECTION].insert_one(doc)
+                self._schedule_mysql_persist(event)
                 return True
             except DuplicateKeyError:
                 logger.debug(
@@ -291,9 +309,38 @@ class PnlConsumer:
                         "pnl_kind": event.pnl_kind,
                     },
                 )
+                self._schedule_mysql_persist(event)
                 return True
         except Exception as e:
             logger.error(
                 f"Failed to persist pnl event {event.decision_id}:{event.pnl_kind}: {e}"
             )
             return False
+
+    def _schedule_mysql_persist(self, event: PnlEvent) -> None:
+        if (
+            os.environ.get("PETROSA_PNL_EVENTS_MYSQL_PERSIST_ENABLED", "true").lower()
+            == "true"
+        ):
+            task = asyncio.create_task(self._dual_write_mysql(event))
+            self._mysql_persist_tasks.add(task)
+            task.add_done_callback(self._mysql_persist_tasks.discard)
+
+    async def _dual_write_mysql(self, event: PnlEvent) -> None:
+        mysql_adapter = (
+            getattr(self.db_manager, "mysql_adapter", None) if self.db_manager else None
+        )
+        if mysql_adapter is None:
+            return
+        try:
+            await asyncio.to_thread(mysql_adapter.write, [event], PNL_EVENTS_COLLECTION)
+        except Exception:
+            metrics.MYSQL_PERSIST_FAILURES.labels(
+                collection=PNL_EVENTS_COLLECTION
+            ).inc()
+            logger.error(
+                "MySQL pnl_events dual-write failed for %s:%s",
+                event.decision_id,
+                event.pnl_kind,
+                exc_info=True,
+            )

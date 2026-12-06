@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 try:
     from datetime import UTC
@@ -21,9 +21,15 @@ except ImportError:
     UTC = timezone.utc  # noqa: UP017
 from typing import Any
 
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
 import constants
 
 logger = logging.getLogger(__name__)
+
+# Fixed _id of the single leader document: always unique, so one claimer wins.
+_LEADER_DOC_ID = "leader"
 
 
 class LeaderElectionManager:
@@ -37,6 +43,7 @@ class LeaderElectionManager:
         self.is_leader = False
         self.leader_pod_id: str | None = None
         self.heartbeat_task: asyncio.Task[None] | None = None
+        self.follower_task: asyncio.Task[None] | None = None
         self.mongodb_client: Any = None
         self.mongodb_db: Any = None
         self._running = False
@@ -70,28 +77,32 @@ class LeaderElectionManager:
             raise
 
     async def _ensure_indexes(self) -> None:
-        """Ensure required indexes exist on leader election collection."""
-        try:
-            if self.mongodb_db is None:
-                return
+        """Ensure required indexes exist on leader election collection.
 
-            leader_collection = self.mongodb_db.leader_election
+        Each index is ensured independently, so one failure (for example an
+        existing index with the same name and different options) does not skip
+        the others. `status` is non-unique: every write targets the single
+        document {"status": "leader"}, and the live collection and
+        scripts/setup_leader_election.py already use a non-unique `status_1`.
+        """
+        if self.mongodb_db is None:
+            return
 
-            # Index on status for quick leader lookup
-            await leader_collection.create_index("status")
-
-            # Index on pod_id for pod-specific queries
-            await leader_collection.create_index("pod_id")
-
-            # TTL index on last_heartbeat for automatic cleanup of stale entries
-            await leader_collection.create_index(
-                "last_heartbeat", expireAfterSeconds=self.election_timeout * 2
-            )
-
-            logger.debug("Leader election indexes ensured")
-
-        except Exception as e:
-            logger.warning(f"Failed to create leader election indexes: {e}")
+        leader_collection = self.mongodb_db.leader_election
+        specs = [
+            ("status_1", ("status",), {}),
+            ("pod_id_1", ("pod_id",), {}),
+            (
+                "last_heartbeat_1",
+                ("last_heartbeat",),
+                {"expireAfterSeconds": self.election_timeout * 2},
+            ),
+        ]
+        for name, args, kwargs in specs:
+            try:
+                await leader_collection.create_index(*args, **kwargs)
+            except Exception as e:
+                logger.error(f"Failed to create leader election index {name}: {e}")
 
     async def start(self) -> bool:
         """
@@ -118,6 +129,7 @@ class LeaderElectionManager:
                 logger.info(
                     f"Pod {self.pod_id} is a FOLLOWER. Leader: {self.leader_pod_id}"
                 )
+                self.follower_task = asyncio.create_task(self._wait_for_leadership())
 
             return True
 
@@ -137,11 +149,41 @@ class LeaderElectionManager:
             except asyncio.CancelledError:
                 pass
 
+        if self.follower_task:
+            self.follower_task.cancel()
+            try:
+                await self.follower_task
+            except asyncio.CancelledError:
+                pass
+
         # Release leadership if we are the leader
         if self.is_leader:
             await self._release_leadership()
 
         logger.info("Leader election stopped")
+
+    async def _wait_for_leadership(self) -> None:
+        """Retry leader election until this pod wins or is stopped."""
+        try:
+            while self._running and not self.is_leader:
+                await asyncio.sleep(self.heartbeat_interval)
+                if not self._running:
+                    break
+
+                if await self._try_become_leader():
+                    logger.info(f"Pod {self.pod_id} elected as LEADER after retry")
+                    if self._running and self.heartbeat_task is None:
+                        self.heartbeat_task = asyncio.create_task(
+                            self._maintain_leadership()
+                        )
+                    break
+        except asyncio.CancelledError:
+            logger.info("Follower election task cancelled")
+        except Exception as e:
+            logger.error(f"Error retrying leader election: {e}", exc_info=True)
+        finally:
+            if asyncio.current_task() is self.follower_task:
+                self.follower_task = None
 
     async def _try_become_leader(self) -> bool:
         """
@@ -156,71 +198,83 @@ class LeaderElectionManager:
         try:
             leader_election = self.mongodb_db.leader_election
 
-            # Check if there's already a leader
-            current_leader = await leader_election.find_one({"status": "leader"})
+            await self._migrate_legacy_leader(leader_election)
 
-            if current_leader:
-                current_leader_pod = current_leader["pod_id"]
-                last_heartbeat = current_leader["last_heartbeat"]
-                if last_heartbeat is not None and last_heartbeat.tzinfo is None:
-                    last_heartbeat = last_heartbeat.replace(tzinfo=UTC)
-
-                # Check if current leader is stale (no heartbeat for timeout period)
-                if (
-                    last_heartbeat
-                    and (datetime.now(UTC) - last_heartbeat).total_seconds()
-                    < self.election_timeout
-                ):
-                    # Current leader is still active
-                    self.is_leader = False
-                    self.leader_pod_id = current_leader_pod
-                    logger.debug(
-                        f"Pod {self.pod_id} is a follower. "
-                        f"Active leader: {current_leader_pod}"
-                    )
-                    return False
-
-                logger.info(
-                    f"Current leader {current_leader_pod} is stale. "
-                    f"Attempting to take leadership..."
+            now = datetime.now(UTC)
+            stale_cutoff = now - timedelta(seconds=self.election_timeout)
+            # One atomic step. The filter matches the fixed leader document only
+            # when it is ours, stale or has no heartbeat. When it is live and held
+            # by another pod nothing matches, the upsert tries to insert the same
+            # _id and fails with DuplicateKeyError. `_id` is always unique, so
+            # at most one claimer wins, on an empty collection and on a stale
+            # takeover alike.
+            try:
+                leader_doc = await leader_election.find_one_and_update(
+                    {
+                        "_id": _LEADER_DOC_ID,
+                        "$or": [
+                            {"pod_id": self.pod_id},
+                            {"last_heartbeat": {"$lt": stale_cutoff}},
+                            {"last_heartbeat": None},
+                        ],
+                    },
+                    {
+                        "$set": {
+                            "status": "leader",
+                            "pod_id": self.pod_id,
+                            "elected_at": now,
+                            "last_heartbeat": now,
+                            "updated_at": now,
+                        }
+                    },
+                    upsert=True,
+                    return_document=ReturnDocument.AFTER,
                 )
-
-            # Try to become leader using upsert
-            _ = await leader_election.update_one(
-                {"status": "leader"},
-                {
-                    "$set": {
-                        "pod_id": self.pod_id,
-                        "elected_at": datetime.now(UTC),
-                        "last_heartbeat": datetime.now(UTC),
-                        "updated_at": datetime.now(UTC),
-                    }
-                },
-                upsert=True,
-            )
-
-            # Verify we became the leader by reading back
-            await asyncio.sleep(0.1)  # Small delay for consistency
-            leader_doc = await leader_election.find_one({"status": "leader"})
+            except DuplicateKeyError:
+                leader_doc = None
 
             if leader_doc and leader_doc["pod_id"] == self.pod_id:
                 self.is_leader = True
                 self.leader_pod_id = self.pod_id
                 logger.info(f"Pod {self.pod_id} successfully elected as leader")
                 return True
-            else:
-                self.is_leader = False
-                self.leader_pod_id = leader_doc["pod_id"] if leader_doc else None
-                logger.info(
-                    f"Pod {self.pod_id} lost leader election. "
-                    f"Leader: {self.leader_pod_id}"
-                )
-                return False
+
+            current = await leader_election.find_one({"_id": _LEADER_DOC_ID})
+            self.is_leader = False
+            self.leader_pod_id = current["pod_id"] if current else None
+            logger.info(
+                f"Pod {self.pod_id} is a follower. Leader: {self.leader_pod_id}"
+            )
+            return False
 
         except Exception as e:
             logger.error(f"Error in leader election: {e}", exc_info=True)
             self.is_leader = False
             return False
+
+    async def _migrate_legacy_leader(self, leader_election: Any) -> None:
+        """Move a legacy leader document (ObjectId _id) to the fixed _id.
+
+        Copy first, delete second, and keep status "leader" on the copy, so an
+        old pod that still filters on status keeps using the one live document
+        during a rolling deploy. Idempotent: both pods may run it at once. It runs
+        at every claim because a TTL expiry lets an old pod upsert a new legacy
+        document. If the fixed document already exists, the legacy one is a
+        duplicate from an old pod and is removed.
+
+        shortcut: remove this after the rollout that ships it, once no old pod runs.
+        """
+        legacy = await leader_election.find_one(
+            {"status": "leader", "_id": {"$ne": _LEADER_DOC_ID}}
+        )
+        if not legacy:
+            return
+        try:
+            await leader_election.insert_one({**legacy, "_id": _LEADER_DOC_ID})
+        except DuplicateKeyError:
+            pass
+        await leader_election.delete_one({"_id": legacy["_id"]})
+        logger.info("Migrated legacy leader document to _id 'leader'")
 
     async def _maintain_leadership(self) -> None:
         """Maintain leadership by sending periodic heartbeats."""
@@ -244,6 +298,10 @@ class LeaderElectionManager:
                             f"Lost leadership! Pod {self.pod_id} is no longer leader"
                         )
                         self.is_leader = False
+                        if self._running and self.follower_task is None:
+                            self.follower_task = asyncio.create_task(
+                                self._wait_for_leadership()
+                            )
                         break
 
             except asyncio.CancelledError:
@@ -254,6 +312,8 @@ class LeaderElectionManager:
                 await asyncio.sleep(5)  # Backoff on error
 
         logger.info("Leadership heartbeat stopped")
+        if asyncio.current_task() is self.heartbeat_task:
+            self.heartbeat_task = None
 
     async def _send_heartbeat(self) -> bool:
         """
@@ -268,7 +328,7 @@ class LeaderElectionManager:
         try:
             leader_election = self.mongodb_db.leader_election
             result = await leader_election.update_one(
-                {"status": "leader", "pod_id": self.pod_id},
+                {"_id": _LEADER_DOC_ID, "pod_id": self.pod_id},
                 {
                     "$set": {
                         "last_heartbeat": datetime.now(UTC),
@@ -302,9 +362,9 @@ class LeaderElectionManager:
 
         try:
             leader_election = self.mongodb_db.leader_election
-            leader_doc = await leader_election.find_one({"status": "leader"})
+            leader_doc = await leader_election.find_one({"_id": _LEADER_DOC_ID})
 
-            return leader_doc and leader_doc["pod_id"] == self.pod_id
+            return bool(leader_doc and leader_doc["pod_id"] == self.pod_id)
 
         except Exception as e:
             logger.error(f"Error verifying leadership: {e}")
@@ -318,7 +378,7 @@ class LeaderElectionManager:
         try:
             leader_election = self.mongodb_db.leader_election
             result = await leader_election.delete_one(
-                {"status": "leader", "pod_id": self.pod_id}
+                {"_id": _LEADER_DOC_ID, "pod_id": self.pod_id}
             )
 
             if result.deleted_count > 0:
@@ -330,6 +390,7 @@ class LeaderElectionManager:
 
         except Exception as e:
             logger.error(f"Error releasing leadership: {e}")
+            self.is_leader = False
 
     def get_status(self) -> dict:
         """

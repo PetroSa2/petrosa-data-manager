@@ -3,16 +3,25 @@ Gap detection for time series data.
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge
 
 import constants
 from data_manager.db.database_manager import DatabaseManager
 from data_manager.db.repositories import AuditRepository, CandleRepository
 from data_manager.models.events import BackfillRequest
 from data_manager.models.health import GapInfo
-from data_manager.utils.time_utils import parse_timeframe_to_seconds
+from data_manager.services.backfill_queue import (
+    BackfillRequestQueue,
+    empty_backfill_suppressed,
+    gaps_queued_total,
+)
+from data_manager.utils.time_utils import (
+    as_aware_utc,
+    last_closed_candle_open,
+    parse_timeframe_to_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +33,9 @@ auto_backfill_triggered_counter = Counter(
 )
 
 
+# Metric: gaps queued when orchestrator unavailable
+
+
 class GapDetector:
     """
     Detects gaps in time series data.
@@ -31,13 +43,20 @@ class GapDetector:
     Uses MongoDB queries to find missing data ranges.
     """
 
-    def __init__(self, db_manager: DatabaseManager, backfill_orchestrator=None):
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        backfill_orchestrator=None,
+        backfill_queue: BackfillRequestQueue | None = None,
+    ):
         """
         Initialize gap detector.
 
         Args:
             db_manager: Database manager instance
             backfill_orchestrator: Optional backfill orchestrator for auto-backfill
+            backfill_queue: Optional in-memory queue for when orchestrator is
+                unavailable (petrosa-data-manager#320).
         """
         self.db_manager = db_manager
         self.candle_repo = CandleRepository(
@@ -47,6 +66,7 @@ class GapDetector:
             db_manager.mysql_adapter, db_manager.mongodb_adapter
         )
         self.backfill_orchestrator = backfill_orchestrator
+        self.backfill_queue = backfill_queue
 
     async def detect_gaps(
         self,
@@ -68,6 +88,17 @@ class GapDetector:
             List of GapInfo objects
         """
         try:
+            # petrosa-data-manager#312: normalize caller-supplied bounds too
+            # -- callers occasionally pass naive datetimes, and mixing those
+            # with the aware timestamps read back from Mongo below raises
+            # "can't compare offset-naive and offset-aware datetimes".
+            start = as_aware_utc(start)
+            end = as_aware_utc(end)
+            end = min(end, last_closed_candle_open(datetime.now(UTC), timeframe))
+
+            if end <= start:
+                return []
+
             logger.debug(
                 f"Detecting gaps for {symbol} {timeframe} from {start} to {end}"
             )
@@ -89,15 +120,10 @@ class GapDetector:
                 await self._log_gap(symbol, timeframe, gap)
                 return [gap]
 
-            # Parse timestamps
-            timestamps = [
-                (
-                    candle["timestamp"]
-                    if isinstance(candle["timestamp"], datetime)
-                    else datetime.fromisoformat(str(candle["timestamp"]))
-                )
-                for candle in candles
-            ]
+            # Parse timestamps. petrosa-data-manager#312: Mongo returns naive
+            # datetimes for BSON dates -- normalize every timestamp to aware
+            # UTC before any comparison/arithmetic against `start`/`end`.
+            timestamps = [as_aware_utc(candle["timestamp"]) for candle in candles]
             timestamps.sort()
 
             # Calculate expected interval
@@ -198,6 +224,9 @@ class GapDetector:
         """
         Trigger automatic backfill for detected gap.
 
+        Attempts the orchestrator first; if unavailable or the call fails,
+        queues the request for later delivery (petrosa-data-manager#320).
+
         Args:
             symbol: Trading pair symbol
             timeframe: Timeframe
@@ -205,19 +234,15 @@ class GapDetector:
             severity: Gap severity level
         """
         try:
-            # Check if gap exceeds minimum threshold
             if gap.duration_seconds < constants.MIN_AUTO_BACKFILL_GAP:
                 logger.debug(
-                    f"Gap too small for auto-backfill: {gap.duration_seconds}s "
-                    f"(threshold: {constants.MIN_AUTO_BACKFILL_GAP}s)"
+                    "Skipping undersized backfill for %s %s: %ss",
+                    symbol,
+                    timeframe,
+                    gap.duration_seconds,
                 )
                 return
-
-            # Check if backfill orchestrator is available
-            if not self.backfill_orchestrator:
-                logger.warning(
-                    "Auto-backfill enabled but no backfill orchestrator available"
-                )
+            if gap.end_time <= gap.start_time:
                 return
 
             # Create backfill request
@@ -228,7 +253,18 @@ class GapDetector:
                 start_time=gap.start_time,
                 end_time=gap.end_time,
                 priority=1 if severity == "high" else 5,
+                source="gap_detector",
             )
+
+            if empty_backfill_suppressed(request):
+                logger.debug(
+                    "Skipping backfill in empty-result cooldown for %s %s: %s to %s",
+                    symbol,
+                    timeframe,
+                    gap.start_time,
+                    gap.end_time,
+                )
+                return
 
             logger.info(
                 f"Auto-triggering backfill for {symbol} {timeframe}: "
@@ -236,18 +272,49 @@ class GapDetector:
                 f"(duration: {gap.duration_seconds}s, severity: {severity})"
             )
 
-            # Create backfill job
-            job = await self.backfill_orchestrator.create_backfill_job(request)
+            # Try orchestrator first
+            if self.backfill_orchestrator:
+                try:
+                    job = await self.backfill_orchestrator.create_backfill_job(request)
+                    logger.info(
+                        f"Backfill job created: {job.job_id} for {symbol} {timeframe}"
+                    )
+                    # Update metrics
+                    auto_backfill_triggered_counter.labels(
+                        symbol=symbol, timeframe=timeframe, reason="gap_detected"
+                    ).inc()
+                    return
+                except Exception as e:
+                    logger.warning(
+                        f"Orchestrator call failed for {symbol} {timeframe}: {e}. "
+                        "Queuing request for later delivery."
+                    )
+            else:
+                logger.debug("Backfill orchestrator not available; queuing request")
 
-            logger.info(f"Backfill job created: {job.job_id} for {symbol} {timeframe}")
-
-            # Update metrics
-            auto_backfill_triggered_counter.labels(
-                symbol=symbol, timeframe=timeframe, reason="gap_detected"
-            ).inc()
+            # Fallback: queue the request
+            if self.backfill_queue:
+                await self.backfill_queue.add(request)
+                gaps_queued_total.labels(symbol=symbol, timeframe=timeframe).inc()
+                logger.info(
+                    f"Queued backfill for {symbol} {timeframe}: "
+                    f"{gap.duration_seconds}s gap "
+                    f"(queue size: {self.backfill_queue.size})"
+                )
+            else:
+                logger.warning(
+                    f"No backfill orchestrator and no queue available — "
+                    f"gap for {symbol} {timeframe} will NOT be filled."
+                )
 
         except Exception as e:
             logger.error(
                 f"Failed to trigger auto-backfill for {symbol} {timeframe}: {e}",
                 exc_info=True,
             )
+
+    async def request_backfill(
+        self, symbol: str, timeframe: str, gap: GapInfo, severity: str
+    ) -> None:
+        """Request a detected gap through the configured backfill path."""
+        await self._trigger_backfill(symbol, timeframe, gap, severity)

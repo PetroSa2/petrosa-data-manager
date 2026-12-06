@@ -12,12 +12,34 @@ except ImportError:
 
     UTC = timezone.utc  # noqa: UP017
 
+from prometheus_client import Counter, Gauge
+from pydantic import ValidationError
+
 from data_manager.db.database_manager import DatabaseManager
 from data_manager.db.repositories import CandleRepository, HealthRepository
 from data_manager.models.health import DataHealthMetrics
-from data_manager.utils.time_utils import calculate_expected_records
+from data_manager.observability.thin_data_evidence import (
+    record_thin_data_consumer_error,
+)
+from data_manager.utils.time_utils import as_aware_utc, calculate_expected_records
 
 logger = logging.getLogger(__name__)
+
+MONGO_CANDLES_COMPLETENESS = Gauge(
+    "data_manager_mongo_candles_completeness_ratio",
+    "Closed MongoDB candles present versus expected within the TTL window",
+    ["symbol", "timeframe"],
+)
+HEALTH_METRICS_VALIDATION_ERRORS = Counter(
+    "data_manager_health_metrics_validation_errors_total",
+    "DataHealthMetrics validation failures during audit calculations",
+    ["symbol", "timeframe"],
+)
+HEALTH_METRICS_VALIDATION_CHECKS = Counter(
+    "data_manager_health_metrics_validation_checks_total",
+    "Successful DataHealthMetrics validation checks during audit calculations",
+    ["symbol", "timeframe"],
+)
 
 
 class HealthScorer:
@@ -77,15 +99,30 @@ class HealthScorer:
             completeness = (
                 (actual_count / expected_count * 100) if expected_count > 0 else 0.0
             )
+            # A duplicate timestamp inflates actual_count above expected_count
+            # (petrosa-data-manager#330), which would otherwise push
+            # completeness above the DataHealthMetrics le=100.0 bound and
+            # raise a ValidationError. The duplicate is still reported via
+            # duplicates_count, so clamping here does not hide it.
+            completeness = min(completeness, 100.0)
+            MONGO_CANDLES_COMPLETENESS.labels(symbol=symbol, timeframe=timeframe).set(
+                completeness / 100.0
+            )
 
             # Get freshness (seconds since last data point)
             latest_candles = await self.candle_repo.get_latest(
                 symbol, timeframe, limit=1
             )
-            if latest_candles:
-                latest_timestamp = latest_candles[0].get("timestamp")
-                if isinstance(latest_timestamp, str):
-                    latest_timestamp = datetime.fromisoformat(latest_timestamp)
+            latest_timestamp = (
+                latest_candles[0].get("timestamp") if latest_candles else None
+            )
+            if latest_timestamp is not None:
+                # petrosa-data-manager#312: Mongo/MySQL may return naive
+                # datetimes (or naive ISO strings) even though the value is
+                # always UTC; normalize before arithmetic against the aware
+                # `end` to avoid "can't subtract offset-naive and
+                # offset-aware datetimes".
+                latest_timestamp = as_aware_utc(latest_timestamp)
                 freshness_seconds = int((end - latest_timestamp).total_seconds())
             else:
                 freshness_seconds = int(timedelta(hours=lookback_hours).total_seconds())
@@ -122,6 +159,10 @@ class HealthScorer:
                 + consistency_score * 0.4  # 40% weight on consistency
                 + freshness_score * 0.2  # 20% weight on freshness
             )
+            # Belt-and-suspenders: guaranteed <= 100 once completeness is
+            # clamped above, but guard explicitly against future weight/input
+            # changes that could push this over the DataHealthMetrics bound.
+            quality_score = min(quality_score, 100.0)
 
             metrics = DataHealthMetrics(
                 completeness=completeness,
@@ -131,6 +172,9 @@ class HealthScorer:
                 consistency_score=consistency_score,
                 quality_score=quality_score,
             )
+            HEALTH_METRICS_VALIDATION_CHECKS.labels(
+                symbol=symbol, timeframe=timeframe
+            ).inc()
 
             # Store health metrics
             dataset_id = f"candles_{symbol}_{timeframe}"
@@ -148,6 +192,31 @@ class HealthScorer:
 
             return metrics
 
+        except ValidationError as e:
+            HEALTH_METRICS_VALIDATION_ERRORS.labels(
+                symbol=symbol, timeframe=timeframe
+            ).inc()
+            record_thin_data_consumer_error(
+                consumer="health_scorer",
+                error_type="validation",
+                symbol=symbol,
+                timeframe=timeframe,
+            )
+            logger.warning(
+                "data_health_metrics_validation_error symbol=%s timeframe=%s: %s",
+                symbol,
+                timeframe,
+                e,
+                exc_info=True,
+            )
+            return DataHealthMetrics(
+                completeness=0.0,
+                freshness_seconds=86400,
+                gaps_count=0,
+                duplicates_count=0,
+                consistency_score=0.0,
+                quality_score=0.0,
+            )
         except Exception as e:
             logger.error(
                 f"Error calculating health for {symbol} {timeframe}: {e}",

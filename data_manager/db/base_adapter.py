@@ -120,6 +120,7 @@ class BaseAdapter(ABC):
         start: datetime | None = None,
         end: datetime | None = None,
         symbol: str | None = None,
+        max_count: int | None = None,
     ) -> int:
         """
         Get count of records matching the criteria.
@@ -180,3 +181,7 @@ class BaseAdapter(ABC):
 
 class DatabaseError(Exception):
     """Custom exception for database operations."""
+
+
+class TemporalValueError(ValueError):
+    """A temporal value cannot be parsed for a database column."""

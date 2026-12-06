@@ -115,7 +115,7 @@ class MarketDataEvent(BaseModel):
             "E", actual_data.get("T", actual_data.get("t", 0))
         )
         if isinstance(timestamp_ms, int) and timestamp_ms > 0:
-            timestamp = datetime.fromtimestamp(timestamp_ms / 1000.0)
+            timestamp = datetime.fromtimestamp(timestamp_ms / 1000.0, tz=UTC)
         else:
             timestamp = datetime.now(UTC)
 
@@ -138,6 +138,10 @@ class BackfillRequest(BaseModel):
     end_time: datetime = Field(..., description="Backfill end time")
     priority: int = Field(
         default=5, ge=1, le=10, description="Priority (1=highest, 10=lowest)"
+    )
+    source: str | None = Field(
+        None,
+        description="Origin of the backfill request (e.g. 'streaming_gap_detector')",
     )
 
     class Config:

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from data_manager.db import database_manager as database_manager_module
 from data_manager.db.database_manager import DatabaseManager
 
 
@@ -35,11 +36,19 @@ class TestInit:
 
 class TestInitialize:
     @pytest.mark.asyncio
-    async def test_initialize_sets_both_adapters(self):
+    async def test_initialize_sets_both_adapters(self, monkeypatch):
+        monkeypatch.setattr(
+            database_manager_module.constants, "MONGODB_DB", "operational_db"
+        )
+        monkeypatch.setattr(
+            database_manager_module.constants,
+            "CANDLE_MONGO_DATABASE",
+            "candle_db",
+        )
         with patch("data_manager.db.database_manager.get_adapter") as get_adp:
             mysql_a = make_adapter()
             mongo_a = make_adapter()
-            get_adp.side_effect = [mysql_a, mongo_a]
+            get_adp.side_effect = [mongo_a, mysql_a]
             dm = DatabaseManager()
             await dm.initialize()
             assert dm._initialized is True
@@ -48,25 +57,97 @@ class TestInitialize:
             assert dm.configuration is not None
             assert dm._stats["mysql"]["connection_count"] == 1
             assert dm._stats["mongodb"]["connection_count"] == 1
+            assert (
+                get_adp.call_args_list[0].kwargs["database_name"]
+                == database_manager_module.constants.MONGODB_DB
+            )
             # Health monitor task should be scheduled.
             assert dm._health_check_task is not None
             await dm.shutdown()
 
     @pytest.mark.asyncio
-    async def test_initialize_propagates_mysql_error(self):
+    async def test_initialize_mysql_failure_keeps_mongo(self):
         with patch("data_manager.db.database_manager.get_adapter") as get_adp:
             mysql_a = MagicMock()
             mysql_a.connect.side_effect = RuntimeError("mysql down")
-            get_adp.return_value = mysql_a
+            mongo_a = make_adapter()
+            get_adp.side_effect = [mongo_a, mysql_a]
             dm = DatabaseManager()
-            with pytest.raises(RuntimeError, match="mysql down") as exc_info:
+            await dm.initialize()
+            assert dm._initialized is True
+            assert dm.mongodb_adapter is mongo_a
+            assert dm.mysql_adapter is None
+            assert dm.mongo_healthy() is True
+            assert dm.mysql_healthy() is False
+            await dm.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_initialize_mongo_failure_raises(self):
+        with patch("data_manager.db.database_manager.get_adapter") as get_adp:
+            mongo_a = make_adapter()
+            mongo_a.connect.side_effect = RuntimeError("mongo down")
+            get_adp.return_value = mongo_a
+            dm = DatabaseManager()
+            with pytest.raises(RuntimeError, match="mongo down"):
                 await dm.initialize()
-            assert "mysql down" in str(exc_info.value)
-            # Shutdown was called on failure → not initialized.
             assert dm._initialized is False
 
 
 class TestShutdown:
+    @pytest.mark.asyncio
+    async def test_shutdown_leaves_zero_open_connections(self):
+        """Real adapter, real engine, real gauge: nothing stays open after shutdown."""
+        from prometheus_client import REGISTRY
+
+        from data_manager.db.engine_factory import (
+            EngineClosingError,
+            build_engine,
+        )
+        from data_manager.db.mysql_adapter import MySQLAdapter
+
+        def open_connections() -> float:
+            return (
+                REGISTRY.get_sample_value(
+                    "data_manager_mysql_connections_open", {"role": "serving"}
+                )
+                or 0.0
+            )
+
+        baseline = open_connections()
+        engine = build_engine("sqlite+pysqlite:///:memory:", "serving")
+        mysql_a = MySQLAdapter("sqlite+pysqlite:///:memory:", role="serving")
+        mysql_a.engine = engine
+        mysql_a._connected = True
+        mysql_a.connect = MagicMock()  # the engine above is already built
+        with engine.connect():
+            pass
+        assert open_connections() == baseline + 1  # one pooled connection is open
+        mongo_a = make_adapter()
+        with patch("data_manager.db.database_manager.get_adapter") as get_adp:
+            get_adp.side_effect = [mongo_a, mysql_a]
+            dm = DatabaseManager()
+            await dm.initialize()
+            await dm.shutdown()
+        assert open_connections() == baseline
+        assert engine.pool.checkedout() == 0
+        assert engine.pool.checkedin() == 0
+        with pytest.raises(EngineClosingError):
+            engine.connect()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_closes_mysql_before_other_components(self):
+        order: list[str] = []
+        mysql_a = make_adapter()
+        mongo_a = make_adapter()
+        mysql_a.disconnect.side_effect = lambda: order.append("mysql")
+        mongo_a.disconnect.side_effect = lambda: order.append("mongo")
+        with patch("data_manager.db.database_manager.get_adapter") as get_adp:
+            get_adp.side_effect = [mongo_a, mysql_a]
+            dm = DatabaseManager()
+            await dm.initialize()
+            await dm.shutdown()
+        assert order[:2] == ["mysql", "mongo"]
+
     @pytest.mark.asyncio
     async def test_shutdown_disconnects_both_adapters(self):
         with patch("data_manager.db.database_manager.get_adapter") as get_adp:
@@ -110,15 +191,16 @@ class TestHealthCheck:
         assert result["mysql"]["connected"] is True
         assert result["mongodb"]["connected"] is True
 
-    def test_is_healthy_requires_both_connected(self):
+    def test_is_healthy_only_requires_mongo_connected(self):
         dm = DatabaseManager()
         # Both connected
         dm.mysql_adapter = make_adapter()
         dm.mongodb_adapter = make_adapter()
         assert dm.is_healthy() is True
-        # MySQL down
+        # MySQL down does not make the operational store unhealthy.
         dm.mysql_adapter.is_connected = MagicMock(return_value=False)
-        assert dm.is_healthy() is False
+        assert dm.is_healthy() is True
+        assert dm.mysql_healthy() is False
 
 
 class TestSyncContextManager:
@@ -198,12 +280,16 @@ class TestReconnectMongodb:
                 const.DB_RECONNECT_MAX_ATTEMPTS = 5
                 const.DB_RECONNECT_BACKOFF_BASE = 1.0
                 const.MONGODB_URL = "mongodb://x"
+                const.MONGODB_DB = "operational_db"
                 with patch("asyncio.sleep", new=AsyncMock()):
                     new_mongo = make_adapter()
                     get_adp.return_value = new_mongo
                     dm = DatabaseManager()
                     await dm._reconnect_mongodb()
                     assert dm.mongodb_adapter is new_mongo
+                    get_adp.assert_called_once_with(
+                        "mongodb", "mongodb://x", database_name="operational_db"
+                    )
                     assert dm._mongodb_reconnect_attempts == 0
 
     @pytest.mark.asyncio

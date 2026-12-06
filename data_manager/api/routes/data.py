@@ -2,8 +2,10 @@
 Data access endpoints for raw market data.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 try:
     from datetime import UTC
@@ -28,11 +30,17 @@ from data_manager.db.repositories.candle_repository import (
     mysql_table_name,
 )
 from data_manager.maintenance.candle_readiness import evaluate_readiness
+from data_manager.observability_metrics import ATLAS_LOAD_CACHE_EVENTS
 from data_manager.utils.time_utils import parse_timeframe_to_seconds
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_READINESS_CACHE_SECONDS = 5.0
+_readiness_cache: dict[tuple[object, ...], tuple[float, dict]] = {}
+_readiness_inflight: dict[tuple[object, ...], asyncio.Task] = {}
+_readiness_lock = asyncio.Lock()
 
 # Fallback lookback when `period` cannot be parsed into an interval.
 DEFAULT_CANDLE_WINDOW_HOURS = 24
@@ -41,6 +49,58 @@ DEFAULT_CANDLE_WINDOW_HOURS = 24
 # partially-closed newest candle) cannot silently shorten the returned window
 # by one candle.
 CANDLE_WINDOW_EDGE_INTERVALS = 2
+
+
+async def _cached_readiness(
+    *, pairs: list[str] | None, timeframes: list[str] | None, min_candles: int | None
+) -> dict:
+    key = (tuple(pairs or ()), tuple(timeframes or ()), min_candles)
+    now = monotonic()
+    cached = _readiness_cache.get(key)
+    if cached and now - cached[0] < _READINESS_CACHE_SECONDS:
+        ATLAS_LOAD_CACHE_EVENTS.add(1, {"route": "candle_readiness", "result": "hit"})
+        return cached[1]
+
+    async with _readiness_lock:
+        now = monotonic()
+        cached = _readiness_cache.get(key)
+        if cached and now - cached[0] < _READINESS_CACHE_SECONDS:
+            ATLAS_LOAD_CACHE_EVENTS.add(
+                1, {"route": "candle_readiness", "result": "hit"}
+            )
+            return cached[1]
+        task = _readiness_inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(
+                evaluate_readiness(
+                    api_module.db_manager.mongodb_adapter,
+                    pairs=pairs,
+                    timeframes=timeframes,
+                    required_count=min_candles,
+                )
+            )
+            _readiness_inflight[key] = task
+            owner = True
+        else:
+            owner = False
+
+    try:
+        report = await task
+    finally:
+        if owner:
+            async with _readiness_lock:
+                _readiness_inflight.pop(key, None)
+    result = report.to_dict()
+    if owner:
+        _readiness_cache[key] = (monotonic(), result)
+        ATLAS_LOAD_CACHE_EVENTS.add(
+            1, {"route": "candle_readiness", "result": "backend"}
+        )
+    else:
+        ATLAS_LOAD_CACHE_EVENTS.add(
+            1, {"route": "candle_readiness", "result": "shared"}
+        )
+    return result
 
 
 def _default_candle_start(
@@ -84,6 +144,15 @@ def _completeness_pct(
     return round(min(100.0, (returned / expected) * 100), 2)
 
 
+def _expected_candle_count(start: datetime, end: datetime, period: str) -> int | None:
+    """Return the bounded count needed to calculate completeness."""
+    try:
+        interval_seconds = parse_timeframe_to_seconds(period)
+    except (ValueError, TypeError):
+        return None
+    return max(0, int((end - start).total_seconds() // interval_seconds))
+
+
 class CandleResponse(BaseModel):
     """Candle data response."""
 
@@ -124,7 +193,14 @@ class FundingResponse(BaseModel):
 @router.get("/candles")
 async def get_candles(
     pair: str = Query(..., description="Trading pair symbol"),
-    period: str = Query(..., description="Candle period (e.g., '1m', '1h')"),
+    period: str = Query(
+        ...,
+        description=(
+            "Candle period. One of: "
+            + ", ".join(constants.SUPPORTED_TIMEFRAMES)
+            + " (the timeframes the klines extractor and gap-filler populate)"
+        ),
+    ),
     start: datetime | None = Query(None, description="Start timestamp"),
     end: datetime | None = Query(None, description="End timestamp"),
     limit: int = Query(
@@ -145,29 +221,56 @@ async def get_candles(
     if not api_module.db_manager or not api_module.db_manager.mongodb_adapter:
         raise HTTPException(status_code=503, detail="Database not available")
 
+    # Reject unsupported periods up front with a 422 rather than letting the
+    # timeframe flow into a collection/table name and failing later as an
+    # opaque 500 — or, for a timeframe whose MySQL table was retired by
+    # migration 011, as "table doesn't exist".
+    normalized_period = period.strip().lower()
+    if normalized_period not in constants.SUPPORTED_TIMEFRAMES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Unsupported period {period!r}. Supported periods: "
+                f"{', '.join(constants.SUPPORTED_TIMEFRAMES)}"
+            ),
+        )
+
     try:
         # Initialize repository
         candle_repo = CandleRepository(
-            api_module.db_manager.mysql_adapter,
-            api_module.db_manager.mongodb_adapter,
+            None, api_module.db_manager.mongodb_adapter, mongodb_only=True
         )
 
         # Set default time range if not provided
         if not end:
             end = datetime.now(UTC)
         if not start:
-            start = _default_candle_start(end, period, limit, offset)
+            start = _default_candle_start(end, normalized_period, limit, offset)
 
-        candles = await candle_repo.get_range(pair, period, start, end)
+        # Push the row cap, pagination offset and sort direction down into
+        # the database query (petrosa-data-manager#331) instead of fetching
+        # the full range, reversing it in Python and slicing the result.
+        # ``ORDER BY`` direction must match ``sort_order`` *before* ``LIMIT``
+        # is applied, or a DB-side cap would silently return the oldest N
+        # candles for `sort_order="desc"` callers instead of the newest N.
+        descending = sort_order.lower() == "desc"
+        paginated_candles = await candle_repo.get_range(
+            pair,
+            normalized_period,
+            start,
+            end,
+            limit=limit,
+            offset=offset,
+            descending=descending,
+        )
 
-        # Apply sorting
-        if sort_order.lower() == "desc":
-            candles = list(reversed(candles))
-
-        total_count = len(candles)
-
-        # Apply pagination
-        paginated_candles = candles[offset : offset + limit]
+        total_count = await candle_repo.count(
+            pair,
+            normalized_period,
+            start,
+            end,
+            max_count=_expected_candle_count(start, end, normalized_period),
+        )
 
         # Format response
         values = [
@@ -192,7 +295,7 @@ async def get_candles(
 
         return {
             "pair": pair,
-            "period": period,
+            "period": normalized_period,
             "data": values,
             "pagination": {
                 "total": total_count,
@@ -224,7 +327,7 @@ async def get_candles(
             },
             "parameters": {
                 "pair": pair,
-                "period": period,
+                "period": normalized_period,
                 "start": start.isoformat() if start else None,
                 "end": end.isoformat() if end else None,
             },
@@ -232,6 +335,105 @@ async def get_candles(
 
     except Exception as e:
         logger.error(f"Error fetching candles: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/candles/historic")
+async def get_historic_candles(
+    pair: str = Query(..., description="Trading pair symbol"),
+    period: str = Query(..., description="Candle period"),
+    start: datetime = Query(..., description="Start timestamp"),
+    end: datetime = Query(..., description="End timestamp"),
+    limit: int = Query(1000, ge=1, le=10000),
+    offset: int = Query(0, ge=0),
+    sort_order: str = Query("asc", description="Sort order by timestamp (asc, desc)"),
+) -> dict:
+    """Get long-lived research candles from MySQL, never MongoDB."""
+    if not api_module.db_manager or not api_module.db_manager.mysql_adapter:
+        raise HTTPException(status_code=503, detail="Database not available")
+
+    normalized_period = period.strip().lower()
+    if normalized_period not in constants.SUPPORTED_TIMEFRAMES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Unsupported period {period!r}. Supported periods: "
+                f"{', '.join(constants.SUPPORTED_TIMEFRAMES)}"
+            ),
+        )
+    if end < start:
+        raise HTTPException(status_code=422, detail="end must not precede start")
+
+    try:
+        candle_repo = CandleRepository(api_module.db_manager.mysql_adapter, None)
+        descending = sort_order.lower() == "desc"
+        candles = await candle_repo.get_historic_range(
+            pair,
+            normalized_period,
+            start,
+            end,
+            limit=limit,
+            offset=offset,
+            descending=descending,
+        )
+        total_count = await candle_repo.count_historic(
+            pair,
+            normalized_period,
+            start,
+            end,
+            max_count=_expected_candle_count(start, end, normalized_period),
+        )
+        values = [
+            {
+                "timestamp": (
+                    candle.get("timestamp").isoformat()
+                    if isinstance(candle.get("timestamp"), datetime)
+                    else str(candle.get("timestamp"))
+                ),
+                "open": str(candle.get("open")),
+                "high": str(candle.get("high")),
+                "low": str(candle.get("low")),
+                "close": str(candle.get("close")),
+                "volume": str(candle.get("volume")),
+                "quote_volume": str(candle.get("quote_volume"))
+                if candle.get("quote_volume")
+                else None,
+                "trades_count": candle.get("trades_count"),
+            }
+            for candle in candles
+        ]
+        return {
+            "pair": pair,
+            "period": normalized_period,
+            "data": values,
+            "pagination": {
+                "total": total_count,
+                "limit": limit,
+                "offset": offset,
+                "page": (offset // limit) + 1,
+                "pages": (total_count + limit - 1) // limit,
+                "has_next": offset + limit < total_count,
+                "has_previous": offset > 0,
+            },
+            "sort": {"by": "timestamp", "order": sort_order},
+            "metadata": {
+                "data_completeness": _completeness_pct(
+                    start, end, normalized_period, total_count
+                ),
+                "last_updated": datetime.now(UTC).isoformat(),
+                "source": "mysql",
+                "collection": mysql_table_name(normalized_period),
+                "records_returned": len(values),
+            },
+            "parameters": {
+                "pair": pair,
+                "period": normalized_period,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            },
+        }
+    except Exception as e:
+        logger.error("Error fetching historic candles: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -267,13 +469,11 @@ async def get_candle_readiness(
             return None
         return [part.strip() for part in raw.split(",") if part.strip()]
 
-    report = await evaluate_readiness(
-        api_module.db_manager.mongodb_adapter,
+    return await _cached_readiness(
         pairs=_split(pairs),
         timeframes=_split(timeframes),
-        required_count=min_candles,
+        min_candles=min_candles,
     )
-    return report.to_dict()
 
 
 @router.get("/trades")
@@ -311,16 +511,18 @@ async def get_trades(
         if not start:
             start = end - timedelta(hours=1)
 
-        trades = await trade_repo.get_range(pair, start, end)
-
-        # Apply sorting
-        if sort_order.lower() == "desc":
-            trades = list(reversed(trades))
-
-        total_count = len(trades)
-
-        # Apply pagination
-        paginated_trades = trades[offset : offset + limit]
+        paginated_trades = await trade_repo.get_range(
+            pair,
+            start,
+            end,
+            limit=limit + 1,
+            offset=offset,
+            descending=sort_order.lower() == "desc",
+        )
+        has_next = len(paginated_trades) > limit
+        paginated_trades = paginated_trades[:limit]
+        total_count = await trade_repo.count(pair, start, end)
+        has_next = offset + limit < total_count
 
         values = [
             {
@@ -346,7 +548,7 @@ async def get_trades(
                 "offset": offset,
                 "page": (offset // limit) + 1 if limit > 0 else 1,
                 "pages": (total_count + limit - 1) // limit if limit > 0 else 0,
-                "has_next": offset + limit < total_count,
+                "has_next": has_next,
                 "has_previous": offset > 0,
             },
             "sort": {
@@ -463,16 +665,14 @@ async def get_funding(
         if not start:
             start = end - timedelta(days=7)
 
-        funding_rates = await funding_repo.get_range(pair, start, end)
-
-        # Apply sorting
-        if sort_order.lower() == "desc":
-            funding_rates = list(reversed(funding_rates))
-
-        total_count = len(funding_rates)
-
-        # Apply pagination
-        paginated_funding_rates = funding_rates[offset : offset + limit]
+        paginated_funding_rates, total_count = await funding_repo.find_paginated(
+            pair,
+            start,
+            end,
+            limit,
+            offset,
+            sort_order.lower() == "desc",
+        )
 
         values = [
             {
@@ -507,7 +707,7 @@ async def get_funding(
                 "data_completeness": 100.0,
                 "last_updated": datetime.now(UTC).isoformat(),
                 "source": "mongodb",
-                "collection": f"funding_rates_{pair}",
+                "collection": "funding_rates",
                 "records_returned": len(values),
             },
             "parameters": {

@@ -21,6 +21,7 @@ semantics are exercised deterministically.
 
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,6 +29,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from data_manager.db.mysql_adapter import MySQLAdapter, WriteResult
+from data_manager.models.market_data import TradeFill
 from data_manager.utils.circuit_breaker import (
     CircuitBreakerOpenError,
     DatabaseCircuitBreaker,
@@ -196,6 +198,7 @@ def test_write_result_is_int_compatible_for_legacy_callers():
     assert r == 0  # int comparison still works (matches existing tests)
     assert r.inserted == 0
     assert r.duplicates == 5
+    assert r.ignored_count == 5
     assert r.failed == 0
     assert r.as_dict() == {"inserted": 0, "duplicates": 5, "failed": 0}
 
@@ -211,7 +214,7 @@ def test_write_result_is_int_compatible_for_legacy_callers():
 
 def _build_sqlite_adapter():
     """Mirror the pattern used by tests/test_mysql_adapter_methods.py."""
-    adapter = MySQLAdapter("sqlite:///:memory:")
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
     adapter.engine_options = {}  # SQLite doesn't like the MySQL connect_args
     adapter.connect()
     return adapter
@@ -239,6 +242,26 @@ def test_write_empty_batch_returns_empty_writeresult():
         adapter.disconnect()
 
 
+def test_write_normalizes_aware_temporal_values_before_insert():
+    adapter = _build_sqlite_adapter()
+    try:
+        record = _audit_rec("aware")
+        record.timestamp = "2026-06-04T03:00:00-03:00"
+        fake_result = MagicMock(rowcount=1)
+        fake_conn = MagicMock()
+        fake_conn.execute.return_value = fake_result
+        fake_conn.begin.return_value = MagicMock()
+        fake_engine = MagicMock()
+        fake_engine.connect.return_value.__enter__.return_value = fake_conn
+        with patch.object(adapter, "_ensure_connected", return_value=fake_engine):
+            result = adapter.write([record], "audit_logs")
+        assert result.inserted == 1
+        written = fake_conn.execute.call_args.args[1][0]
+        assert written["timestamp"] == datetime(2026, 6, 4, 6, 0)
+    finally:
+        adapter.disconnect()
+
+
 def test_write_computes_duplicates_from_rowcount_gap():
     """AC2.3 / F2: ``INSERT IGNORE`` reduces ``rowcount`` instead of raising;
     duplicates must therefore be computed as ``len(records) - rowcount``.
@@ -247,7 +270,7 @@ def test_write_computes_duplicates_from_rowcount_gap():
     syntax), so we mock the engine to return a controlled rowcount and
     assert the adapter's arithmetic is correct.
     """
-    adapter = MySQLAdapter("sqlite:///:memory:")
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
     adapter.engine_options = {}
     adapter.connect()
     try:
@@ -268,6 +291,7 @@ def test_write_computes_duplicates_from_rowcount_gap():
         assert isinstance(result, WriteResult)
         assert result.inserted == 3
         assert result.duplicates == 2  # 5 records - 3 rowcount
+        assert result.ignored_count == 2
         assert result.failed == 0
 
     finally:
@@ -277,7 +301,7 @@ def test_write_computes_duplicates_from_rowcount_gap():
 def test_write_all_duplicates_yields_explicit_count_not_ambiguous_zero():
     """AC2.3 — never an ambiguous bare ``0``: when every record is a duplicate
     (``rowcount == 0``), the caller still sees ``duplicates == N``."""
-    adapter = MySQLAdapter("sqlite:///:memory:")
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
     adapter.engine_options = {}
     adapter.connect()
     try:
@@ -296,10 +320,68 @@ def test_write_all_duplicates_yields_explicit_count_not_ambiguous_zero():
 
         assert result.inserted == 0
         assert result.duplicates == 4
+        assert result.ignored_count == 4
         assert result.failed == 0
         # Int-compat still holds — but the structured data is the truth.
         assert int(result) == 0
         assert result.as_dict() == {"inserted": 0, "duplicates": 4, "failed": 0}
+    finally:
+        adapter.disconnect()
+
+
+def test_write_increments_ignored_insert_counter():
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
+    adapter.engine_options = {}
+    adapter.connect()
+    try:
+        records = [_audit_rec(f"metric-{i}") for i in range(3)]
+        fake_result = MagicMock(rowcount=2)
+        fake_conn = MagicMock()
+        fake_conn.execute.return_value = fake_result
+        fake_conn.begin.return_value = MagicMock()
+        fake_engine = MagicMock()
+        fake_engine.connect.return_value.__enter__.return_value = fake_conn
+
+        with (
+            patch.object(adapter, "_ensure_connected", return_value=fake_engine),
+            patch("data_manager.api.middleware.metrics.MYSQL_WRITE_IGNORED") as counter,
+        ):
+            result = adapter.write(records, "audit_logs")
+
+        assert result.inserted == 2
+        assert result.ignored_count == 1
+        counter.labels.assert_called_once_with(
+            collection="audit_logs", reason="duplicate"
+        )
+        counter.labels.return_value.inc.assert_called_once_with(1)
+    finally:
+        adapter.disconnect()
+
+
+def test_update_records_ignored_field_metric_and_warning_once(caplog):
+    adapter = _build_sqlite_adapter()
+    try:
+        with (
+            patch("data_manager.api.middleware.metrics.MYSQL_WRITE_IGNORED") as counter,
+            caplog.at_level("WARNING"),
+        ):
+            adapter.update(
+                "audit_logs",
+                {"audit_id": "a-1"},
+                {"severity": "warning", "not_a_column": 1},
+            )
+            adapter.update(
+                "audit_logs",
+                {"audit_id": "a-1"},
+                {"severity": "error", "not_a_column": 2},
+            )
+
+        assert counter.labels.call_count == 2
+        counter.labels.assert_any_call(collection="audit_logs", reason="unknown_field")
+        warnings = [
+            record for record in caplog.records if "not_a_column" in record.getMessage()
+        ]
+        assert len(warnings) == 1
     finally:
         adapter.disconnect()
 
@@ -388,7 +470,7 @@ def test_klines_write_uses_on_duplicate_key_not_insert_ignore():
     """AC8: klines write path emits ON DUPLICATE KEY UPDATE, not INSERT IGNORE."""
     from sqlalchemy.dialects import mysql as mysql_dialect
 
-    adapter = MySQLAdapter("sqlite:///:memory:")
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
     adapter.engine_options = {}
     adapter.connect()
     try:
@@ -420,6 +502,111 @@ def test_klines_write_uses_on_duplicate_key_not_insert_ignore():
         adapter.disconnect()
 
 
+def _trade(trade_id, symbol="BNBUSDT"):
+    return TradeFill(
+        symbol=symbol,
+        trade_id=trade_id,
+        timestamp="2026-08-09T17:20:55+00:00",
+        price="609.5",
+        quantity="0.02",
+        quote_quantity="12.19",
+        is_buyer_maker=False,
+        order_id="8552889559",
+        commission=None,
+        commission_asset=None,
+        trade_time="2026-08-09T17:20:55+00:00",
+        extracted_at="2026-08-09T17:20:55+00:00",
+        extractor_version="1.0.0",
+        source="binance",
+    )
+
+
+def _insert_only_write(records, existing=0, natural_key="trade_id"):
+    """Run an insert-only trades write on a fake connection; the first execute is the pre-count."""
+    from sqlalchemy.dialects import mysql as mysql_dialect
+
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
+    adapter.engine_options = {}
+    adapter.connect()
+    try:
+        statements: list = []
+
+        def execute(statement, *args, **_kwargs):
+            statements.append((statement, args))
+            if len(statements) == 1:
+                return MagicMock(scalar=MagicMock(return_value=existing))
+            # FOUND_ROWS: a no-op duplicate update still reports one row per statement row.
+            return MagicMock(rowcount=len(records))
+
+        fake_conn = MagicMock()
+        fake_conn.execute.side_effect = execute
+        fake_conn.begin.return_value = MagicMock()
+        fake_engine = MagicMock()
+        fake_engine.connect.return_value.__enter__.return_value = fake_conn
+
+        with patch.object(adapter, "_ensure_connected", return_value=fake_engine):
+            result = adapter.write(
+                records, "trades", insert_only=True, natural_key=natural_key
+            )
+        dialect = mysql_dialect.dialect()
+        return (
+            result,
+            [str(s.compile(dialect=dialect)) for s, _ in statements],
+            statements,
+        )
+    finally:
+        adapter.disconnect()
+
+
+def test_insert_only_trade_write_preserves_bigint_and_noops_on_the_natural_key():
+    result, sql, statements = _insert_only_write([_trade(8_552_889_559)])
+
+    assert result.inserted == 1
+    assert result.duplicates == 0
+    written = statements[1][1][0][0]
+    assert written["trade_id"] == 8_552_889_559
+    assert written["id"]
+    insert = sql[1]
+    assert "INSERT IGNORE" not in insert
+    assert "INSERT INTO trades (id, " in insert
+    # The natural key is set to itself: a trade_id collision never rewrites the stored id.
+    assert "ON DUPLICATE KEY UPDATE trade_id = trades.trade_id" in insert
+    assert "VALUES(" not in insert.split("ON DUPLICATE KEY UPDATE", 1)[1]
+
+
+def test_insert_only_counts_duplicates_from_a_precount_not_from_rowcount():
+    records = [_trade(1), _trade(2), _trade(3)]
+
+    result, sql, _ = _insert_only_write(records, existing=1)
+
+    assert sql[0].startswith("SELECT count(*)")
+    assert "trades.trade_id IN" in sql[0]
+    assert result.inserted == 2
+    assert result.duplicates == 1
+    assert result.failed == 0
+
+
+def test_insert_only_counts_keys_repeated_inside_the_batch_as_duplicates():
+    result, _, _ = _insert_only_write([_trade(7), _trade(7), _trade(8)], existing=0)
+
+    assert result.inserted == 2
+    assert result.duplicates == 1
+
+
+def test_insert_only_requires_a_known_natural_key():
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
+    adapter.engine_options = {}
+    adapter.connect()
+    try:
+        with pytest.raises(ValueError, match="natural_key") as no_key:
+            adapter.write([_trade(1)], "trades", insert_only=True)
+        with pytest.raises(ValueError, match="no natural_key column") as bad_key:
+            adapter.write([_trade(1)], "trades", insert_only=True, natural_key="nope")
+        assert no_key.value is not bad_key.value
+    finally:
+        adapter.disconnect()
+
+
 def test_klines_write_duplicate_does_not_raise_and_counts_correctly():
     """AC8: duplicate klines rows do not raise; WriteResult reflects ON DUPLICATE KEY arithmetic.
 
@@ -427,7 +614,7 @@ def test_klines_write_duplicate_does_not_raise_and_counts_correctly():
     duplicate.  For a batch of 2 rows where 1 is new and 1 is a duplicate:
       rowcount = 1*1 + 1*2 = 3; duplicates = rowcount - total = 3 - 2 = 1.
     """
-    adapter = MySQLAdapter("sqlite:///:memory:")
+    adapter = MySQLAdapter("sqlite:///:memory:", role="serving")
     adapter.engine_options = {}
     adapter.connect()
     try:

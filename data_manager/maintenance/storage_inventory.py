@@ -49,6 +49,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
+from data_manager.db.engine_factory import mark_engine_closing
 from data_manager.db.mongodb_adapter import MongoDBAdapter
 from data_manager.db.mysql_adapter import (
     create_read_only_engine,
@@ -433,12 +434,12 @@ def audit_mysql(connection_string: str) -> tuple[list[MysqlSchemaStat], str | No
     """Enumerate every non-system MySQL schema and emit per-table size info."""
     engine = None
     try:
-        engine = create_read_only_engine(connection_string)
+        engine = create_read_only_engine(connection_string, role="adhoc")
         schemas = list_schemas(engine)
     except Exception as exc:  # noqa: BLE001
         logger.error("storage_inventory: MySQL schema enumeration failed: %s", exc)
         if engine is not None:
-            engine.dispose()
+            mark_engine_closing(engine)
         return [], str(exc)
 
     out: list[MysqlSchemaStat] = []
@@ -469,7 +470,7 @@ def audit_mysql(connection_string: str) -> tuple[list[MysqlSchemaStat], str | No
             )
         out.append(schema_stat)
 
-    engine.dispose()
+    mark_engine_closing(engine)
     return out, None
 
 
@@ -802,11 +803,11 @@ async def _amain(argv: Iterable[str] | None = None) -> int:
     _classify_all(report)
     _attribute_400mb(report)
 
-    print(render_markdown(report))
-    if args.json:
-        print("```json")
-        print(json.dumps(report_to_dict(report), indent=2, default=str))
-        print("```")
+    # Keep the complete report in one structured log record. Printing the
+    # markdown (or a bare JSON document) makes Loki classify the output as
+    # unknown and splits one audit across hundreds of unstructured lines.
+    payload = {"level": "INFO", "report": report_to_dict(report)}
+    logger.info("storage_inventory_report %s", json.dumps(payload, default=str))
 
     return _compute_exit_code(report, run_mongo, run_mysql)
 

@@ -931,6 +931,26 @@ async def test_mongodb_adapter_is_timeseries_reads_collection_spec():
 
 
 @pytest.mark.asyncio
+async def test_mongodb_adapter_is_timeseries_awaits_async_collection_cursor():
+    from data_manager.db.mongodb_adapter import MongoDBAdapter
+
+    adapter = MongoDBAdapter.__new__(MongoDBAdapter)
+    adapter._connected = True
+
+    class _FakeCursor:
+        async def to_list(self, length):
+            return [{"name": "signals", "options": {}}]
+
+    fake_db = MagicMock()
+    fake_db.list_collections = AsyncMock(return_value=_FakeCursor())
+    adapter.client = MagicMock()
+    adapter.client.__getitem__.return_value = fake_db
+
+    assert await adapter.is_timeseries("petrosa", "signals") is False
+    fake_db.list_collections.assert_awaited_once_with(filter={"name": "signals"})
+
+
+@pytest.mark.asyncio
 async def test_mongodb_adapter_newest_doc_age_returns_datetime_from_first_hit():
     from data_manager.db.mongodb_adapter import MongoDBAdapter
 
@@ -970,18 +990,20 @@ async def test_mongodb_adapter_newest_doc_age_returns_none_on_empty_collection()
 
 def test_mysql_create_read_only_engine_does_not_call_create_tables():
     """AC10: the read-only engine helper must not invoke MetaData.create_all."""
-    from data_manager.db import mysql_adapter as ma
+    from data_manager.db import engine_factory as ma
 
     fake_engine = MagicMock()
-    with patch.object(ma, "create_engine", return_value=fake_engine) as mock_ce:
-        engine = ma.create_read_only_engine("mysql+pymysql://user:pass@host:3306/db")
+    with (
+        patch.object(ma, "build_engine", return_value=fake_engine) as mock_ce,
+    ):
+        engine = ma.create_read_only_engine(
+            "mysql+pymysql://user:pass@host:3306/db", role="cron"
+        )
 
     assert engine is fake_engine
     mock_ce.assert_called_once()
-    # The kwargs explicitly disable connection-time pool warming and avoid DDL
-    _, kwargs = mock_ce.call_args
-    assert kwargs["pool_pre_ping"] is True
-    assert kwargs["pool_size"] == 2
+    _, role = mock_ce.call_args.args[:2]
+    assert role == "cron"
     # Sanity: there is NO call to metadata.create_all anywhere on the engine
     assert not fake_engine.metadata.create_all.called
 

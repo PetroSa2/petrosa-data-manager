@@ -15,14 +15,24 @@ from decimal import Decimal
 
 import pandas as pd
 
+from data_manager.analytics.base import BaseCalculator
+from data_manager.analytics.sanitize import safe_decimal
 from data_manager.db.database_manager import DatabaseManager
 from data_manager.db.repositories import CandleRepository
 from data_manager.models.analytics import MetricMetadata, VolumeMetrics
 
 logger = logging.getLogger(__name__)
 
+# Fewest candles a volume calculation accepts (scheduler window sizing uses it).
+MIN_VOLUME_CANDLES = 5
 
-class VolumeCalculator:
+
+def _required_decimal(value: object, context: str) -> Decimal:
+    """safe_decimal wrapper for VolumeMetrics' non-Optional Decimal fields."""
+    return safe_decimal(value, default=Decimal("0"), context=context) or Decimal("0")
+
+
+class VolumeCalculator(BaseCalculator):
     """Calculates volume metrics from candle data."""
 
     def __init__(self, db_manager: DatabaseManager):
@@ -60,9 +70,14 @@ class VolumeCalculator:
             start = end - timedelta(hours=window_hours)
             candles = await self.candle_repo.get_range(symbol, timeframe, start, end)
 
-            if len(candles) < 5:  # Need minimum data points
-                logger.warning(
-                    f"Insufficient data for volume calculation: {len(candles)} candles"
+            if len(candles) < MIN_VOLUME_CANDLES:  # Need minimum data points
+                await self._insufficient_data(
+                    symbol,
+                    timeframe,
+                    len(candles),
+                    MIN_VOLUME_CANDLES,
+                    int(window_hours / 24) + 1,
+                    calculator_name="volume",
                 )
                 return None
 
@@ -101,15 +116,28 @@ class VolumeCalculator:
                 computed_at=datetime.now(UTC),
             )
 
-            # Create metrics object
+            # Create metrics object. Rolling/EWM means over a window that
+            # contains any NaN volume samples (missing/malformed candles)
+            # yield NaN -- sanitize every computed field before it reaches
+            # the Pydantic model (#315).
             metrics = VolumeMetrics(
                 symbol=symbol,
                 timeframe=timeframe,
-                total_volume=Decimal(str(total_volume)),
-                volume_sma=Decimal(str(volume_sma)),
-                volume_ema=Decimal(str(volume_ema)),
-                volume_delta=Decimal(str(volume_delta)),
-                volume_spike_ratio=Decimal(str(volume_spike_ratio)),
+                total_volume=_required_decimal(
+                    total_volume, f"{symbol} {timeframe} total_volume"
+                ),
+                volume_sma=_required_decimal(
+                    volume_sma, f"{symbol} {timeframe} volume_sma"
+                ),
+                volume_ema=_required_decimal(
+                    volume_ema, f"{symbol} {timeframe} volume_ema"
+                ),
+                volume_delta=_required_decimal(
+                    volume_delta, f"{symbol} {timeframe} volume_delta"
+                ),
+                volume_spike_ratio=_required_decimal(
+                    volume_spike_ratio, f"{symbol} {timeframe} volume_spike_ratio"
+                ),
                 metadata=metadata,
             )
 

@@ -8,6 +8,9 @@ Coverage for the candle-store cutover safety net (petrosa-data-manager#275).
 - AC4 rollback: dual-write mirror
 """
 
+import asyncio
+import importlib
+import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, patch
@@ -16,7 +19,10 @@ import pytest
 
 from data_manager.api.routes.data import _completeness_pct, _default_candle_start
 from data_manager.db.repositories.candle_repository import (
+    MYSQL_CANDLE_COLUMNS,
     CandleRepository,
+    map_mongo_kline_doc,
+    map_mongo_kline_documents,
     map_mysql_row,
     mongo_collection_name,
     mysql_table_name,
@@ -24,12 +30,74 @@ from data_manager.db.repositories.candle_repository import (
 from data_manager.maintenance import candle_warmup_backfill as warmup
 from data_manager.maintenance.candle_readiness import (
     ReadinessReport,
+    derive_required_counts,
     evaluate_collection,
     evaluate_readiness,
 )
-from data_manager.models.market_data import Candle
+from data_manager.models.market_data import Candle, MySQLKlineRow
 
 NOW = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
+
+
+def test_required_depth_uses_active_strategy_maximum_and_margin() -> None:
+    required = derive_required_counts(
+        ["1d", "1h"],
+        active_strategies=["slow", "fast"],
+        strategy_lookbacks={
+            "slow": {"1d": 265, "1h": 40},
+            "fast": {"1d": 100, "1h": 60},
+        },
+        margin_candles=25,
+        fallback_candles=400,
+    )
+    assert required == {"1d": 290, "1h": 85}
+
+
+def test_required_depth_uses_fallback_for_inactive_or_invalid_declarations() -> None:
+    required = derive_required_counts(
+        ["1d", "5m"],
+        active_strategies=[],
+        strategy_lookbacks={
+            "inactive": {"1d": 265},
+            "invalid": {"5m": "not-a-number"},
+        },
+        margin_candles=25,
+        fallback_candles=400,
+    )
+    assert required == {"1d": 400, "5m": 400}
+
+
+def test_required_depth_ignores_malformed_declaration_container() -> None:
+    required = derive_required_counts(
+        ["1d"], strategy_lookbacks=[], fallback_candles=400
+    )
+    assert required == {"1d": 400}
+
+
+def test_required_depth_uses_declared_strategy_ids_when_active_list_is_unset() -> None:
+    required = derive_required_counts(
+        ["1d"], strategy_lookbacks={"slow": {"1d": 265}}, margin_candles=25
+    )
+    assert required == {"1d": 290}
+
+
+def test_invalid_strategy_lookback_configuration_falls_back_safely(monkeypatch) -> None:
+    import constants
+
+    original = os.environ.get("CANDLE_WARMUP_STRATEGY_LOOKBACKS")
+    try:
+        monkeypatch.setenv("CANDLE_WARMUP_STRATEGY_LOOKBACKS", "{")
+        importlib.reload(constants)
+        assert constants.CANDLE_WARMUP_STRATEGY_LOOKBACKS == {}
+        monkeypatch.setenv("CANDLE_WARMUP_STRATEGY_LOOKBACKS", "[]")
+        importlib.reload(constants)
+        assert constants.CANDLE_WARMUP_STRATEGY_LOOKBACKS == {}
+    finally:
+        if original is None:
+            monkeypatch.delenv("CANDLE_WARMUP_STRATEGY_LOOKBACKS", raising=False)
+        else:
+            monkeypatch.setenv("CANDLE_WARMUP_STRATEGY_LOOKBACKS", original)
+        importlib.reload(constants)
 
 
 def klines_row(ts: datetime, symbol: str = "BTCUSDT") -> dict:
@@ -65,6 +133,44 @@ def mongo_adapter(*, count: int = 0, latest: list | None = None) -> Mock:
 
 class TestReadinessGate:
     @pytest.mark.asyncio
+    async def test_timeout_keeps_the_timeframe_required_count(self, monkeypatch):
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(1)
+
+        adapter = mongo_adapter()
+        adapter.get_record_count = AsyncMock(side_effect=hang)
+        monkeypatch.setattr(
+            "constants.CANDLE_READINESS_COLLECTION_TIMEOUT_SECONDS", 0.001
+        )
+        report = await evaluate_readiness(
+            adapter,
+            pairs=["BTCUSDT"],
+            timeframes=["1d"],
+            required_counts={"1d": 290},
+            now=NOW,
+        )
+        assert report.collections[0].required_count == 290
+        assert report.collections[0].reasons == ["timeout"]
+
+    @pytest.mark.asyncio
+    async def test_report_uses_per_timeframe_required_count(self):
+        adapter = mongo_adapter(
+            count=290, latest=[{"timestamp": NOW - timedelta(days=1)}]
+        )
+        report = await evaluate_readiness(
+            adapter,
+            pairs=["BTCUSDT"],
+            timeframes=["1d"],
+            required_counts={"1d": 290},
+            now=NOW,
+        )
+        assert report.ready is True
+        assert report.required_counts == {"1d": 290}
+        adapter.get_record_count.assert_awaited_once_with(
+            "klines_1d", symbol="BTCUSDT", max_count=290
+        )
+
+    @pytest.mark.asyncio
     async def test_deep_and_fresh_collection_is_ready(self):
         adapter = mongo_adapter(
             count=400, latest=[{"timestamp": NOW - timedelta(minutes=30)}]
@@ -79,21 +185,25 @@ class TestReadinessGate:
         )
         assert verdict.ready is True
         assert verdict.reasons == []
-        assert verdict.collection == "candles_BTCUSDT_1h"
+        assert verdict.collection == "klines_1h"
 
     @pytest.mark.asyncio
-    async def test_shallow_collection_is_not_ready(self):
+    async def test_shallow_collection_is_not_ready(self, caplog):
         adapter = mongo_adapter(count=399, latest=[{"timestamp": NOW}])
-        verdict = await evaluate_collection(
-            adapter,
-            "BTCUSDT",
-            "1h",
-            required_count=400,
-            freshness_intervals=3,
-            now=NOW,
-        )
+        with caplog.at_level("WARNING"):
+            verdict = await evaluate_collection(
+                adapter,
+                "BTCUSDT",
+                "1h",
+                required_count=400,
+                freshness_intervals=3,
+                now=NOW,
+            )
         assert verdict.ready is False
         assert "depth 399 < required 400" in verdict.reasons
+        assert "collection=klines_1h" in caplog.text
+        assert "observed_depth=399" in caplog.text
+        assert "required_depth=400" in caplog.text
 
     @pytest.mark.asyncio
     async def test_deep_but_stale_collection_is_not_ready(self):
@@ -246,7 +356,7 @@ class TestRowMapping:
         assert mysql_table_name("") == "klines_unknown"
 
     def test_mongo_collection_name_mapping(self):
-        assert mongo_collection_name("BTCUSDT", "5m") == "candles_BTCUSDT_5m"
+        assert mongo_collection_name("BTCUSDT", "5m") == "klines_5m"
 
 
 class TestWarmupBackfill:
@@ -279,8 +389,55 @@ class TestWarmupBackfill:
         assert result.source_rows == 3
         assert result.written == 3
         assert mongo.write.await_count == 2  # batch_size=2 over 3 candles
-        mysql.query_latest.assert_called_once_with("klines_h1", "BTCUSDT", 3)
-        mongo.ensure_indexes.assert_awaited_once_with("candles_BTCUSDT_1h")
+        mysql.query_latest.assert_called_once_with(
+            "klines_h1",
+            "BTCUSDT",
+            3,
+            columns=MYSQL_CANDLE_COLUMNS
+            + ("open_time", "quote_asset_volume", "number_of_trades"),
+        )
+        mongo.ensure_indexes.assert_awaited_once_with("klines_1h")
+
+    @pytest.mark.asyncio
+    async def test_uses_per_timeframe_required_depth_for_daily_source_reads(self):
+        rows = [klines_row(NOW - timedelta(days=i)) for i in range(3)]
+        mysql = Mock()
+        mysql.query_latest = Mock(return_value=rows)
+        mongo = mongo_adapter(count=0, latest=[])
+        mongo.write = AsyncMock(return_value=3)
+        config = self._config(
+            timeframes=["1d"],
+            required_counts={"1d": 290},
+            min_candles=400,
+        )
+
+        result = await warmup.backfill_pair(
+            mysql, mongo, "BTCUSDT", "1d", config, now=NOW
+        )
+
+        assert result.source_rows == 3
+        mysql.query_latest.assert_called_once_with(
+            "klines_d1",
+            "BTCUSDT",
+            290,
+            columns=MYSQL_CANDLE_COLUMNS
+            + ("open_time", "quote_asset_volume", "number_of_trades"),
+        )
+
+    @pytest.mark.asyncio
+    async def test_logs_measured_source_depth_when_daily_data_is_shallow(self, caplog):
+        mysql = Mock()
+        mysql.query_latest = Mock(return_value=[klines_row(NOW)])
+        mongo = mongo_adapter(count=0, latest=[])
+        config = self._config(timeframes=["1d"], required_counts={"1d": 290})
+
+        with caplog.at_level("WARNING"):
+            await warmup.backfill_pair(mysql, mongo, "BTCUSDT", "1d", config, now=NOW)
+
+        assert "pair=BTCUSDT" in caplog.text
+        assert "timeframe=1d" in caplog.text
+        assert "observed_depth=1" in caplog.text
+        assert "required_depth=290" in caplog.text
 
     @pytest.mark.asyncio
     async def test_already_warm_collection_is_skipped(self):
@@ -387,7 +544,7 @@ class TestWarmupBackfill:
 
         assert result.trimmed == 7
         args = mongo.delete_range.await_args[0]
-        assert args[0] == "candles_BTCUSDT_1h"
+        assert args[0] == "klines_1h"
         assert args[2] == cutoff
         assert args[3] == "BTCUSDT"
 
@@ -418,16 +575,12 @@ class TestWarmupBackfill:
         results = await warmup.run_backfill(mysql, mongo, config, now=NOW)
 
         assert len(results) == 4
-        assert {r.collection for r in results} == {
-            "candles_BTCUSDT_5m",
-            "candles_BTCUSDT_1h",
-            "candles_ETHUSDT_5m",
-            "candles_ETHUSDT_1h",
-        }
+        assert {r.collection for r in results} == {"klines_5m", "klines_1h"}
 
     def test_config_from_env_defaults_to_the_276_contract(self):
         config = warmup.load_config_from_env({})
         assert config.min_candles == 400
+        assert config.required_counts["1d"] == 290
         assert config.batch_size >= 1
         assert config.timeframes
 
@@ -466,7 +619,7 @@ def _patch_dual_write(enabled: bool):
 
 class TestReadFallback:
     @pytest.mark.asyncio
-    async def test_empty_mongo_range_falls_back_to_mysql(self):
+    async def test_empty_mongo_range_does_not_fall_back_to_mysql(self):
         with _patch_primary("mongodb"), _patch_fallback(True):
             mongodb = Mock()
             mongodb.query_range = AsyncMock(return_value=[])
@@ -478,10 +631,9 @@ class TestReadFallback:
                 "BTCUSDT", "1h", NOW - timedelta(hours=2), NOW
             )
 
-            assert len(result) == 1
-            assert result[0]["close"] == Decimal("105")
-            assert repo.last_read_source == "mysql"
-            mysql.query_range.assert_called_once()
+            assert result == []
+            assert repo.last_read_source == "mongodb"
+            mysql.query_range.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_kill_switch_disables_the_fallback(self):
@@ -505,7 +657,7 @@ class TestReadFallback:
             assert await repo.get_range("BTCUSDT", "1h", NOW, NOW) == []
 
     @pytest.mark.asyncio
-    async def test_primary_exception_still_falls_back(self):
+    async def test_primary_exception_does_not_fall_back(self):
         with _patch_primary("mongodb"), _patch_fallback(True):
             mongodb = Mock()
             mongodb.query_range = AsyncMock(side_effect=RuntimeError("atlas down"))
@@ -515,29 +667,29 @@ class TestReadFallback:
 
             result = await repo.get_range("BTCUSDT", "1h", NOW, NOW)
 
-            assert len(result) == 1
-            assert repo.last_read_source == "mysql"
+            assert result == []
+            assert repo.last_read_source == "mongodb"
 
     @pytest.mark.asyncio
-    async def test_short_latest_window_falls_back(self):
-        # A partially warm Mongo collection is as dangerous as an empty one.
+    async def test_short_latest_window_does_not_fall_back(self):
         with _patch_primary("mongodb"), _patch_fallback(True):
             mongodb = Mock()
-            mongodb.query_latest = AsyncMock(return_value=[{"close": "1"}])
+            mongodb.query_latest = AsyncMock(return_value=[klines_row(NOW)])
             mysql = Mock()
             mysql.query_latest = Mock(return_value=[klines_row(NOW)] * 5)
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
 
             result = await repo.get_latest("BTCUSDT", "1h", limit=5)
 
-            assert len(result) == 5
-            assert repo.last_read_source == "mysql"
+            assert len(result) == 1
+            assert repo.last_read_source == "mongodb"
+            mysql.query_latest.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_full_primary_window_does_not_fall_back(self):
         with _patch_primary("mongodb"), _patch_fallback(True):
             mongodb = Mock()
-            mongodb.query_latest = AsyncMock(return_value=[{"close": "1"}] * 5)
+            mongodb.query_latest = AsyncMock(return_value=[klines_row(NOW)] * 5)
             mysql = Mock()
             mysql.query_latest = Mock(return_value=[klines_row(NOW)] * 5)
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
@@ -552,7 +704,7 @@ class TestReadFallback:
     async def test_shorter_fallback_does_not_replace_primary_window(self):
         with _patch_primary("mongodb"), _patch_fallback(True):
             mongodb = Mock()
-            mongodb.query_latest = AsyncMock(return_value=[{"close": "1"}] * 3)
+            mongodb.query_latest = AsyncMock(return_value=[klines_row(NOW)] * 3)
             mysql = Mock()
             mysql.query_latest = Mock(return_value=[klines_row(NOW)])
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
@@ -563,19 +715,28 @@ class TestReadFallback:
             assert repo.last_read_source == "mongodb"
 
     @pytest.mark.asyncio
-    async def test_rollback_direction_falls_back_to_mongo(self):
+    async def test_rollback_direction_falls_back_to_mongo_off_loop(self, monkeypatch):
         # After a rollback MySQL is primary again; a hole in MySQL must be
         # covered by Mongo, not surfaced as an empty window (AC4).
         with _patch_primary("mysql"), _patch_fallback(True):
             mysql = Mock()
             mysql.query_range = Mock(return_value=[])
             mongodb = Mock()
-            mongodb.query_range = AsyncMock(return_value=[{"close": "105"}])
+            mongodb.query_range = AsyncMock(return_value=[klines_row(NOW)])
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
+            original_to_thread = asyncio.to_thread
+            dispatched = []
+
+            async def tracked_to_thread(func, *args, **kwargs):
+                dispatched.append(func)
+                return await original_to_thread(func, *args, **kwargs)
+
+            monkeypatch.setattr(asyncio, "to_thread", tracked_to_thread)
 
             result = await repo.get_range("BTCUSDT", "1h", NOW, NOW)
 
-            assert result == [{"close": "105"}]
+            assert result == [map_mongo_kline_doc(klines_row(NOW))]
+            assert dispatched[-1] is map_mongo_kline_documents
             assert repo.last_read_source == "mongodb"
 
     @pytest.mark.asyncio
@@ -592,7 +753,10 @@ class TestReadFallback:
 
 class TestDualWrite:
     @pytest.mark.asyncio
-    async def test_disabled_by_default_writes_only_to_primary(self):
+    async def test_mongo_primary_writes_are_copied_to_mysql_even_with_dual_write_off(
+        self,
+    ):
+        # data-manager#526: a Mongo-only backfill write let MySQL starve, so the copy is not optional.
         with _patch_primary("mongodb"), _patch_dual_write(False):
             mongodb = Mock()
             mongodb.write = AsyncMock(return_value=1)
@@ -600,10 +764,11 @@ class TestDualWrite:
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
 
             assert await repo.insert(_candle()) is True
-            mysql.write_batch.assert_not_called()
+            mysql.write_batch.assert_called_once()
+            assert mysql.write_batch.call_args.kwargs["insert_only"] is True
 
     @pytest.mark.asyncio
-    async def test_enabled_mirrors_mongo_writes_into_mysql(self):
+    async def test_mongo_primary_with_dual_write_on_copies_to_mysql_exactly_once(self):
         with _patch_primary("mongodb"), _patch_dual_write(True):
             mongodb = Mock()
             mongodb.write = AsyncMock(return_value=1)
@@ -614,6 +779,10 @@ class TestDualWrite:
             assert await repo.insert(_candle()) is True
             mysql.write_batch.assert_called_once()
             assert mysql.write_batch.call_args[0][1] == "klines_h1"
+            assert isinstance(mysql.write_batch.call_args[0][0][0], MySQLKlineRow)
+            written, collection = mongodb.write.await_args.args
+            assert collection == "klines_1h"
+            assert written[0].open_price == "100"
 
     @pytest.mark.asyncio
     async def test_enabled_mirrors_mysql_writes_into_mongo(self):
@@ -625,9 +794,10 @@ class TestDualWrite:
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
 
             total = await repo.insert_batch([_candle(), _candle("ETHUSDT")])
+            await asyncio.gather(*repo._mirror_tasks)
 
             assert total == 2
-            assert mongodb.write.await_count == 2  # one per symbol collection
+            assert mongodb.write.await_count == 1
 
     @pytest.mark.asyncio
     async def test_mirror_failure_does_not_fail_the_primary_write(self):

@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import data_manager.api.app as api_module
+from data_manager.db.base_adapter import TemporalValueError
 from data_manager.utils.circuit_breaker import CircuitBreakerOpenError
 
 
@@ -25,11 +26,25 @@ def client(mock_db_manager):
     mock_db_manager.mongodb_adapter.query_range = AsyncMock(return_value=[])
     mock_db_manager.mongodb_adapter.write = AsyncMock(return_value=1)
     mock_db_manager.mongodb_adapter.update = AsyncMock(return_value=1)
+    mock_db_manager.mongodb_adapter.upsert_one = AsyncMock(
+        return_value={"matched": 0, "modified": 0, "upserted_id": "new"}
+    )
 
     mock_db_manager.mysql_adapter = Mock()
     mock_db_manager.mysql_adapter.query_range = Mock(return_value=[])
     mock_db_manager.mysql_adapter.write = Mock()
     mock_db_manager.mysql_adapter.update = Mock(return_value=1)
+    mock_db_manager.mysql_adapter.get_column_names = Mock(
+        return_value={
+            "symbol",
+            "side",
+            "quantity",
+            "pnl",
+            "status",
+            "created_at",
+            "updated_at",
+        }
+    )
 
     app = api_module.create_app()
     api_module.db_manager = mock_db_manager
@@ -85,7 +100,7 @@ def test_update_existing_record_mongodb_returns_200(client):
 
 def test_update_no_match_no_upsert_is_noop(client):
     """No matching records and upsert=False: 200, updated_count=0, no write attempted."""
-    api_module.db_manager.mysql_adapter.query_range = Mock(return_value=[])
+    api_module.db_manager.mysql_adapter.update = Mock(return_value=0)
 
     response = client.put(
         "/api/v1/mysql/positions",
@@ -95,8 +110,8 @@ def test_update_no_match_no_upsert_is_noop(client):
     assert response.status_code == 200
     body = response.json()
     assert body["updated_count"] == 0
-    assert body["message"] == "No records found matching filter"
-    api_module.db_manager.mysql_adapter.update.assert_not_called()
+    assert body["message"] == "Successfully updated 0 records"
+    api_module.db_manager.mysql_adapter.update.assert_called_once()
     api_module.db_manager.mysql_adapter.write.assert_not_called()
 
 
@@ -104,7 +119,7 @@ def test_update_no_match_with_upsert_creates_record_mysql(client):
     """Empty-match/upsert-create path (previously the only working path) — no regression."""
     from data_manager.db.mysql_adapter import WriteResult
 
-    api_module.db_manager.mysql_adapter.query_range = Mock(return_value=[])
+    api_module.db_manager.mysql_adapter.update = Mock(return_value=0)
     api_module.db_manager.mysql_adapter.write = Mock(
         return_value=WriteResult(inserted=1, duplicates=0, failed=0)
     )
@@ -122,13 +137,14 @@ def test_update_no_match_with_upsert_creates_record_mysql(client):
     body = response.json()
     assert body["updated_count"] == 1
     api_module.db_manager.mysql_adapter.write.assert_called_once()
-    api_module.db_manager.mysql_adapter.update.assert_not_called()
+    api_module.db_manager.mysql_adapter.update.assert_called_once()
 
 
 def test_update_no_match_with_upsert_creates_record_mongodb(client):
     """Empty-match/upsert-create path against MongoDB — no regression."""
-    api_module.db_manager.mongodb_adapter.query_range = AsyncMock(return_value=[])
-    api_module.db_manager.mongodb_adapter.write = AsyncMock(return_value=1)
+    api_module.db_manager.mongodb_adapter.upsert_one = AsyncMock(
+        return_value={"matched": 0, "modified": 0, "upserted_id": "new"}
+    )
 
     response = client.put(
         "/api/v1/mongodb/daily_pnl",
@@ -142,7 +158,7 @@ def test_update_no_match_with_upsert_creates_record_mongodb(client):
     assert response.status_code == 200
     body = response.json()
     assert body["updated_count"] == 1
-    api_module.db_manager.mongodb_adapter.write.assert_called_once()
+    api_module.db_manager.mongodb_adapter.upsert_one.assert_called_once()
 
 
 def test_update_circuit_breaker_open_returns_503(client):
@@ -160,3 +176,109 @@ def test_update_circuit_breaker_open_returns_503(client):
     )
 
     assert response.status_code == 503
+
+
+def test_mysql_update_rejects_operator_payload_without_calling_adapter(client):
+    api_module.db_manager.mysql_adapter.query_range = Mock(
+        return_value=[{"symbol": "BTCUSDT", "status": "open"}]
+    )
+
+    response = client.put(
+        "/api/v1/mysql/positions",
+        json={
+            "filter": {"symbol": "BTCUSDT"},
+            "data": {"$set": {"status": "closed"}},
+        },
+    )
+
+    assert response.status_code == 422
+    assert "$set" in response.json()["detail"]
+    api_module.db_manager.mysql_adapter.update.assert_not_called()
+
+
+def test_mysql_update_rejects_zero_column_payload(client):
+    api_module.db_manager.mysql_adapter.query_range = Mock(
+        return_value=[{"symbol": "BTCUSDT", "status": "open"}]
+    )
+
+    response = client.put(
+        "/api/v1/mysql/positions",
+        json={
+            "filter": {"symbol": "BTCUSDT"},
+            "data": {"nonexistent": 1},
+        },
+    )
+
+    assert response.status_code == 422
+    assert "nonexistent" in response.json()["detail"]
+    api_module.db_manager.mysql_adapter.update.assert_not_called()
+
+
+def test_mysql_update_reports_partially_ignored_fields(client):
+    api_module.db_manager.mysql_adapter.query_range = Mock(
+        return_value=[{"symbol": "BTCUSDT", "status": "open"}]
+    )
+
+    response = client.put(
+        "/api/v1/mysql/positions",
+        json={
+            "filter": {"symbol": "BTCUSDT"},
+            "data": {"status": "closed", "nonexistent": 1},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ignored_fields"] == ["nonexistent"]
+    api_module.db_manager.mysql_adapter.update.assert_called_once()
+
+
+def test_mysql_insert_invalid_temporal_value_returns_400(client):
+    api_module.db_manager.mysql_adapter.write.side_effect = TemporalValueError(
+        "Invalid datetime for column 'entry_time'"
+    )
+    response = client.post(
+        "/api/v1/mysql/positions", json={"data": {"entry_time": "not-a-date"}}
+    )
+    assert response.status_code == 400
+    assert "entry_time" in response.json()["detail"]
+
+
+def test_mysql_update_invalid_temporal_value_returns_400(client):
+    api_module.db_manager.mysql_adapter.query_range = Mock(
+        return_value=[{"symbol": "BTCUSDT"}]
+    )
+    api_module.db_manager.mysql_adapter.update.side_effect = TemporalValueError(
+        "Invalid datetime for column 'updated_at'"
+    )
+    response = client.put(
+        "/api/v1/mysql/positions",
+        json={
+            "filter": {"symbol": "BTCUSDT"},
+            "data": {"updated_at": "not-a-date"},
+        },
+    )
+    assert response.status_code == 400
+    assert "updated_at" in response.json()["detail"]
+
+
+def test_mysql_batch_invalid_temporal_value_returns_400(client):
+    api_module.db_manager.mysql_adapter.query_range = Mock(
+        return_value=[{"symbol": "BTCUSDT"}]
+    )
+    api_module.db_manager.mysql_adapter.update.side_effect = TemporalValueError(
+        "Invalid datetime for column 'updated_at'"
+    )
+    response = client.post(
+        "/api/v1/mysql/positions/batch",
+        json={
+            "operations": [
+                {
+                    "type": "update",
+                    "filter": {"symbol": "BTCUSDT"},
+                    "data": {"updated_at": "not-a-date"},
+                }
+            ]
+        },
+    )
+    assert response.status_code == 400
+    assert "updated_at" in response.json()["detail"]["message"]

@@ -2,6 +2,8 @@
 Constants and configuration for the Petrosa Data Manager service.
 """
 
+import json
+import logging
 import os
 
 # Service information
@@ -10,6 +12,7 @@ SERVICE_VERSION = "1.0.0"
 
 # Environment
 ENVIRONMENT = os.getenv("ENVIRONMENT", "production")
+DEPLOYMENT_TIER = os.getenv("DEPLOYMENT_TIER", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 # NATS Configuration
@@ -46,6 +49,12 @@ MYSQL_PORT = int(os.getenv("MYSQL_PORT", os.getenv("POSTGRES_PORT", "3306")))
 MYSQL_USER = os.getenv("MYSQL_USER", os.getenv("POSTGRES_USER", "root"))
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", os.getenv("POSTGRES_PASSWORD", ""))
 MYSQL_DB = os.getenv("MYSQL_DB", os.getenv("POSTGRES_DB", "petrosa_data_manager"))
+MYSQL_SESSION_SQL_MODE = os.getenv(
+    "MYSQL_SESSION_SQL_MODE",
+    "STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE",
+)
+MYSQL_SESSION_WAIT_TIMEOUT = int(os.getenv("MYSQL_SESSION_WAIT_TIMEOUT", "120"))
+MYSQL_POOL_RECYCLE = max(1, MYSQL_SESSION_WAIT_TIMEOUT - 30)
 MYSQL_URI = os.getenv(
     "MYSQL_URI",
     f"mysql+pymysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DB}",
@@ -56,6 +65,14 @@ MONGODB_PORT = int(os.getenv("MONGODB_PORT", "27017"))
 MONGODB_USER = os.getenv("MONGODB_USER", "")
 MONGODB_PASSWORD = os.getenv("MONGODB_PASSWORD", "")
 MONGODB_DB = os.getenv("MONGODB_DB", "petrosa_data_manager")
+MONGODB_PRIMARY_MAX_POOL_SIZE = int(os.getenv("MONGODB_PRIMARY_MAX_POOL_SIZE", "8"))
+MONGODB_LEASE_MAX_POOL_SIZE = int(os.getenv("MONGODB_LEASE_MAX_POOL_SIZE", "2"))
+MONGODB_ANALYTICS_MAX_POOL_SIZE = int(os.getenv("MONGODB_ANALYTICS_MAX_POOL_SIZE", "8"))
+MONGODB_ANALYTICS_TIMEOUT_MS = int(os.getenv("MONGODB_ANALYTICS_TIMEOUT_MS", "5000"))
+MONGODB_LEASE_TIMEOUT_MS = int(os.getenv("MONGODB_LEASE_TIMEOUT_MS", "5000"))
+MONGODB_READINESS_MAX_POOL_SIZE = int(os.getenv("MONGODB_READINESS_MAX_POOL_SIZE", "1"))
+MONGODB_READINESS_TIMEOUT_MS = int(os.getenv("MONGODB_READINESS_TIMEOUT_MS", "5000"))
+CANDLE_MONGO_DATABASE = os.getenv("CANDLE_MONGO_DATABASE", "petrosa_data_manager")
 MONGODB_URL = os.getenv(
     "MONGODB_URL",
     f"mongodb://{MONGODB_USER}:{MONGODB_PASSWORD}@{MONGODB_HOST}:{MONGODB_PORT}/{MONGODB_DB}"
@@ -72,6 +89,15 @@ MONGODB_URL = os.getenv(
 # self-heal (MongoDBAdapter.ensure_indexes) and the standalone maintenance job
 # (data_manager.maintenance.intents_ttl_index) so they never disagree.
 INTENTS_TTL_SECONDS = int(os.getenv("MONGODB_INTENTS_TTL_SECONDS", "86400"))
+INTENTS_MYSQL_PERSIST_ENABLED = (
+    os.getenv("PETROSA_INTENTS_MYSQL_PERSIST_ENABLED", "true").lower() == "true"
+)
+ALERTS_MYSQL_PERSIST_ENABLED = (
+    os.getenv("PETROSA_ALERTS_MYSQL_PERSIST_ENABLED", "true").lower() == "true"
+)
+FUNDING_RATES_MYSQL_PERSIST_ENABLED = (
+    os.getenv("PETROSA_FUNDING_RATES_MYSQL_PERSIST_ENABLED", "true").lower() == "true"
+)
 
 # Alerts TTL retention (data-manager#271). The `alerts` audit-trail collection is
 # a write-only sink (alert_dispatcher._persist) with NO confirmed reader; on the
@@ -87,6 +113,44 @@ INTENTS_TTL_SECONDS = int(os.getenv("MONGODB_INTENTS_TTL_SECONDS", "86400"))
 # (data_manager.maintenance.intents_ttl_index) so they never disagree.
 ALERTS_TTL_SECONDS = int(os.getenv("MONGODB_ALERTS_TTL_SECONDS", "604800"))
 
+# CIO decisions TTL retention (2026-09-20). Unlike `signals`/`alerts`,
+# `cio_decisions` has confirmed live readers: `audit_evaluator.py`'s staleness
+# detector (30 min lookback), `api/routes/lifecycle.py`'s intents/decisions/
+# execution_events join, and `portfolio/state_service.py`'s point-in-time
+# reconstruction. The binding constraint is the join against `intents`, which
+# already expires at 1 day (INTENTS_TTL_SECONDS) — a lifecycle lookup can't
+# succeed past that anyway, so 1 day is the minimal window that keeps every
+# current read working (the staleness detector needs far less; state_at's
+# `recent_decisions` chain degrades gracefully, not incorrectly, for `at`
+# older than the window — see `PortfolioStateService.state_at`). MySQL
+# `cio_decisions` (see `mysql_adapter.py`, dual-written by
+# `decision_consumer.py`) is the unbounded permanent copy. Read by BOTH the
+# app-startup self-heal (MongoDBAdapter.ensure_indexes) and the standalone
+# maintenance job (data_manager.maintenance.intents_ttl_index) so they never
+# disagree — the same discipline that was missing for `signals` and let it
+# grow silently for 4 days.
+CIO_DECISIONS_TTL_SECONDS = int(os.getenv("MONGODB_CIO_DECISIONS_TTL_SECONDS", "86400"))
+
+# Monitoring history is operational data. MongoDB is the serving store; the
+# optional MySQL copy is for historic analysis only and is disabled by default.
+HEALTH_METRICS_TTL_SECONDS = int(os.getenv("HEALTH_METRICS_TTL_SECONDS", "2592000"))
+AUDIT_LOGS_TTL_SECONDS = int(os.getenv("AUDIT_LOGS_TTL_SECONDS", "2592000"))
+ANALYTICS_TTL_SECONDS = int(os.getenv("MONGODB_ANALYTICS_TTL_SECONDS", "259200"))
+ENABLE_REPORT_PRECOMPUTE = (
+    os.getenv("ENABLE_REPORT_PRECOMPUTE", "true").lower() == "true"
+)
+REPORT_SLIPPAGE_INTERVAL_SECONDS = int(
+    os.getenv("REPORT_SLIPPAGE_INTERVAL_SECONDS", "900")
+)
+REPORT_RISK_INTERVAL_SECONDS = int(os.getenv("REPORT_RISK_INTERVAL_SECONDS", "300"))
+REPORT_CALIBRATION_INTERVAL_SECONDS = int(
+    os.getenv("REPORT_CALIBRATION_INTERVAL_SECONDS", "900")
+)
+REPORT_CACHE_TTL_SECONDS = int(os.getenv("REPORT_CACHE_TTL_SECONDS", "604800"))
+MONITORING_MYSQL_COPY_ENABLED = (
+    os.getenv("PETROSA_MONITORING_MYSQL_COPY_ENABLED", "false").lower() == "true"
+)
+
 # Trades retention (data-manager#246). The `trades` collection (raw public-trade
 # ticks written directly by the binance-futures extractor) grows unbounded at
 # ~22 MB/day and drove the 4th Atlas M0 quota P0 (2026-07-01: 870k docs / ~349 MB,
@@ -96,12 +160,26 @@ ALERTS_TTL_SECONDS = int(os.getenv("MONGODB_ALERTS_TTL_SECONDS", "604800"))
 # lexicographic string comparison on the ISO-8601 `timestamp` field. Default 7 days;
 # revisit toward 3 days if raw ticks still trend toward the quota.
 TRADES_RETENTION_DAYS = int(os.getenv("TRADES_RETENTION_DAYS", "7"))
+HISTORIC_COPY_LAG_SECONDS = int(
+    os.getenv("MONGODB_HISTORIC_COPY_LAG_SECONDS", "172800")
+)
+HISTORIC_COPY_PROOF_ENABLED = (
+    os.getenv("MONGODB_HISTORIC_COPY_PROVEN", "false").lower() == "true"
+)
+EXECUTION_EVENTS_TTL_SECONDS = int(
+    os.getenv("MONGODB_EXECUTION_EVENTS_TTL_SECONDS", "2592000")
+)
+TRADES_TTL_SECONDS = max(
+    TRADES_RETENTION_DAYS * 86400,
+    HISTORIC_COPY_LAG_SECONDS + 86400,
+)
 
 # Feature Flags
 ENABLE_AUDITOR = os.getenv("ENABLE_AUDITOR", "true").lower() == "true"
 ENABLE_BACKFILLER = os.getenv("ENABLE_BACKFILLER", "true").lower() == "true"
 ENABLE_ANALYTICS = os.getenv("ENABLE_ANALYTICS", "true").lower() == "true"
 ENABLE_API = os.getenv("ENABLE_API", "true").lower() == "true"
+DM_LOOP_LAG_MONITOR = os.getenv("DM_LOOP_LAG_MONITOR", "false").lower() == "true"
 ENABLE_INTENT_CONSUMER = os.getenv("ENABLE_INTENT_CONSUMER", "true").lower() == "true"
 ENABLE_DECISION_CONSUMER = (
     os.getenv("ENABLE_DECISION_CONSUMER", "true").lower() == "true"
@@ -147,6 +225,27 @@ AUDIT_EVALUATOR_TICK_INTERVAL = int(os.getenv("AUDIT_EVALUATOR_TICK_INTERVAL", "
 # join completeness on each tick.
 AUDIT_EVALUATOR_LOOKBACK_S = int(os.getenv("AUDIT_EVALUATOR_LOOKBACK_S", "1800"))
 
+# Collection-staleness detector (petrosa-data-manager#300). The existing
+# consume-without-persist detector only catches messages RECEIVED from NATS
+# but not persisted — it cannot see an upstream producer (CIO/tradeengine)
+# going silent, because zero receipts minus zero persists is zero delta,
+# not a trip. This detector instead tracks the newest document's age per
+# collection so a stalled audit-persistence pipeline (source went silent,
+# not a data-manager bug) surfaces within one tick interval instead of
+# being found by a manual Atlas audit weeks later.
+AUDIT_STALENESS_COLLECTIONS = tuple(
+    name.strip()
+    for name in os.getenv(
+        "AUDIT_STALENESS_COLLECTIONS", "cio_decisions,execution_events,pnl_events"
+    ).split(",")
+    if name.strip()
+)
+# Threshold (seconds) beyond which a monitored collection's newest document
+# is considered stale. Default 1h — comfortably above normal quiet periods
+# (e.g. a ranging market with no EXECUTE decisions for a few ticks) while
+# still catching a multi-day freeze like #300 well before manual discovery.
+AUDIT_STALENESS_THRESHOLD_S = int(os.getenv("AUDIT_STALENESS_THRESHOLD_S", "3600"))
+
 # MongoDB logical-data-size gauge (data-manager#248) — producer half of the
 # Atlas M0 data-size leading-indicator alert (petrosa_k8s#905, dm#244 AC6).
 # Atlas M0's 512 MiB quota gates on LOGICAL uncompressed `dbStats().dataSize`
@@ -176,6 +275,13 @@ MONGO_DATA_SIZE_DATABASES = tuple(
 # Scheduling Configuration
 AUDIT_INTERVAL = int(os.getenv("AUDIT_INTERVAL", "300"))  # 5 minutes
 ANALYTICS_INTERVAL = int(os.getenv("ANALYTICS_INTERVAL", "900"))  # 15 minutes
+LEDGER_TIEOUT_SCHEDULER_ENABLED = (
+    os.getenv("LEDGER_TIEOUT_SCHEDULER_ENABLED", "true").lower() == "true"
+)
+LEDGER_TIEOUT_INTERVAL_SECONDS = int(
+    os.getenv("LEDGER_TIEOUT_INTERVAL_SECONDS", "3600")
+)
+LEDGER_TIEOUT_LOOKBACK_DAYS = int(os.getenv("LEDGER_TIEOUT_LOOKBACK_DAYS", "3"))
 HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", "60"))  # 1 minute
 INITIAL_STARTUP_DELAY = int(
     os.getenv("INITIAL_STARTUP_DELAY", "60")
@@ -185,6 +291,9 @@ INITIAL_STARTUP_DELAY = int(
 API_HOST = os.getenv("API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("API_PORT", "8000"))
 API_WORKERS = int(os.getenv("API_WORKERS", "4"))
+GENERIC_MYSQL_WRITES_ENABLED = (
+    os.getenv("DM_GENERIC_MYSQL_WRITES_ENABLED", "false").lower() == "true"
+)
 
 # Binance API Configuration (for backfilling)
 BINANCE_API_BASE_URL = os.getenv("BINANCE_API_BASE_URL", "https://api.binance.com")
@@ -210,6 +319,15 @@ DEFAULT_TREND_WINDOW = int(os.getenv("DEFAULT_TREND_WINDOW", "20"))
 # Health Check Configuration
 HEALTH_CHECK_PORT = int(os.getenv("HEALTH_CHECK_PORT", "8080"))
 METRICS_PORT = int(os.getenv("METRICS_PORT", "9090"))
+READINESS_MONGO_TIMEOUT_SECONDS = float(
+    os.getenv("READINESS_MONGO_TIMEOUT_SECONDS", "5.0")
+)
+READINESS_MYSQL_TIMEOUT_SECONDS = float(
+    os.getenv("READINESS_MYSQL_TIMEOUT_SECONDS", "1.0")
+)
+ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS = float(
+    os.getenv("ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", "5.0")
+)
 
 # OpenTelemetry Configuration
 OTEL_ENABLED = os.getenv("OTEL_ENABLED", "true").lower() == "true"
@@ -227,13 +345,30 @@ SUPPORTED_PAIRS = os.getenv(
 ).split(",")
 
 # Candle Database Configuration
-CANDLE_DATABASE_TYPE = os.getenv(
-    "CANDLE_DATABASE_TYPE",
-    os.getenv("DB_ADAPTER", os.getenv("EXTRACTOR_DB_ADAPTER", "mongodb")),
-).lower()
+CANDLE_DATABASE_TYPE = os.getenv("CANDLE_DATABASE_TYPE", "mongodb").lower()
+if CANDLE_DATABASE_TYPE not in {"mongodb", "mysql"}:
+    logging.error(
+        "Unsupported CANDLE_DATABASE_TYPE=%r; using mongodb", CANDLE_DATABASE_TYPE
+    )
+    CANDLE_DATABASE_TYPE = "mongodb"
 
-# Supported timeframes for candles
-SUPPORTED_TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
+KLINE_WRITER_VERSION = "data-manager"
+KLINE_WRITER_SOURCE = "data-manager-backfill"
+
+# Supported timeframes for candles.
+#
+# Exactly the set the MySQL klines extractor and gap-filler are configured to
+# fill (petrosa_k8s/k8s/data-extractor/klines-{extractor,gap-filler}-cronjob*.yaml):
+# 5m, 15m, 30m, 1h, d1. `1m` and `4h` were listed here historically but no
+# CronJob ever wrote them — their MySQL tables were created by the 2026-03-13
+# schema DDL and have held 0 rows ever since (migration 011 drops them).
+#
+# Do not widen this list without first adding the matching extractor/gap-filler
+# CronJob. The MySQL candle rollback path
+# (CANDLE_DATABASE_TYPE=CANDLE_DUAL_WRITE_ENABLED, constants.py) maps
+# `timeframe` straight to `klines_{tf}`, so a listed-but-unwritten timeframe
+# resolves to a table with no data.
+SUPPORTED_TIMEFRAMES = ["5m", "15m", "30m", "1h", "1d"]
 
 # Timeframes the *execution* path actually requests. Sourced from the shared
 # `SUPPORTED_INTERVALS` configmap key (k8s/shared/configmaps/petrosa-common-config.yaml)
@@ -253,7 +388,29 @@ SUPPORTED_INTERVALS = [
 # 265 candles (minervini_trend_template), 1.5x safety margin -> 400. Retention
 # (#274 AC3) must be at least as deep or a freshly cut-over collection would
 # shed candles it just backfilled.
-CANDLE_WARMUP_MIN_CANDLES = int(os.getenv("CANDLE_WARMUP_MIN_CANDLES", "400"))
+CANDLE_WARMUP_FALLBACK_CANDLES = int(
+    os.getenv(
+        "CANDLE_WARMUP_FALLBACK_CANDLES", os.getenv("CANDLE_WARMUP_MIN_CANDLES", "400")
+    )
+)
+CANDLE_WARMUP_MIN_CANDLES = CANDLE_WARMUP_FALLBACK_CANDLES
+CANDLE_WARMUP_MARGIN_CANDLES = int(os.getenv("CANDLE_WARMUP_MARGIN_CANDLES", "25"))
+CANDLE_WARMUP_ACTIVE_STRATEGIES = tuple(
+    strategy.strip()
+    for strategy in os.getenv("CANDLE_WARMUP_ACTIVE_STRATEGIES", "").split(",")
+    if strategy.strip()
+)
+try:
+    CANDLE_WARMUP_STRATEGY_LOOKBACKS = json.loads(
+        os.getenv(
+            "CANDLE_WARMUP_STRATEGY_LOOKBACKS",
+            '{"minervini_trend_template":{"1d":265}}',
+        )
+    )
+except (TypeError, ValueError, json.JSONDecodeError):
+    CANDLE_WARMUP_STRATEGY_LOOKBACKS = {}
+if not isinstance(CANDLE_WARMUP_STRATEGY_LOOKBACKS, dict):
+    CANDLE_WARMUP_STRATEGY_LOOKBACKS = {}
 
 # How stale the newest candle in a collection may be, expressed as a multiple
 # of the collection's own timeframe, before readiness fails. 3 intervals
@@ -278,6 +435,56 @@ CANDLE_WARMUP_TRIM_ENABLED = (
 )
 CANDLE_WARMUP_TRIM_FACTOR = float(os.getenv("CANDLE_WARMUP_TRIM_FACTOR", "1.5"))
 
+# --- Continuous warm-up backfill scheduler (#319) ------------------------
+# #275 shipped the warm-up backfill as a one-shot cutover tool. Gaps that form
+# AFTER the cutover were never refilled, so collections drift stale. The
+# scheduler re-runs the very same `run_backfill()` on a fixed cadence from
+# inside the long-lived data-manager process (leader-elected, so N replicas
+# still produce one writer).
+#
+# Off by default: it writes to MongoDB, and the standing operator rule after
+# four Atlas M0 quota P0s (k8s#783/#819/#881/#899) is that no new Mongo writer
+# is enabled implicitly. Enable per-environment via the ConfigMap. The write is
+# bounded regardless — the backfill trims every collection it touches back to
+# CANDLE_WARMUP_MIN_CANDLES * CANDLE_WARMUP_TRIM_FACTOR.
+ENABLE_CANDLE_WARMUP_SCHEDULER = (
+    os.getenv("ENABLE_CANDLE_WARMUP_SCHEDULER", "false").lower() == "true"
+)
+
+# Seconds between warm-up cycles. 3600 (hourly) comfortably beats the tightest
+# freshness budget in the grid (5m x CANDLE_WARMUP_FRESHNESS_INTERVALS = 15m)
+# for depth maintenance, while the per-cycle readiness gate means a healthy
+# grid costs 50 cheap count/latest queries and zero writes.
+CANDLE_WARMUP_SCHEDULER_INTERVAL = int(
+    os.getenv("CANDLE_WARMUP_SCHEDULER_INTERVAL", "3600")
+)
+
+# Delay before the first cycle, so the pod passes its readiness probe and the
+# database connections settle before a 50-collection sweep starts.
+CANDLE_WARMUP_SCHEDULER_INITIAL_DELAY = int(
+    os.getenv("CANDLE_WARMUP_SCHEDULER_INITIAL_DELAY", "300")
+)
+
+# Backoff applied after a cycle raises, so a persistently broken backend is
+# retried politely instead of hot-looping.
+CANDLE_WARMUP_SCHEDULER_ERROR_BACKOFF = int(
+    os.getenv("CANDLE_WARMUP_SCHEDULER_ERROR_BACKOFF", "300")
+)
+
+KLINES_MYSQL_FRESHNESS_INTERVAL_SECONDS = int(
+    os.getenv("KLINES_MYSQL_FRESHNESS_INTERVAL_SECONDS", "300")
+)
+
+# MySQL archive completeness is sampled hourly over the most recent 30 days by
+# default. Both values are configurable so operators can balance coverage and
+# the number of synchronous MySQL count queries per cycle.
+KLINES_MYSQL_COMPLETENESS_INTERVAL_SECONDS = int(
+    os.getenv("KLINES_MYSQL_COMPLETENESS_INTERVAL_SECONDS", "3600")
+)
+KLINES_MYSQL_COMPLETENESS_LOOKBACK_DAYS = int(
+    os.getenv("KLINES_MYSQL_COMPLETENESS_LOOKBACK_DAYS", "30")
+)
+
 # AC3 — no empty-read window. During the cutover the candle read path falls
 # back to the non-primary backend whenever the primary returns an empty or
 # short result, so execution never sees a starved candle window while Mongo is
@@ -285,6 +492,9 @@ CANDLE_WARMUP_TRIM_FACTOR = float(os.getenv("CANDLE_WARMUP_TRIM_FACTOR", "1.5"))
 # CANDLE_READ_FALLBACK_ENABLED=false restores single-backend reads.
 CANDLE_READ_FALLBACK_ENABLED = (
     os.getenv("CANDLE_READ_FALLBACK_ENABLED", "true").lower() == "true"
+)
+CANDLE_READINESS_COLLECTION_TIMEOUT_SECONDS = float(
+    os.getenv("CANDLE_READINESS_COLLECTION_TIMEOUT_SECONDS", "5")
 )
 
 # AC4 — rollback path. With dual-write enabled, candle writes land in BOTH
@@ -307,11 +517,29 @@ LEADER_ELECTION_TIMEOUT = int(os.getenv("LEADER_ELECTION_TIMEOUT", "30"))  # sec
 # Auto-Backfill Configuration
 ENABLE_AUTO_BACKFILL = os.getenv("ENABLE_AUTO_BACKFILL", "false").lower() == "true"
 MIN_AUTO_BACKFILL_GAP = int(
-    os.getenv("MIN_AUTO_BACKFILL_GAP", "3600")
-)  # seconds (1 hour)
+    os.getenv("MIN_AUTO_BACKFILL_GAP", str(MIN_GAP_SIZE_SECONDS))
+)
 MAX_AUTO_BACKFILL_JOBS = int(
     os.getenv("MAX_AUTO_BACKFILL_JOBS", "5")
 )  # concurrent jobs
+BACKFILL_EMPTY_COOLDOWN_THRESHOLD = int(
+    os.getenv("BACKFILL_EMPTY_COOLDOWN_THRESHOLD", "3")
+)
+BACKFILL_EMPTY_COOLDOWN_SECONDS = int(
+    os.getenv("BACKFILL_EMPTY_COOLDOWN_SECONDS", "3600")
+)
+
+# Backfill request queue (petrosa-data-manager#320)
+# In-memory queue used when the backfill orchestrator is unavailable.
+BACKFILL_QUEUE_MAX_SIZE = int(
+    os.getenv("BACKFILL_QUEUE_MAX_SIZE", "100")
+)  # max queued requests
+BACKFILL_QUEUE_MAX_RETRIES = int(
+    os.getenv("BACKFILL_QUEUE_MAX_RETRIES", "3")
+)  # max retries per request on flush
+BACKFILL_QUEUE_FLUSH_INTERVAL = int(
+    os.getenv("BACKFILL_QUEUE_FLUSH_INTERVAL", "60")
+)  # seconds between flush attempts
 
 # Duplicate Handling Configuration
 ENABLE_DUPLICATE_REMOVAL = (
@@ -356,3 +584,14 @@ SCHEMA_MAX_VERSIONS = int(os.getenv("SCHEMA_MAX_VERSIONS", "10"))
 SCHEMA_COMPATIBILITY_MODE = os.getenv(
     "SCHEMA_COMPATIBILITY_MODE", "BACKWARD"
 )  # BACKWARD, FORWARD, FULL, NONE
+
+# Streaming Gap Detection Configuration (data-manager#322)
+ENABLE_STREAMING_GAP_DETECTION = (
+    os.getenv("ENABLE_STREAMING_GAP_DETECTION", "true").lower() == "true"
+)
+STREAMING_GAP_DETECTION_INTERVAL = int(
+    os.getenv("STREAMING_GAP_DETECTION_INTERVAL", "60")
+)  # seconds: how often to log heartbeat
+STREAMING_GAP_DETECTION_REPORT_COOLDOWN = int(
+    os.getenv("STREAMING_GAP_DETECTION_REPORT_COOLDOWN", "30")
+)  # seconds: dedup window per (symbol, timeframe)

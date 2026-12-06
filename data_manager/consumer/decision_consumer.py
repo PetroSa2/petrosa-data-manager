@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -28,7 +29,9 @@ except ImportError:
 
 
 import constants
+from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.decision import DecisionEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -36,6 +39,26 @@ logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
 CIO_DECISIONS_COLLECTION = "cio_decisions"
+
+
+def _cio_decisions_mysql_persist_enabled() -> bool:
+    """Kill-switch for the `cio_decisions` MySQL dual-write:
+    ``PETROSA_CIO_DECISIONS_MYSQL_PERSIST_ENABLED``.
+
+    2026-09-20: Mongo `cio_decisions` was cut to a 1-day TTL (see
+    ``constants.CIO_DECISIONS_TTL_SECONDS``) since it has confirmed readers
+    that only need a bounded recent window (`audit_evaluator.py`,
+    `api/routes/lifecycle.py`, `portfolio/state_service.py`). MySQL
+    `cio_decisions` (`mysql_adapter.py`) is the unbounded permanent copy.
+    Independent of Mongo persistence — a MySQL outage must never block or
+    fail decision processing, and disabling this switch must never affect
+    the Mongo write.
+    """
+    return (
+        os.environ.get("PETROSA_CIO_DECISIONS_MYSQL_PERSIST_ENABLED", "true").lower()
+        == "true"
+    )
+
 
 _meter = get_meter(__name__)
 _METRIC_ATTRS = {"service": constants.OTEL_SERVICE_NAME, "consumer": "decision"}
@@ -83,6 +106,7 @@ class DecisionConsumer:
             maxsize=constants.MESSAGE_QUEUE_SIZE
         )
         self._processing_tasks: list[asyncio.Task] = []
+        self._mysql_persist_tasks: set[asyncio.Task[Any]] = set()
         self._owns_nats_client = nats_client is None
 
     async def start(self) -> bool:
@@ -129,6 +153,13 @@ class DecisionConsumer:
                 task.cancel()
             await asyncio.gather(*self._processing_tasks, return_exceptions=True)
 
+        if self._mysql_persist_tasks:
+            mysql_tasks = tuple(self._mysql_persist_tasks)
+            for task in mysql_tasks:
+                task.cancel()
+            await asyncio.gather(*mysql_tasks, return_exceptions=True)
+            self._mysql_persist_tasks.clear()
+
         if self.subscription:
             try:
                 await self.subscription.unsubscribe()
@@ -156,8 +187,9 @@ class DecisionConsumer:
             )
 
     async def _on_message(self, msg: Any) -> None:
+        receipt = time.perf_counter()
         try:
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
             logger.warning("Decision queue full; dropping message")
             decision_messages_failed.add(
@@ -169,11 +201,12 @@ class DecisionConsumer:
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    async with asyncio.timeout(1.0):
+                        msg, receipt = await self._message_queue.get()
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(
                         f"Error in decision worker {worker_id}: {e}", exc_info=True
@@ -185,81 +218,91 @@ class DecisionConsumer:
             pass
         logger.info(f"Decision worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
         # Use time.monotonic() instead of time.monotonic() — the
         # latter is deprecated in modern asyncio and silently fragile under
         # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
-
         try:
-            data = json.loads(msg.data.decode())
-        except (json.JSONDecodeError, AttributeError) as e:
-            logger.error(f"Failed to decode decision message: {e}")
-            decision_messages_failed.add(
-                1, {**_METRIC_ATTRS, "error_type": "json_decode"}
-            )
-            return
+            with observe_message(msg, subject):
+                try:
+                    data = json.loads(msg.data.decode())
+                except (json.JSONDecodeError, AttributeError) as e:
+                    logger.error(f"Failed to decode decision message: {e}")
+                    decision_messages_failed.add(
+                        1, {**_METRIC_ATTRS, "error_type": "json_decode"}
+                    )
+                    return
 
-        decision_messages_received.add(1, {**_METRIC_ATTRS, "subject": subject})
+                decision_messages_received.add(1, {**_METRIC_ATTRS, "subject": subject})
 
-        with NATSTracePropagator.create_span_from_message(
-            tracer,
-            data,
-            "persist_decision_event",
-            span_kind=trace.SpanKind.CONSUMER,
-        ) as span:
-            span.set_attribute("messaging.destination", subject)
+                with NATSTracePropagator.create_span_from_message(
+                    tracer,
+                    data,
+                    "persist_decision_event",
+                    span_kind=trace.SpanKind.CONSUMER,
+                ) as span:
+                    span.set_attribute("messaging.destination", subject)
 
-            event = DecisionEvent.from_nats_message(data, subject=subject)
-            if event is None:
-                span.set_attribute("message.invalid", True)
-                logger.warning(
-                    "invalid_decision_message_received",
-                    extra={"subject": subject, "raw_data": data},
-                )
-                decision_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
-                )
-                return
+                    event = DecisionEvent.from_nats_message(data, subject=subject)
+                    if event is None:
+                        span.set_attribute("message.invalid", True)
+                        logger.warning(
+                            "invalid_decision_message_received",
+                            extra={"subject": subject, "raw_data": data},
+                        )
+                        decision_messages_failed.add(
+                            1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
+                        )
+                        return
 
-            decision_attrs: dict[str, Any] = {
-                "decision_id": event.decision_id,
-                "strategy_id": event.strategy_id,
-            }
-            if event.symbol:
-                decision_attrs["symbol"] = event.symbol
-            if event.action:
-                decision_attrs["action"] = event.action
-            embedded_ctx = extract_decision_context_from_nats(data)
-            for k, v in embedded_ctx.items():
-                decision_attrs.setdefault(k, v)
-            set_decision_context(span, **decision_attrs)
+                    decision_attrs: dict[str, Any] = {
+                        "decision_id": event.decision_id,
+                        "strategy_id": event.strategy_id,
+                    }
+                    if event.symbol:
+                        decision_attrs["symbol"] = event.symbol
+                    if event.action:
+                        decision_attrs["action"] = event.action
+                    embedded_ctx = extract_decision_context_from_nats(data)
+                    for k, v in embedded_ctx.items():
+                        decision_attrs.setdefault(k, v)
+                    set_decision_context(span, **decision_attrs)
 
-            log_extra = {
-                "subject": subject,
-                "decision_id": event.decision_id,
-                "strategy_id": event.strategy_id,
-                "action": event.action,
-            }
+                    log_extra = {
+                        "subject": subject,
+                        "decision_id": event.decision_id,
+                        "strategy_id": event.strategy_id,
+                        "action": event.action,
+                    }
 
-            persisted = await self._persist(event)
-            if persisted:
-                decision_messages_persisted.add(1, _METRIC_ATTRS)
-                logger.debug("decision_persisted", extra=log_extra)
-                span.set_status(trace.Status(trace.StatusCode.OK))
-            else:
-                decision_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "persistence"}
-                )
-                logger.warning("decision_persistence_skipped", extra=log_extra)
-                span.set_attribute("persistence.skipped", True)
+                    persisted = await self._persist(event)
+                    if persisted:
+                        decision_messages_persisted.add(1, _METRIC_ATTRS)
+                        logger.debug("decision_persisted", extra=log_extra)
+                        span.set_status(trace.Status(trace.StatusCode.OK))
+                    else:
+                        decision_messages_failed.add(
+                            1, {**_METRIC_ATTRS, "error_type": "persistence"}
+                        )
+                        logger.warning("decision_persistence_skipped", extra=log_extra)
+                        span.set_attribute("persistence.skipped", True)
 
+        finally:
             decision_processing_time.record(
-                time.monotonic() - start_time, _METRIC_ATTRS
+                time.perf_counter() - start_time, _METRIC_ATTRS
             )
+
+    def _schedule_mysql_dual_write(self, event: DecisionEvent) -> None:
+        task = asyncio.create_task(self._dual_write_mysql(event))
+        self._mysql_persist_tasks.add(task)
+        task.add_done_callback(self._mysql_persist_tasks.discard)
 
     async def _persist(self, event: DecisionEvent) -> bool:
+        if _cio_decisions_mysql_persist_enabled():
+            self._schedule_mysql_dual_write(event)
+
         adapter = (
             getattr(self.db_manager, "mongodb_adapter", None)
             if self.db_manager
@@ -289,3 +332,28 @@ class DecisionConsumer:
         except Exception as e:
             logger.error(f"Failed to persist decision {event.decision_id}: {e}")
             return False
+
+    async def _dual_write_mysql(self, event: DecisionEvent) -> None:
+        """Best-effort dual-write of a decision into the durable MySQL
+        historic store (``mysql_adapter.py`` ``cio_decisions`` table). Never
+        raises — a MySQL hiccup must not block or fail decision processing,
+        which remains driven by the primary, synchronous Mongo write.
+        """
+        mysql_adapter = (
+            getattr(self.db_manager, "mysql_adapter", None) if self.db_manager else None
+        )
+        if mysql_adapter is None:
+            return
+        try:
+            await asyncio.to_thread(
+                mysql_adapter.write, [event], CIO_DECISIONS_COLLECTION
+            )
+        except Exception:
+            metrics.MYSQL_PERSIST_FAILURES.labels(
+                collection=CIO_DECISIONS_COLLECTION
+            ).inc()
+            logger.error(
+                "MySQL cio_decisions dual-write failed for decision %s",
+                event.decision_id,
+                exc_info=True,
+            )

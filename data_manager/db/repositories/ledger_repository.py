@@ -1,0 +1,839 @@
+"""Insert-only MySQL repository for exchange ledger snapshots."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from time import monotonic
+from typing import Any
+
+from sqlalchemy import text
+
+from data_manager.db.repositories.base_repository import BaseRepository
+from data_manager.services.ledger_tolerance import (
+    FALLBACK_CUMULATIVE,
+    ExchangeInfoCache,
+    calculate_tolerance,
+    fallback_limits,
+)
+
+logger = logging.getLogger(__name__)
+_exchange_info = ExchangeInfoCache()
+
+
+def _as_day(value: Any) -> date:
+    """Normalize driver-native and ISO-8601 database dates for tie-out keys."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+#: Position statuses that mean the entry order is closed (MySQL and Mongo position tables alike). The frozen MySQL
+#: ``positions`` table records both real strategy exits and the older reconciler's closures as ``closed``, so it keeps
+#: reading all three.
+CLOSED_POSITION_STATUSES = ("closed", "closed_externally", "reconciled_to_exchange")
+#: Live closes that carry NO strategy exit, which the round book must treat as ledger-closed because no exit fill
+#: will consume the lot: a ghost/external close or an open-row reconciler close. A plain ``closed`` row is a real
+#: strategy exit (its exit fill already consumed the lot), so counting it here again would hide a lot that FIFO left
+#: open when the fill and the stored ``position_id`` disagree (petrosa-data-manager#603 F1 follow-up).
+EXTERNAL_CLOSE_POSITION_STATUSES = ("closed_externally", "reconciled_to_exchange")
+# Bound the live overlay read and leave one sentinel row to detect truncation.
+LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT = 100_000
+# 400 meant one round trip per 400 ids on the primary client that also carries the position writes (#968).
+LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 5000
+#: Open row quantity and exchange quantity are tied within this difference.
+QUANTITY_TOLERANCE = Decimal("0.000000001")
+
+
+class LedgerRepository(BaseRepository):
+    """Persist ledger revisions without update or delete methods."""
+
+    def _run(self, statement: str, params: dict[str, Any] | None = None):
+        if self.mysql is None:
+            raise RuntimeError("MySQL is not available")
+        engine = self.mysql._ensure_connected()
+        with engine.begin() as connection:
+            return connection.execute(text(statement), params or {})
+
+    @staticmethod
+    def economic_hash(payload: dict[str, Any]) -> str:
+        economic = {
+            "rows": payload["rows"],
+            "row_count": payload["row_count"],
+            "last_income_time_ms": payload.get("last_income_time_ms"),
+            "is_final": payload["is_final"],
+        }
+        encoded = json.dumps(economic, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def latest_day(self, day: str) -> dict[str, Any] | None:
+        result = (
+            self._run(
+                "SELECT * FROM ledger_exchange_day_revision "
+                "WHERE day=:day ORDER BY revision DESC LIMIT 1",
+                {"day": day},
+            )
+            .mappings()
+            .first()
+        )
+        return dict(result) if result else None
+
+    def next_revision(self, day: str) -> int:
+        result = self._run(
+            "SELECT COALESCE(MAX(revision), 0) + 1 AS revision "
+            "FROM ledger_exchange_day_revision WHERE day=:day",
+            {"day": day},
+        ).scalar_one()
+        return int(result)
+
+    def insert_day(
+        self, payload: dict[str, Any], received_at: datetime
+    ) -> dict[str, Any]:
+        day = payload["day"]
+        payload_hash = self.economic_hash(payload)
+        latest = self.latest_day(day)
+        if latest and latest["payload_hash"] == payload_hash:
+            return {
+                "day": day,
+                "revision": int(latest["revision"]),
+                "created": False,
+                "restated": False,
+            }
+        revision = self.next_revision(day)
+        self._run(
+            "INSERT INTO ledger_exchange_day_revision "
+            "(day, revision, wallet_balance, balance_as_of_ms, income_after_day_end, "
+            "is_final, row_count, first_income_time_ms, last_income_time_ms, payload_hash, "
+            "source_run_id, received_at) VALUES "
+            "(:day,:revision,:wallet_balance,:balance_as_of_ms,:income_after_day_end,"
+            ":is_final,:row_count,:first_income_time_ms,:last_income_time_ms,:payload_hash,"
+            ":source_run_id,:received_at)",
+            {
+                "day": day,
+                "revision": revision,
+                "wallet_balance": Decimal(payload["wallet_balance"]),
+                "balance_as_of_ms": payload.get("balance_as_of_ms"),
+                "income_after_day_end": json.dumps(
+                    payload.get("income_after_day_end", {}), sort_keys=True
+                ),
+                "is_final": payload["is_final"],
+                "row_count": payload["row_count"],
+                "first_income_time_ms": payload.get("first_income_time_ms"),
+                "last_income_time_ms": payload.get("last_income_time_ms"),
+                "payload_hash": payload_hash,
+                "source_run_id": payload["source_run_id"],
+                "received_at": received_at,
+            },
+        )
+        columns = (
+            "realized_pnl",
+            "commission",
+            "funding_fee",
+            "transfer",
+            "commission_rebate",
+            "api_rebate",
+            "insurance_clear",
+            "auto_exchange",
+            "other_unnamed",
+        )
+        for row in payload["rows"]:
+            values = {name: Decimal("0") for name in columns}
+            for income_type, amount in row["income_by_type"].items():
+                values[
+                    {
+                        "REALIZED_PNL": "realized_pnl",
+                        "COMMISSION": "commission",
+                        "FUNDING_FEE": "funding_fee",
+                        "TRANSFER": "transfer",
+                        "COMMISSION_REBATE": "commission_rebate",
+                        "API_REBATE": "api_rebate",
+                        "INSURANCE_CLEAR": "insurance_clear",
+                        "AUTO_EXCHANGE": "auto_exchange",
+                    }.get(income_type, "other_unnamed")
+                ] += Decimal(amount)
+            self._run(
+                "INSERT INTO ledger_exchange_daily "
+                "(day,revision,symbol,asset,realized_pnl,commission,funding_fee,transfer,"
+                "commission_rebate,api_rebate,insurance_clear,auto_exchange,other_unnamed,"
+                "income_by_type) VALUES (:day,:revision,:symbol,:asset,:realized_pnl,:commission,"
+                ":funding_fee,:transfer,:commission_rebate,:api_rebate,:insurance_clear,"
+                ":auto_exchange,:other_unnamed,:income_by_type)",
+                {
+                    "day": day,
+                    "revision": revision,
+                    "symbol": row.get("symbol") or "",
+                    "asset": row["asset"],
+                    **values,
+                    "income_by_type": json.dumps(row["income_by_type"], sort_keys=True),
+                },
+            )
+        if latest and latest["is_final"]:
+            self._run(
+                "INSERT INTO ledger_exchange_metrics (metric, value) VALUES "
+                "('ledger_final_day_restated_total', 1) ON DUPLICATE KEY UPDATE value=value+1"
+            )
+        return {
+            "day": day,
+            "revision": revision,
+            "created": True,
+            "restated": bool(latest and latest["is_final"]),
+        }
+
+    def put_positions(
+        self, payload: dict[str, Any], received_at: datetime
+    ) -> dict[str, Any]:
+        content = {"rows": payload["rows"]}
+        digest = hashlib.sha256(
+            json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        latest = (
+            self._run(
+                "SELECT * FROM ledger_exchange_positions_snapshot ORDER BY as_of_ms DESC LIMIT 1"
+            )
+            .mappings()
+            .first()
+        )
+        heartbeat = int(os.getenv("LEDGER_POSITIONS_HEARTBEAT_SECONDS", "60"))
+        if (
+            latest
+            and latest["payload_hash"] == digest
+            and int(payload["as_of_ms"]) - int(latest["as_of_ms"]) < heartbeat * 1000
+        ):
+            return {"as_of_ms": payload["as_of_ms"], "created": False}
+        self._run(
+            "INSERT INTO ledger_exchange_positions_snapshot "
+            "(as_of_ms,position_count,source_run_id,payload_hash,received_at) "
+            "VALUES (:as_of_ms,:position_count,:source_run_id,:payload_hash,:received_at)",
+            {
+                "as_of_ms": payload["as_of_ms"],
+                "position_count": len(payload["rows"]),
+                "source_run_id": payload["source_run_id"],
+                "payload_hash": digest,
+                "received_at": received_at,
+            },
+        )
+        for row in payload["rows"]:
+            self._run(
+                "INSERT INTO ledger_exchange_positions "
+                "(as_of_ms,symbol,position_side,quantity,entry_price,mark_price,unrealized_pnl) "
+                "VALUES (:as_of_ms,:symbol,:position_side,:quantity,:entry_price,:mark_price,:unrealized_pnl)",
+                {
+                    "as_of_ms": payload["as_of_ms"],
+                    **{
+                        k: Decimal(row[k])
+                        for k in (
+                            "quantity",
+                            "entry_price",
+                            "mark_price",
+                            "unrealized_pnl",
+                        )
+                    },
+                    "symbol": row["symbol"],
+                    "position_side": row["position_side"],
+                },
+            )
+        return {"as_of_ms": payload["as_of_ms"], "created": True}
+
+    def wallet_series(self, first: date, last: date) -> list[dict[str, Any]]:
+        """The latest revision of each ledger day: wallet balance, the day's transfers and the balance time.
+
+        Read-only. ``transfer`` is the day's deposits and withdrawals, so a consumer can take them out of
+        the balance change.
+        """
+        rows = (
+            self._run(
+                "SELECT r.day, r.wallet_balance, r.balance_as_of_ms, r.is_final, "
+                "COALESCE(SUM(e.transfer), 0) AS transfer "
+                "FROM ledger_exchange_day_revision r "
+                "JOIN (SELECT day, MAX(revision) AS revision FROM ledger_exchange_day_revision "
+                "GROUP BY day) m ON m.day = r.day AND m.revision = r.revision "
+                "LEFT JOIN ledger_exchange_daily e ON e.day = r.day AND e.revision = r.revision "
+                "WHERE r.day BETWEEN :first AND :last "
+                "GROUP BY r.day, r.revision, r.wallet_balance, r.balance_as_of_ms, r.is_final "
+                "ORDER BY r.day",
+                {"first": first, "last": last},
+            )
+            .mappings()
+            .all()
+        )
+        return [
+            {
+                "day": row["day"],
+                "wallet_balance": str(row["wallet_balance"]),
+                "balance_as_of_ms": row["balance_as_of_ms"],
+                "is_final": bool(row["is_final"]),
+                "transfer": str(row["transfer"]),
+            }
+            for row in rows
+        ]
+
+    def funding_by_symbol_day(
+        self, first: date, last: date
+    ) -> tuple[dict[tuple[str, date], Decimal], set[date]]:
+        """Return latest-revision exchange funding by symbol and UTC day."""
+
+        params = {"first": first, "last": last}
+        present = {
+            _as_day(row["day"])
+            for row in self._run(
+                "SELECT DISTINCT day FROM ledger_exchange_day_revision "
+                "WHERE day BETWEEN :first AND :last",
+                params,
+            )
+            .mappings()
+            .all()
+        }
+        rows = (
+            self._run(
+                "SELECT e.day AS day, e.symbol AS symbol, SUM(e.funding_fee) AS funding_fee "
+                "FROM ledger_exchange_daily e JOIN ("
+                "SELECT day, MAX(revision) AS revision FROM ledger_exchange_day_revision "
+                "WHERE day BETWEEN :first AND :last GROUP BY day) m "
+                "ON m.day = e.day AND m.revision = e.revision "
+                "GROUP BY e.day, e.symbol",
+                params,
+            )
+            .mappings()
+            .all()
+        )
+        funding = {
+            (str(row["symbol"]), _as_day(row["day"])): Decimal(str(row["funding_fee"]))
+            for row in rows
+            if row["symbol"]
+        }
+        return funding, present
+
+    def tieout(self, first: date, last: date) -> dict[str, Any]:
+        """Build a bounded daily comparison from the latest exchange revisions."""
+        days = (
+            self._run(
+                "SELECT r.*, COALESCE(SUM(e.realized_pnl),0) realized_pnl, COALESCE(SUM(e.commission),0) commission, "
+                "COALESCE(SUM(e.funding_fee),0) funding_fee, COALESCE(SUM(e.transfer+e.commission_rebate+e.api_rebate+e.insurance_clear+e.auto_exchange+e.other_unnamed),0) other_income_total "
+                "FROM ledger_exchange_day_revision r JOIN (SELECT day, MAX(revision) revision FROM ledger_exchange_day_revision WHERE day BETWEEN :first AND :last GROUP BY day) latest ON latest.day=r.day AND latest.revision=r.revision "
+                "LEFT JOIN ledger_exchange_daily e ON e.day=r.day AND e.revision=r.revision GROUP BY r.day,r.revision ORDER BY r.day",
+                {"first": first, "last": last},
+            )
+            .mappings()
+            .all()
+        )
+        pnl = (
+            self._run(
+                "SELECT date, daily_pnl FROM daily_pnl WHERE date BETWEEN :first AND :last",
+                {"first": first, "last": last},
+            )
+            .mappings()
+            .all()
+        )
+        pnl_by_day = {
+            _as_day(row["date"]).isoformat(): Decimal(str(row["daily_pnl"]))
+            for row in pnl
+        }
+        fills_by_day: dict[str, list[dict[str, Any]]] = {}
+        try:
+            fills = (
+                self._run(
+                    "SELECT symbol, quantity, commission, commission_asset, trade_time "
+                    "FROM trades WHERE trade_time >= :first AND trade_time < :after",
+                    {
+                        "first": datetime.combine(first, datetime.min.time()),
+                        "after": datetime.combine(
+                            last + timedelta(days=1), datetime.min.time()
+                        ),
+                    },
+                )
+                .mappings()
+                .all()
+            )
+        except IndexError:
+            fills_by_day = {}
+        else:
+            for fill in fills:
+                item = dict(fill)
+                symbol = item.get("symbol")
+                try:
+                    filters = _exchange_info.get(symbol) if symbol else None
+                except (OSError, ValueError):
+                    filters = None
+                if filters:
+                    item.update(filters)
+                fills_by_day.setdefault(
+                    _as_day(item["trade_time"]).isoformat(), []
+                ).append(item)
+        result, cumulative = [], Decimal("0")
+        trailing_variances: list[Decimal] = []
+        fallback = fallback_limits()
+        known = {_as_day(row["day"]).isoformat(): row for row in days}
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
+            key, row = day.isoformat(), known.get(day.isoformat())
+            exchange = (
+                Decimal(str(row["realized_pnl"])) + Decimal(str(row["commission"]))
+                if row
+                else Decimal("0")
+            )
+            ledger = pnl_by_day.get(key)
+            variance = ledger - exchange if ledger is not None else Decimal("0")
+            cumulative += variance
+            tolerance = calculate_tolerance(
+                (row.get("fills", []) if row else []) + fills_by_day.get(key, []),
+                trailing_variances,
+                fallback=Decimal(fallback["daily"]),
+            )
+            day_fills = (row.get("fills", []) if row else []) + fills_by_day.get(
+                key, []
+            )
+            fills_by_symbol: dict[str, list[dict[str, Any]]] = {}
+            for fill in day_fills:
+                symbol = str(fill.get("symbol", "unknown"))
+                fills_by_symbol.setdefault(symbol, []).append(fill)
+            symbol_exchange = {
+                symbol: sum(
+                    (
+                        Decimal(str(fill.get("realized_pnl", 0)))
+                        + Decimal(str(fill.get("commission", 0)))
+                    )
+                    for fill in symbol_fills
+                )
+                for symbol, symbol_fills in fills_by_symbol.items()
+            }
+            symbol_tolerances = {
+                symbol: calculate_tolerance(
+                    symbol_fills,
+                    trailing_variances,
+                    fallback=Decimal(fallback["daily"]),
+                )
+                for symbol, symbol_fills in fills_by_symbol.items()
+            }
+            cumulative_samples = (trailing_variances + [variance])[-30:]
+            cumulative_tolerance = max(
+                FALLBACK_CUMULATIVE,
+                Decimal(
+                    calculate_tolerance(
+                        [], cumulative_samples, fallback=FALLBACK_CUMULATIVE
+                    )["amount"]
+                ),
+            )
+            status = (
+                "incomplete"
+                if row is None or ledger is None
+                else ("tied" if variance == 0 else "unconfigured")
+            )
+            is_break = abs(variance) > Decimal(tolerance["amount"])
+            if is_break:
+                status = "break"
+            result.append(
+                {
+                    "day": key,
+                    "realized_and_fees": {
+                        "exchange": str(exchange),
+                        "ledger": str(ledger) if ledger is not None else None,
+                        "variance": str(variance),
+                    },
+                    "funding": {
+                        "exchange": str(row["funding_fee"]) if row else "0",
+                        "ledger": None,
+                        "status": "unbooked_by_design",
+                    },
+                    "other_income_total": str(row["other_income_total"])
+                    if row
+                    else "0",
+                    "unexplained": str(variance),
+                    "attribution": {
+                        "by_symbol": {
+                            symbol: {
+                                "exchange_realized_and_fees": str(amount),
+                                "ledger_realized_and_fees": None,
+                                "unexplained": None,
+                            }
+                            for symbol, amount in symbol_exchange.items()
+                        },
+                        "method": "exchange fills grouped by symbol; ledger daily P&L is not symbol-labelled",
+                    },
+                    "cumulative_variance": str(cumulative),
+                    "tolerance": {
+                        "daily": tolerance,
+                        "symbol_days": symbol_tolerances,
+                        "cumulative": {
+                            "amount": str(cumulative_tolerance),
+                            "source": (
+                                "source: variance"
+                                if len(cumulative_samples) >= 30
+                                else "source: fallback"
+                            ),
+                        },
+                        "per_item": {
+                            "amount": fallback["per_item"],
+                            "source": "source: fallback",
+                        },
+                    },
+                    "break": is_break,
+                    "status": status,
+                    "roll_forward": {
+                        "difference_class": "provisional"
+                        if row and not row["is_final"]
+                        else "opening_missing"
+                    },
+                }
+            )
+            trailing_variances.append(variance)
+        return {
+            "from": first.isoformat(),
+            "to": last.isoformat(),
+            "incomplete": (
+                not days
+                or not pnl
+                or any(day["status"] == "incomplete" for day in result)
+            ),
+            "source_status": {
+                "exchange": "available" if days else "empty",
+                "ledger": "available" if pnl else "empty",
+            },
+            "days": result,
+            "cumulative_variance": str(cumulative),
+        }
+
+    async def live_closed_entry_order_ids_for_tieout(self) -> set[str]:
+        """The live closed-entry ids, read on the caller's event loop (the Motor client's loop).
+
+        The same semantics as the old in-thread read: empty when Mongo is absent in historic-only mode, else
+        raise when Mongo is unavailable.
+        """
+        if self.mongodb is None:
+            if getattr(self, "historic_only", False):
+                return set()
+            raise RuntimeError("MongoDB is not available")
+        return await self.live_closed_entry_order_ids()
+
+    async def positions_tieout_on_loop(self) -> dict[str, Any]:
+        """``positions_tieout`` with its Motor read on the running loop and its MySQL work in a thread.
+
+        Running the Motor read from a worker thread (``asyncio.run`` inside ``to_thread``) failed every
+        time with "Future attached to a different loop" (petrosa-data-manager#837).
+        """
+        if self.mongodb is None:
+            external_close_ids: set[str] | None = None
+        else:
+            external_close_ids = await self.live_closed_entry_order_ids_for_tieout()
+        return await asyncio.to_thread(
+            self.positions_tieout, external_close_ids=external_close_ids
+        )
+
+    def positions_tieout(
+        self, *, external_close_ids: set[str] | None = None
+    ) -> dict[str, Any]:
+        """Compare latest exchange positions with open historic rows.
+
+        ``external_close_ids``: the live closed-entry ids, read beforehand on the event loop
+        (``positions_tieout_on_loop``). Without them this method is only valid when Mongo is absent.
+        """
+        if external_close_ids is None:
+            if self.mongodb is not None:
+                # Never read Motor from here: this runs in a worker thread (#837).
+                raise RuntimeError(
+                    "positions_tieout needs external_close_ids read on the event loop; "
+                    "use positions_tieout_on_loop()"
+                )
+            external_close_ids = set()
+        snapshot = (
+            self._run(
+                "SELECT * FROM ledger_exchange_positions_snapshot ORDER BY as_of_ms DESC LIMIT 1"
+            )
+            .mappings()
+            .first()
+        )
+        if not snapshot:
+            return {
+                "incomplete": True,
+                "source_status": {
+                    "exchange": "unavailable",
+                    "ledger": "not_read",
+                },
+                "ledger_open_rows": [],
+                "exchange_positions": [],
+                "phantom_rows": [],
+                "quantity_tieout": [],
+                "quantity_mismatches": [],
+            }
+        exchange = (
+            self._run(
+                "SELECT symbol, position_side, quantity FROM ledger_exchange_positions WHERE as_of_ms=:as_of_ms",
+                {"as_of_ms": snapshot["as_of_ms"]},
+            )
+            .mappings()
+            .all()
+        )
+
+        ledger = (
+            self._run(
+                "SELECT entry_order_id, symbol, position_side, quantity "
+                "FROM positions WHERE status IN ('open','partially_closed')"
+            )
+            .mappings()
+            .all()
+        )
+        exchange_quantities: dict[tuple[str, str], Decimal] = {}
+        exchange_rows = []
+        for row in exchange:
+            side = {"BUY": "LONG", "SELL": "SHORT"}.get(
+                str(row["position_side"]).upper(), str(row["position_side"]).upper()
+            )
+            key = (row["symbol"], side)
+            exchange_quantities[key] = exchange_quantities.get(key, Decimal("0")) + abs(
+                Decimal(str(row["quantity"] or 0))
+            )
+            exchange_rows.append(
+                {
+                    "symbol": row["symbol"],
+                    "position_side": side,
+                    "exchange_positions": 1,
+                    "quantity": str(row["quantity"]),
+                }
+            )
+        grouped: dict[tuple[str, str], int] = {}
+        ledger_quantity: dict[tuple[str, str], Decimal] = {}
+        for row in ledger:
+            if str(row.get("entry_order_id") or "") in external_close_ids:
+                continue
+            side = {"BUY": "LONG", "SELL": "SHORT"}.get(
+                str(row["position_side"]).upper(), str(row["position_side"]).upper()
+            )
+            grouped[(row["symbol"], side)] = grouped.get((row["symbol"], side), 0) + 1
+            ledger_quantity[(row["symbol"], side)] = ledger_quantity.get(
+                (row["symbol"], side), Decimal("0")
+            ) + Decimal(str(row["quantity"] or 0))
+        open_rows = [
+            {"symbol": s, "position_side": side, "ledger_open_rows": count}
+            for (s, side), count in grouped.items()
+        ]
+        phantom = [
+            row
+            for row in open_rows
+            if (row["symbol"], row["position_side"]) not in exchange_quantities
+        ]
+        # Quantities, not only row counts (petrosa-tradeengine#739): tradeengine writes one row per entry
+        # while the exchange holds one netted position per (symbol, side), so counts always differ; the
+        # open quantity of the rows has to equal the exchange quantity.
+        quantity_tieout = []
+        for key in sorted(set(ledger_quantity) | set(exchange_quantities)):
+            ledger_qty = ledger_quantity.get(key, Decimal("0"))
+            exchange_qty = exchange_quantities.get(key, Decimal("0"))
+            difference = ledger_qty - exchange_qty
+            if abs(difference) <= QUANTITY_TOLERANCE:
+                status = "tied"
+                explanation = (
+                    "Ledger and exchange quantities match within the 0.01 tolerance."
+                )
+            elif difference > 0:
+                status = "ledger_exceeds_exchange"
+                explanation = "Ledger open quantity exceeds the exchange quantity."
+            else:
+                status = "exchange_exceeds_ledger"
+                explanation = "Exchange quantity exceeds the ledger open quantity."
+            quantity_tieout.append(
+                {
+                    "symbol": key[0],
+                    "position_side": key[1],
+                    "ledger_open_rows": grouped.get(key, 0),
+                    "ledger_open_quantity": str(ledger_qty),
+                    "exchange_quantity": str(exchange_qty),
+                    "difference": str(difference),
+                    "status": status,
+                    "explanation": explanation,
+                }
+            )
+        return {
+            "incomplete": not exchange or not ledger,
+            "source_status": {
+                "exchange": "available" if exchange else "empty",
+                "ledger": "available" if ledger else "empty",
+            },
+            "as_of_ms": snapshot["as_of_ms"],
+            "ledger_open_rows": open_rows,
+            "exchange_positions": exchange_rows,
+            "phantom_rows": phantom,
+            "quantity_tieout": quantity_tieout,
+            "quantity_mismatches": [
+                row for row in quantity_tieout if row["status"] != "tied"
+            ],
+        }
+
+    def round_overlay_snapshot(self) -> dict[str, Any] | None:
+        """Read the latest full exchange position snapshot without changing ledger state."""
+        snapshot = (
+            self._run(
+                "SELECT as_of_ms FROM ledger_exchange_positions_snapshot "
+                "ORDER BY as_of_ms DESC LIMIT 1"
+            )
+            .mappings()
+            .first()
+        )
+        if not snapshot:
+            return {"as_of_ms": None, "rows": []}
+        as_of_ms = snapshot.get("as_of_ms")
+        if as_of_ms is None:
+            return {"as_of_ms": None, "rows": []}
+        rows = (
+            self._run(
+                "SELECT symbol, position_side, quantity FROM ledger_exchange_positions "
+                "WHERE as_of_ms=:as_of_ms",
+                {"as_of_ms": as_of_ms},
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            "as_of_ms": int(as_of_ms),
+            "rows": [dict(row) for row in rows],
+        }
+
+    def round_exchange_history(self) -> dict[str, Any]:
+        """Read the exchange position snapshot series after the cut-over.
+
+        The cut-over is the first stored exchange snapshot: before it there is no exchange history, so a
+        synthetic close there is excluded rather than mis-priced. The tagged union keeps the three
+        logical reads in one MySQL round trip while preserving the existing response shape.
+        """
+        _version, history = self.round_exchange_history_with_version()
+        return history
+
+    def round_exchange_history_with_version(
+        self,
+    ) -> tuple[tuple[int | None, int | None, int], dict[str, Any]]:
+        """Read exchange history and derive its cache identity in one MySQL round trip."""
+        rows = (
+            self._run(
+                "SELECT 'snapshot' AS row_kind, as_of_ms, NULL AS symbol, "
+                "NULL AS position_side, NULL AS quantity, NULL AS mark_price "
+                "FROM ledger_exchange_positions_snapshot "
+                "UNION ALL "
+                "SELECT 'position' AS row_kind, as_of_ms, symbol, position_side, "
+                "quantity, mark_price FROM ledger_exchange_positions "
+                "WHERE as_of_ms >= ("
+                "SELECT MIN(as_of_ms) FROM ledger_exchange_positions_snapshot"
+                ") ORDER BY as_of_ms"
+            )
+            .mappings()
+            .all()
+        )
+        snapshot_rows = [row for row in rows if row["row_kind"] == "snapshot"]
+        if not snapshot_rows:
+            return (None, None, 0), {"cut_over_ms": None, "snapshots": []}
+        cut_over_ms = min(int(row["as_of_ms"]) for row in snapshot_rows)
+        snapshot_times = [
+            int(row["as_of_ms"]) for row in snapshot_rows if row["as_of_ms"] is not None
+        ]
+        snapshots: dict[int, dict[str, Any]] = {
+            int(row["as_of_ms"]): {"as_of_ms": int(row["as_of_ms"]), "rows": []}
+            for row in snapshot_rows
+            if row["as_of_ms"] is not None
+        }
+        for row in rows:
+            if row["row_kind"] != "position":
+                continue
+            as_of_ms = int(row["as_of_ms"])
+            snapshot = snapshots.setdefault(
+                as_of_ms, {"as_of_ms": as_of_ms, "rows": []}
+            )
+            snapshot["rows"].append(
+                {
+                    "symbol": row["symbol"],
+                    "position_side": row["position_side"],
+                    "quantity": row["quantity"],
+                    "mark_price": row["mark_price"],
+                }
+            )
+        return (
+            (cut_over_ms, max(snapshot_times), len(set(snapshot_times))),
+            {
+                "cut_over_ms": cut_over_ms,
+                "snapshots": [snapshots[key] for key in sorted(snapshots)],
+            },
+        )
+
+    def round_exchange_history_version(self) -> tuple[int | None, int | None, int]:
+        """Return the snapshot identity used to reuse the exchange-history read."""
+        row = (
+            self._run(
+                "SELECT MIN(as_of_ms) AS earliest, MAX(as_of_ms) AS latest, "
+                "COUNT(DISTINCT as_of_ms) AS snapshot_count "
+                "FROM ledger_exchange_positions_snapshot"
+            )
+            .mappings()
+            .first()
+        )
+        if not row or row["earliest"] is None:
+            return None, None, 0
+        return int(row["earliest"]), int(row["latest"]), int(row["snapshot_count"])
+
+    async def live_closed_entry_order_ids(self) -> set[str]:
+        """Entry order ids closed according to the LIVE position stores (Mongo ``positions`` and ``strategy_positions``).
+
+        The MySQL position tables are a frozen historic copy (``positions`` stops at 2026-09-26, ``strategy_positions``
+        is empty), so the closures written since, such as the open-row reconciler's ``reconciled_to_exchange`` (te#747),
+        are only here. Only closes with no strategy exit count (``EXTERNAL_CLOSE_POSITION_STATUSES``): a live ``closed``
+        row is a real exit whose fill already consumed the lot, so listing it here would hide a real open lot when FIFO
+        and the stored ``position_id`` disagree. Raises when Mongo is not available: the caller must not treat that as
+        "nothing is closed".
+        """
+        if self.mongodb is None:
+            raise RuntimeError("MongoDB is not available")
+        ids: set[str] = set()
+        read_limit = LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
+        started = monotonic()
+        row_counts: dict[str, int] = {}
+        for collection in ("positions", "strategy_positions"):
+            # One flat equality per status (a prefix of the (status, entry_order_id) index, so the read is covered
+            # by the index), not a $in: a $in over an unindexed field scanned the whole collection (#955).
+            collected = 0
+            for status in EXTERNAL_CLOSE_POSITION_STATUSES:
+                cursor = self.mongodb.db[collection].find(
+                    {"status": status, "entry_order_id": {"$ne": None}},
+                    {"entry_order_id": 1, "_id": 0},
+                )
+                rows = await (
+                    cursor.limit(read_limit - collected)
+                    .batch_size(LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE)
+                    .to_list(length=read_limit - collected)
+                )
+                collected += len(rows)
+                row_counts[f"{collection}.{status}"] = len(rows)
+                if collected > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
+                    raise RuntimeError(
+                        f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"
+                    )
+                for row in rows:
+                    entry_order_id = row.get("entry_order_id")
+                    if entry_order_id is not None:
+                        ids.add(str(entry_order_id))
+        # WARNING because production runs at that level: this is the only record of the read's real size and time.
+        logger.warning(
+            "live closed entry order ids read: %d ids in %.2fs (rows %s)",
+            len(ids),
+            monotonic() - started,
+            row_counts,
+        )
+        return ids
+
+    def closed_entry_order_ids(self) -> set[str]:
+        """Entry order ids closed according to the MySQL position tables (a frozen historic copy; see
+        ``live_closed_entry_order_ids`` for the live stores)."""
+        rows = (
+            self._run(
+                "SELECT entry_order_id FROM positions WHERE status IN "
+                "('closed','closed_externally','reconciled_to_exchange') "
+                "AND entry_order_id IS NOT NULL "
+                "UNION SELECT entry_order_id FROM strategy_positions WHERE status IN "
+                "('closed','closed_externally','reconciled_to_exchange') "
+                "AND entry_order_id IS NOT NULL"
+            )
+            .scalars()
+            .all()
+        )
+        return {str(value) for value in rows}

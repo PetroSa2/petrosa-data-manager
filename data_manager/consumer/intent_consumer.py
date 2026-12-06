@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -29,6 +30,7 @@ except ImportError:
 
 import constants
 from data_manager.consumer.nats_client import NATSClient
+from data_manager.consumer.nats_metrics import observe_message
 from data_manager.models.intent import IntentEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
@@ -151,8 +153,9 @@ class IntentConsumer:
             logger.warning(f"Failed to ensure indexes for {INTENTS_COLLECTION}: {e}")
 
     async def _on_message(self, msg: Any) -> None:
+        receipt = time.perf_counter()
         try:
-            await self._message_queue.put(msg)
+            await self._message_queue.put((msg, receipt))
         except asyncio.QueueFull:
             logger.warning("Intent queue full; dropping message")
             intent_messages_failed.add(1, {**_METRIC_ATTRS, "error_type": "queue_full"})
@@ -162,11 +165,12 @@ class IntentConsumer:
         try:
             while self.running:
                 try:
-                    msg = await asyncio.wait_for(self._message_queue.get(), timeout=1.0)
+                    async with asyncio.timeout(1.0):
+                        msg, receipt = await self._message_queue.get()
                 except TimeoutError:
                     continue
                 try:
-                    await self._process_message(msg)
+                    await self._process_message(msg, receipt)
                 except Exception as e:
                     logger.error(
                         f"Error in intent worker {worker_id}: {e}", exc_info=True
@@ -178,79 +182,83 @@ class IntentConsumer:
             pass
         logger.info(f"Intent worker {worker_id} stopped")
 
-    async def _process_message(self, msg: Any) -> None:
+    async def _process_message(self, msg: Any, receipt: float | None = None) -> None:
         # Use time.monotonic() instead of time.monotonic() — the
         # latter is deprecated in modern asyncio and silently fragile under
         # pytest-asyncio 1.x when called from sync helpers; see #178.
-        start_time = time.monotonic()
+        start_time = receipt if receipt is not None else time.perf_counter()
         subject = getattr(msg, "subject", self.subject)
-
         try:
-            data = json.loads(msg.data.decode())
-        except (json.JSONDecodeError, AttributeError) as e:
-            logger.error(f"Failed to decode intent message: {e}")
-            intent_messages_failed.add(
-                1, {**_METRIC_ATTRS, "error_type": "json_decode"}
+            with observe_message(msg, subject):
+                try:
+                    data = json.loads(msg.data.decode())
+                except (json.JSONDecodeError, AttributeError) as e:
+                    logger.error(f"Failed to decode intent message: {e}")
+                    intent_messages_failed.add(
+                        1, {**_METRIC_ATTRS, "error_type": "json_decode"}
+                    )
+                    return
+
+                intent_messages_received.add(1, {**_METRIC_ATTRS, "subject": subject})
+
+                with NATSTracePropagator.create_span_from_message(
+                    tracer,
+                    data,
+                    "persist_intent_event",
+                    span_kind=trace.SpanKind.CONSUMER,
+                ) as span:
+                    span.set_attribute("messaging.destination", subject)
+
+                    event = IntentEvent.from_nats_message(data, subject=subject)
+                    if event is None:
+                        span.set_attribute("message.invalid", True)
+                        logger.warning(
+                            "invalid_intent_message_received",
+                            extra={"subject": subject, "raw_data": data},
+                        )
+                        intent_messages_failed.add(
+                            1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
+                        )
+                        return
+
+                    decision_attrs: dict[str, Any] = {
+                        "intent_id": event.intent_id,
+                        "strategy_id": event.strategy_id,
+                    }
+                    if event.decision_id:
+                        decision_attrs["decision_id"] = event.decision_id
+                    if event.symbol:
+                        decision_attrs["symbol"] = event.symbol
+                    if event.action:
+                        decision_attrs["action"] = event.action
+                    embedded_ctx = extract_decision_context_from_nats(data)
+                    for k, v in embedded_ctx.items():
+                        decision_attrs.setdefault(k, v)
+                    set_decision_context(span, **decision_attrs)
+
+                    log_extra = {
+                        "subject": subject,
+                        "decision_id": event.decision_id,
+                        "intent_id": event.intent_id,
+                        "strategy_id": event.strategy_id,
+                    }
+
+                    persisted = await self._persist(event)
+                    if persisted:
+                        intent_messages_persisted.add(1, _METRIC_ATTRS)
+                        logger.debug("intent_persisted", extra=log_extra)
+                        span.set_status(trace.Status(trace.StatusCode.OK))
+                    else:
+                        intent_messages_failed.add(
+                            1, {**_METRIC_ATTRS, "error_type": "persistence"}
+                        )
+                        logger.warning("intent_persistence_skipped", extra=log_extra)
+                        span.set_attribute("persistence.skipped", True)
+
+        finally:
+            intent_processing_time.record(
+                time.perf_counter() - start_time, _METRIC_ATTRS
             )
-            return
-
-        intent_messages_received.add(1, {**_METRIC_ATTRS, "subject": subject})
-
-        with NATSTracePropagator.create_span_from_message(
-            tracer,
-            data,
-            "persist_intent_event",
-            span_kind=trace.SpanKind.CONSUMER,
-        ) as span:
-            span.set_attribute("messaging.destination", subject)
-
-            event = IntentEvent.from_nats_message(data, subject=subject)
-            if event is None:
-                span.set_attribute("message.invalid", True)
-                logger.warning(
-                    "invalid_intent_message_received",
-                    extra={"subject": subject, "raw_data": data},
-                )
-                intent_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "invalid_payload"}
-                )
-                return
-
-            decision_attrs: dict[str, Any] = {
-                "intent_id": event.intent_id,
-                "strategy_id": event.strategy_id,
-            }
-            if event.decision_id:
-                decision_attrs["decision_id"] = event.decision_id
-            if event.symbol:
-                decision_attrs["symbol"] = event.symbol
-            if event.action:
-                decision_attrs["action"] = event.action
-            embedded_ctx = extract_decision_context_from_nats(data)
-            for k, v in embedded_ctx.items():
-                decision_attrs.setdefault(k, v)
-            set_decision_context(span, **decision_attrs)
-
-            log_extra = {
-                "subject": subject,
-                "decision_id": event.decision_id,
-                "intent_id": event.intent_id,
-                "strategy_id": event.strategy_id,
-            }
-
-            persisted = await self._persist(event)
-            if persisted:
-                intent_messages_persisted.add(1, _METRIC_ATTRS)
-                logger.debug("intent_persisted", extra=log_extra)
-                span.set_status(trace.Status(trace.StatusCode.OK))
-            else:
-                intent_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "persistence"}
-                )
-                logger.warning("intent_persistence_skipped", extra=log_extra)
-                span.set_attribute("persistence.skipped", True)
-
-            intent_processing_time.record(time.monotonic() - start_time, _METRIC_ATTRS)
 
     async def _persist(self, event: IntentEvent) -> bool:
         adapter = (
@@ -264,6 +272,7 @@ class IntentConsumer:
             doc = event.model_dump(exclude_none=True)
             doc["_id"] = event.intent_id
             doc = adapter._prepare_for_bson(doc)
+            mongo_persisted = False
             try:
                 from pymongo.errors import DuplicateKeyError
             except (
@@ -272,13 +281,37 @@ class IntentConsumer:
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
             try:
                 await adapter.db[INTENTS_COLLECTION].insert_one(doc)
-                return True
+                mongo_persisted = True
             except DuplicateKeyError:
                 logger.debug(
                     "intent_already_persisted",
                     extra={"intent_id": event.intent_id},
                 )
-                return True
+                mongo_persisted = True
+            if (
+                mongo_persisted
+                and os.getenv("PETROSA_INTENTS_MYSQL_PERSIST_ENABLED", "true").lower()
+                == "true"
+            ):
+                mysql = getattr(self.db_manager, "mysql_adapter", None)
+                if mysql is not None:
+                    try:
+                        await asyncio.to_thread(
+                            mysql.write, [event], INTENTS_COLLECTION
+                        )
+                    except Exception:
+                        _record_mysql_persist_failure(INTENTS_COLLECTION)
+                        logger.warning("intent_mysql_persist_failed", exc_info=True)
+            return mongo_persisted
         except Exception as e:
             logger.error(f"Failed to persist intent {event.intent_id}: {e}")
             return False
+
+
+def _record_mysql_persist_failure(collection: str) -> None:
+    try:
+        from data_manager.api.middleware.metrics import MYSQL_PERSIST_FAILURES
+
+        MYSQL_PERSIST_FAILURES.labels(collection=collection).inc()
+    except Exception:
+        logger.debug("Unable to record MySQL persistence failure", exc_info=True)

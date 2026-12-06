@@ -6,7 +6,11 @@ import os
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock
 
+os.environ.setdefault("DEPLOYMENT_TIER", "qa")
+
 import pytest
+
+import constants
 
 # Disable OpenTelemetry auto-initialization during tests
 os.environ["OTEL_NO_AUTO_INIT"] = "1"
@@ -19,6 +23,26 @@ def pytest_configure(config):
     """Setup before any tests are run."""
     os.environ["OTEL_NO_AUTO_INIT"] = "1"
     os.environ["OTEL_SDK_DISABLED"] = "true"
+    os.environ["DEPLOYMENT_TIER"] = "qa"
+
+
+@pytest.fixture(autouse=True)
+def enable_legacy_mysql_writes_for_existing_route_tests(monkeypatch):
+    """Keep pre-read-only route tests focused on their existing behavior."""
+    monkeypatch.setattr(constants, "GENERIC_MYSQL_WRITES_ENABLED", True)
+    monkeypatch.setenv("DEPLOYMENT_TIER", "qa")
+
+
+@pytest.fixture(autouse=True)
+def reset_scorecard_process_caches():
+    """The scorecard's fill and decision caches are process-wide; no test may see another's."""
+    from data_manager.api.routes import strategy_net_r
+
+    strategy_net_r._reset_fill_cache()
+    strategy_net_r._reset_decision_cache()
+    yield
+    strategy_net_r._reset_fill_cache()
+    strategy_net_r._reset_decision_cache()
 
 
 @pytest.fixture
@@ -131,6 +155,7 @@ def mock_db_manager(mock_mongodb_client, mock_mysql_connection):
     manager.initialize = AsyncMock()
     manager.shutdown = AsyncMock()
     manager.is_healthy = Mock(return_value=True)
+    manager.mongo_healthy = Mock(return_value=True)
     manager.health_check = Mock(
         return_value={
             "mysql": {"connected": True, "latency_ms": 1.5},
@@ -142,14 +167,28 @@ def mock_db_manager(mock_mongodb_client, mock_mysql_connection):
     manager.mongodb_adapter = Mock()
     manager.mongodb_adapter.query_range = AsyncMock(return_value=[])
     manager.mongodb_adapter.query_latest = AsyncMock(return_value=[])
+    manager.mongodb_adapter.find_paginated = AsyncMock(return_value=([], 0))
     manager.mongodb_adapter.write = AsyncMock()
+    manager.mongodb_adapter.get_record_count = AsyncMock(return_value=0)
 
     manager.mysql_adapter = Mock()
     manager.mysql_adapter.query_range = Mock(return_value=[])
     manager.mysql_adapter.query_latest = Mock(return_value={})
+    manager.mysql_adapter.find_paginated = Mock(return_value=([], 0))
     manager.mysql_adapter.write = Mock()
+    manager.mysql_adapter.get_record_count = Mock(return_value=0)
 
     # Mock configuration repository
     manager.configuration = AsyncMock()
 
     return manager
+
+
+@pytest.fixture(autouse=True)
+def reset_live_closed_last_good():
+    """The rounds overlay keeps the last live closed ids in process (#955); no test may see another's."""
+    from data_manager.api.routes import analysis
+
+    analysis._live_closed_last_good = None
+    yield
+    analysis._live_closed_last_good = None

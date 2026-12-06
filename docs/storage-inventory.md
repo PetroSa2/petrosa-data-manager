@@ -23,6 +23,45 @@ klines-retention CronJob ([`petrosa_k8s#787`](https://github.com/PetroSa2/petros
 which ships paused; the audit is what tells the operator whether to unpause
 it and what other retention work to file.
 
+## Current operational retention contract
+
+MongoDB is the real-time store and MySQL is the permanent historic store. The
+application self-heals these policies at startup; values are configurable with
+the environment variables named in `constants.py`:
+
+| Collection | Policy | Default window |
+| --- | --- | --- |
+| `intents` | TTL on `received_at` | 1 day |
+| `cio_decisions` | TTL on `received_at` | 1 day |
+| `signals` | TTL on its inserted-at field | 1 hour |
+| `alerts` | TTL on `_ttl_inserted_at` | 7 days |
+| `execution_events` | proof-gated TTL on `timestamp` with `mysql_copied_at` filter | 30 days after proof |
+| `analytics_*` | TTL on `metadata.computed_at` | 3 days |
+| `trades_*` | proof-gated TTL on BSON `timestamp` | 7 days, above copy lag |
+| `klines_*` | bounded `klines-retention` job | per-timeframe window |
+
+Every timestamp used by a TTL policy must be a BSON date in UTC. The
+`execution_events` and `trades_*` TTLs are disabled unless
+`MONGODB_HISTORIC_COPY_PROVEN=true` is set after the copy proof passes. The
+execution-event TTL also requires `mysql_copied_at`; startup remains fail-closed
+when proof state is absent.
+Collections outside this table are configuration, coordination, or audit
+state and must have an explicit registry classification and bounded policy.
+
+## Legacy timestamp and copy proof procedure
+
+Run `python -m data_manager.maintenance.legacy_timestamp_migration` in dry-run
+mode first, review the candidate and invalid counts, then rerun with `--apply`.
+It processes `_id`-ordered batches and does not delete documents. Invalid values
+must be corrected or quarantined before the migration is considered complete.
+
+The copy proof compares UTC-day counts in MongoDB and MySQL for the configured
+retention window. Every Mongo count must be less than or equal to its MySQL
+count, and the newest checked day is delayed by the configured copy lag. Record
+the per-day result in the pull request or operator ticket, then set
+`MONGODB_HISTORIC_COPY_PROVEN=true` for the deployment. Leave it false when any
+day is missing or lagging.
+
 ## Safety model (two layers — both required)
 
 | Layer | Mechanism | Code reference |
@@ -117,7 +156,7 @@ canonical path is a one-shot `kind: Job` in the `petrosa-apps` namespace:
 2. Wait for completion: `kubectl wait --for=condition=complete job/storage-inventory -n petrosa-apps --timeout=20m`.
 3. Capture logs **before `ttlSecondsAfterFinished` reaps the pod**:
    `kubectl logs job/storage-inventory -n petrosa-apps > storage-inventory-$(date -u +%FT%H-%M-%SZ).log`.
-4. Commit the redacted findings to `docs/storage-inventory-report-YYYY-MM-DD.md`.
+4. Store redacted findings in the operator's approved evidence system; do not commit dated reports.
 
 Run it during a **low-trading window** — `collStats` across hundreds of
 live collections adds latency to a shared Atlas cluster serving live

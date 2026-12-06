@@ -39,7 +39,7 @@ NATS: binance.futures.websocket.data
   ↓ (subscribe)
 Data Manager Consumer
   ↓
-Data Validation & Storage (PostgreSQL/MongoDB)
+Data Validation & Storage (MongoDB operational store; MySQL historic copy)
   ↓
 Auditor (continuous) → Backfiller (on gaps) → Analytics (scheduled)
   ↓
@@ -52,19 +52,15 @@ API Layer (FastAPI) → Downstream consumers (dashboards, strategies, tradeengin
 
 Core documentation (kept up-to-date):
 - `README.md` - Project overview and quick start
-- `QUICK_REFERENCE.md` - Common commands and workflows
-- `DEPLOYMENT_GUIDE.md` - Production deployment
-- `docs/MANUAL_DEPLOYMENT_GUIDE.md` - **Manual deployments without code changes**
-- `CI_CD_PIPELINE.md` - CI/CD reference
-- `TESTING.md` - Testing procedures
-- `MAKEFILE.md` - Makefile commands
+- `docs/persistence-architecture.md` - MongoDB operational store and MySQL historic-copy rule
+- `docs/INDEX.md` - Documentation index
+- `docs/DEPLOYMENT_GUIDE.md` - Production deployment
+- `docs/CONTRACTS.md` - API and data contracts
+- `docs/NATS_TRACE_PROPAGATION.md` - Trace propagation
+- `docs/runbooks/mysql-klines-backfill.md` - Historic kline recovery
 
-Archive:
-- `docs/archive/` - Historical documentation for reference only
-  - `docs/archive/summaries/` - Implementation and feature summaries
-  - `docs/archive/fixes/` - Bug fix and resolution reports
-  - `docs/archive/investigations/` - Temporary analysis and diagnostic docs
-  - `docs/archive/migrations/` - Migration and upgrade documentation
+Use `make help` for commands, `AGENTS.md` for repository policy, and
+`docs/INDEX.md` for the maintained documentation set.
 
 ---
 
@@ -160,7 +156,8 @@ Distinct from `/data/trades`, which serves raw market-data trades.
 
 ### Generic CRUD API
 
-* `GET /api/v1/{database}/{collection}` - Query records with filtering, sorting, pagination
+* `GET /api/v1/{database}/{collection}` - Query records with filtering, sorting, pagination.
+  Generic MySQL endpoints are read-only historic reference and return `X-Petrosa-Store: mysql-historic`.
 * `POST /api/v1/{database}/{collection}` - Insert single or multiple records
 * `PUT /api/v1/{database}/{collection}` - Update records with filtering
 * `DELETE /api/v1/{database}/{collection}` - Delete records with filtering
@@ -168,7 +165,7 @@ Distinct from `/data/trades`, which serves raw market-data trades.
 
 ### Raw Query API
 
-* `POST /api/v1/raw/mysql` - Execute raw SQL queries (with safety validation)
+* `POST /api/v1/raw/mysql` - Execute historic/research-only raw SQL queries (with safety validation)
 * `POST /api/v1/raw/mongodb` - Execute raw MongoDB queries/aggregations
 
 ### Schema Registry API
@@ -279,7 +276,7 @@ curl -X POST "http://localhost:8000/schemas/mongodb/candle_v1" \
     "description": "OHLCV candle data schema"
   }'
 
-# Register MySQL schema for orders
+# Register historic/research-only MySQL schema for orders
 curl -X POST "http://localhost:8000/schemas/mysql/order_v1" \
   -H "Content-Type: application/json" \
   -d '{
@@ -427,6 +424,7 @@ curl -X POST "http://localhost:8000/api/v1/mongodb/candles_BTCUSDT_1m?schema=can
 #### Update with Validation
 ```bash
 # Update with schema validation
+# Historic/research-only MySQL copy; generic MySQL writes are disabled.
 curl -X PUT "http://localhost:8000/api/v1/mysql/orders?schema=order_v1&validate=true" \
   -H "Content-Type: application/json" \
   -d '{
@@ -440,7 +438,7 @@ curl -X PUT "http://localhost:8000/api/v1/mysql/orders?schema=order_v1&validate=
 
 ### Raw Query Operations
 
-#### MySQL Raw Queries
+#### MySQL Raw Queries (historic/research only; not for live-path callers)
 ```bash
 # Execute SQL query
 curl -X POST "http://localhost:8000/api/v1/raw/mysql" \
@@ -493,6 +491,15 @@ curl "http://localhost:8000/metrics"
 
 Emitted per persisted fill by the execution-events consumer (labels: `symbol`, `side`).
 Only fill events (`filled` / `partial_fill`) contribute; duplicate-key replays are not double-counted.
+
+All five counters are pre-initialized at `0` on startup (#889) so the series exist before
+the first fill: one unlabelled series plus one series per label pair, where `symbol` is a
+configured `SUPPORTED_PAIRS` value (or `other`) and `side` is `buy`, `sell` (or `other`),
+labelled with the constant `service` / `consumer` attributes. That is
+`1 + 3 * (len(SUPPORTED_PAIRS) + 1)` series per counter (28 with the default 8 pairs,
+140 across the five counters); a `petrosa_k8s` series allowlist should use these counts.
+A fill's `symbol` / `side` are clamped to those values at emission (`side` is
+case-normalized first), so a payload value can never add a free-form series.
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -575,7 +582,7 @@ The Schema Registry provides centralized schema management for all Petrosa servi
 
 ### Key Features
 
-* **Database-Specific Storage**: Schemas stored in their respective databases (MySQL for structured data, MongoDB for time-series)
+* **Database-Specific Storage**: MongoDB is operational; MySQL schemas are historic/research-only copies.
 * **Version Management**: Full schema versioning with compatibility checking
 * **Automatic Validation**: CRUD operations can validate data against registered schemas
 * **Schema Discovery**: Easy schema exploration and documentation
@@ -632,8 +639,8 @@ All CRUD operations support optional schema validation:
 # Insert with validation
 POST /api/v1/mongodb/candles_BTCUSDT_1m?schema=candle_v1&validate=true
 
-# Update with validation
-PUT /api/v1/mysql/orders?schema=order_v1&validate=true
+# Query historic/research-only MySQL data; generic MySQL writes are disabled
+GET /api/v1/mysql/orders?fields=order_id,status&limit=100
 
 # Batch operations with validation
 POST /api/v1/mongodb/candles_BTCUSDT_1m?schema=candle_v1&validate=true

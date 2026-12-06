@@ -16,6 +16,11 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
+from data_manager.analytics.base import (
+    BaseCalculator,
+    calculate_candle_completeness,
+    deduplicate_candles,
+)
 from data_manager.db.database_manager import DatabaseManager
 from data_manager.db.repositories import CandleRepository
 from data_manager.models.analytics import MetricMetadata, VolatilityMetrics
@@ -23,7 +28,7 @@ from data_manager.models.analytics import MetricMetadata, VolatilityMetrics
 logger = logging.getLogger(__name__)
 
 
-class VolatilityCalculator:
+class VolatilityCalculator(BaseCalculator):
     """Calculates volatility metrics from candle data."""
 
     def __init__(self, db_manager: DatabaseManager):
@@ -61,9 +66,16 @@ class VolatilityCalculator:
             start = end - timedelta(days=window_days)
             candles = await self.candle_repo.get_range(symbol, timeframe, start, end)
 
+            candles = deduplicate_candles(candles, symbol)
+
             if len(candles) < 20:  # Need minimum data points
-                logger.warning(
-                    f"Insufficient data for volatility calculation: {len(candles)} candles"
+                await self._insufficient_data(
+                    symbol,
+                    timeframe,
+                    len(candles),
+                    20,
+                    window_days,
+                    calculator_name="volatility",
                 )
                 return None
 
@@ -121,7 +133,9 @@ class VolatilityCalculator:
                 method="rolling_stddev",
                 window=f"{window_days}d",
                 parameters={"rolling_window": rolling_window},
-                completeness=len(candles) / (window_days * 24) * 100,  # Approximate
+                completeness=calculate_candle_completeness(
+                    len(candles), start, end, timeframe
+                ),
                 computed_at=datetime.now(UTC),
             )
 

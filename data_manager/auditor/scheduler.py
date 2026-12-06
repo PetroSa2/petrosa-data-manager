@@ -21,8 +21,14 @@ from data_manager.auditor.duplicate_detector import DuplicateDetector
 from data_manager.auditor.evaluator import GapDetectorEvaluator
 from data_manager.auditor.gap_detector import GapDetector
 from data_manager.auditor.health_scorer import HealthScorer
+from data_manager.auditor.streaming_gap_detector import StreamingGapDetector
 from data_manager.db.database_manager import DatabaseManager
 from data_manager.leader_election import LeaderElectionManager
+from data_manager.services.backfill_queue import (
+    BackfillRequestQueue,
+    backfill_queue_flushed_total,
+)
+from data_manager.utils.time_utils import last_closed_candle_open
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +61,10 @@ audit_backfills_triggered = Counter(
     "Auto-triggered backfill jobs",
     ["symbol", "timeframe"],
 )
+streaming_detector_active = Gauge(
+    "data_manager_streaming_detector_active",
+    "Streaming gap detector active status (1=active, 0=inactive)",
+)
 
 
 class AuditScheduler:
@@ -70,6 +80,7 @@ class AuditScheduler:
         leader_election: LeaderElectionManager | None = None,
         backfill_orchestrator=None,
         nats_client=None,
+        backfill_queue: BackfillRequestQueue | None = None,
     ):
         """
         Initialize audit scheduler.
@@ -84,16 +95,22 @@ class AuditScheduler:
                 evaluator is still instantiated but no verdicts are
                 published — useful for tests and local runs without a
                 broker.
+            backfill_queue: In-memory queue for backfill requests when the
+                orchestrator is unavailable (petrosa-data-manager#320).
         """
         self.db_manager = db_manager
+        self.backfill_queue = backfill_queue
         self.gap_detector = GapDetector(
-            db_manager, backfill_orchestrator=backfill_orchestrator
+            db_manager,
+            backfill_orchestrator=backfill_orchestrator,
+            backfill_queue=backfill_queue,
         )
         self.duplicate_detector = DuplicateDetector(db_manager)
         self.health_scorer = HealthScorer(db_manager)
         self.leader_election = leader_election
         self.backfill_orchestrator = backfill_orchestrator
         self.running = False
+        self._stop_event = asyncio.Event()
         self.last_audit_time: datetime | None = None
 
         # P2.1 consumer (#634): wire the audit cycle into the shared
@@ -106,23 +123,49 @@ class AuditScheduler:
         )
         self.evaluator: GapDetectorEvaluator = GapDetectorEvaluator(publisher=publisher)
 
+        # Streaming gap detector (data-manager#322)
+        self.streaming_detector: StreamingGapDetector | None = None
+        if constants.ENABLE_STREAMING_GAP_DETECTION:
+            self.streaming_detector = StreamingGapDetector(
+                candle_repo=self.gap_detector.candle_repo,
+                backfill_orchestrator=backfill_orchestrator,
+                nats_client=nats_client,
+                backfill_queue=backfill_queue,
+            )
+
     async def start(self) -> None:
         """Start the audit scheduler."""
+        self.running = True
+        self._stop_event.clear()
+
         # Check if leader election is enabled and required
         if constants.ENABLE_LEADER_ELECTION:
             if not self.leader_election:
                 logger.error(
                     "Leader election is enabled but no LeaderElectionManager provided"
                 )
+                self.running = False
                 return
 
-            # Check if this pod is the leader
-            if not self.leader_election.is_leader:
+            while self.running and not self.leader_election.is_leader:
                 logger.info(
                     f"Pod {self.leader_election.pod_id} is not the leader. "
-                    f"Audit scheduler will not run on this pod."
+                    f"Waiting for leadership before starting audit scheduler."
                 )
                 audit_leader_status.set(0)
+                try:
+                    # event-wait: wait_for can swallow a cancel that lands as the event is set;
+                    # safe because stop() clears self.running before it sets the event,
+                    # and the loop guard reads it. Keep that order.
+                    await asyncio.wait_for(
+                        self._stop_event.wait(),
+                        timeout=self.leader_election.heartbeat_interval,
+                    )
+                except TimeoutError:
+                    pass
+
+            if not self.running:
+                logger.info("Audit scheduler stopped while waiting for leadership")
                 return
 
             logger.info(
@@ -136,10 +179,21 @@ class AuditScheduler:
             )
             audit_leader_status.set(1)  # Assume leader if election disabled
 
-        self.running = True
         logger.info(
             f"Audit scheduler starting (delaying {constants.INITIAL_STARTUP_DELAY}s)"
         )
+
+        # Start streaming gap detector if enabled
+        if self.streaming_detector:
+            streaming_started = await self.streaming_detector.start()
+            streaming_detector_active.set(1 if streaming_started else 0)
+            if streaming_started:
+                logger.info("Streaming gap detector active alongside batch scheduler")
+            else:
+                logger.warning(
+                    "Streaming gap detector failed to start; falling back to "
+                    "batch-only gap detection"
+                )
 
         # Give the service time to stabilize and pass health checks before starting cycles
         await asyncio.sleep(constants.INITIAL_STARTUP_DELAY)
@@ -147,19 +201,35 @@ class AuditScheduler:
         logger.info("Audit scheduler active")
 
         while self.running:
-            try:
-                # Verify leadership if leader election is enabled
-                if (
-                    constants.ENABLE_LEADER_ELECTION
-                    and self.leader_election
-                    and not self.leader_election.is_leader
-                ):
-                    logger.warning(
-                        "Lost leadership! Stopping audit scheduler on this pod."
-                    )
-                    audit_leader_status.set(0)
+            if (
+                constants.ENABLE_LEADER_ELECTION
+                and self.leader_election
+                and not self.leader_election.is_leader
+            ):
+                logger.warning(
+                    "Lost leadership! Waiting for leadership before resuming audit scheduler."
+                )
+                audit_leader_status.set(0)
+                while self.running and not self.leader_election.is_leader:
+                    try:
+                        # event-wait: wait_for can swallow a cancel that lands as the event is set;
+                        # safe because stop() clears self.running before it sets the event,
+                        # and the loop guard reads it. Keep that order.
+                        await asyncio.wait_for(
+                            self._stop_event.wait(),
+                            timeout=self.leader_election.heartbeat_interval,
+                        )
+                    except TimeoutError:
+                        pass
+                if not self.running:
                     break
+                logger.info(
+                    f"Pod {self.leader_election.pod_id} regained leadership. "
+                    "Resuming audit scheduler."
+                )
+                audit_leader_status.set(1)
 
+            try:
                 await self.run_audit_cycle()
                 await asyncio.sleep(constants.AUDIT_INTERVAL)
             except Exception as e:
@@ -173,15 +243,45 @@ class AuditScheduler:
     async def stop(self) -> None:
         """Stop the audit scheduler."""
         self.running = False
+        self._stop_event.set()
+
+        # Stop streaming gap detector
+        if self.streaming_detector:
+            await self.streaming_detector.stop()
+            streaming_detector_active.set(0)
+
+    async def flush_backfill_queue(self) -> int:
+        """
+        Flush queued backfill requests to the orchestrator.
+
+        Called periodically during audit cycles (default every 60s) so that
+        requests queued while the orchestrator was unavailable are delivered
+        promptly (petrosa-data-manager#320, AC5: within 60 seconds).
+
+        Returns:
+            Number of requests successfully flushed.
+        """
+        if not self.backfill_queue:
+            return 0
+
+        flushed = await self.backfill_queue.flush(self.backfill_orchestrator)
+        if flushed:
+            logger.info(
+                f"Flushed {flushed} queued backfill(s) to orchestrator "
+                f"(queue size: {self.backfill_queue.size})"
+            )
+        return flushed
 
     async def run_audit_cycle(self) -> None:
         """Run a single audit cycle for all symbols and timeframes."""
+        # Flush any queued backfill requests (petrosa-data-manager#320)
+        try:
+            await self.flush_backfill_queue()
+        except Exception as e:
+            logger.warning(f"Backfill queue flush failed: {e}")
+
         logger.info("Starting audit cycle")
         audit_start = datetime.now(UTC)
-
-        # Define audit window (last 24 hours)
-        end = datetime.now(UTC)
-        start = end - timedelta(hours=24)
 
         symbols_audited = 0
         total_gaps = 0
@@ -194,6 +294,8 @@ class AuditScheduler:
         async def audit_subset(symbol, timeframe):
             async with semaphore:
                 try:
+                    end = last_closed_candle_open(datetime.now(UTC), timeframe)
+                    start = end - timedelta(hours=24)
                     # Detect gaps
                     gaps = await self.gap_detector.detect_gaps(
                         symbol, timeframe, start, end
@@ -273,8 +375,11 @@ class AuditScheduler:
 
         # Audit each supported symbol and timeframe in parallel
         tasks = []
+        timeframes = constants.SUPPORTED_INTERVALS
+        if not isinstance(timeframes, list | tuple):
+            timeframes = constants.SUPPORTED_TIMEFRAMES
         for symbol in constants.SUPPORTED_PAIRS:
-            for timeframe in constants.SUPPORTED_TIMEFRAMES:
+            for timeframe in timeframes:
                 tasks.append(audit_subset(symbol, timeframe))
 
         results = await asyncio.gather(*tasks)
@@ -336,5 +441,11 @@ class AuditScheduler:
 
         if self.leader_election:
             status.update(self.leader_election.get_status())
+
+        if self.streaming_detector:
+            status["streaming_detector"] = {
+                "running": self.streaming_detector.running,
+                "tracked_pairs": len(self.streaming_detector._last_seen),
+            }
 
         return status

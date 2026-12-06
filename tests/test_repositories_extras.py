@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     create_engine,
 )
+from sqlalchemy.pool import StaticPool
 
 from data_manager.db.repositories.audit_repository import AuditRepository
 from data_manager.db.repositories.backfill_repository import BackfillRepository
@@ -47,6 +48,14 @@ def make_depth(symbol: str = "BTCUSDT") -> OrderBookDepth:
 
 
 class TestAuditRepository:
+    @pytest.mark.asyncio
+    async def test_mysql_unavailable_degrades_writes_and_reads(self):
+        repo = AuditRepository(mysql_adapter=None, mongodb_adapter=None)
+        now = datetime.now(UTC)
+        assert await repo.log_gap("ds-1", "BTCUSDT", now, now) is False
+        assert await repo.log_health_check("ds-1", "BTCUSDT", "ok") is False
+        assert await repo.get_recent_logs("ds-1") == []
+
     @pytest.mark.asyncio
     async def test_log_gap_writes_to_audit_logs_table(self):
         mysql = Mock()
@@ -99,20 +108,22 @@ class TestAuditRepository:
         repo = AuditRepository(mysql_adapter=mysql, mongodb_adapter=None)
         assert await repo.log_health_check("ds-1", "BTCUSDT", "any") is False
 
-    def test_get_recent_logs_passes_through(self):
+    @pytest.mark.asyncio
+    async def test_get_recent_logs_passes_through(self):
         mysql = Mock()
         mysql.query_latest = Mock(return_value=[{"audit_id": "1"}])
         repo = AuditRepository(mysql_adapter=mysql, mongodb_adapter=None)
-        assert repo.get_recent_logs("ds-1", limit=50) == [{"audit_id": "1"}]
+        assert await repo.get_recent_logs("ds-1", limit=50) == [{"audit_id": "1"}]
         mysql.query_latest.assert_called_once_with(
             "audit_logs", symbol="ds-1", limit=50
         )
 
-    def test_get_recent_logs_returns_empty_on_exception(self):
+    @pytest.mark.asyncio
+    async def test_get_recent_logs_returns_empty_on_exception(self):
         mysql = Mock()
         mysql.query_latest = Mock(side_effect=RuntimeError("x"))
         repo = AuditRepository(mysql_adapter=mysql, mongodb_adapter=None)
-        assert repo.get_recent_logs() == []
+        assert await repo.get_recent_logs() == []
 
 
 class TestBackfillRepository:
@@ -152,7 +163,14 @@ class TestBackfillRepository:
             Column("started_at", DateTime),
             Column("completed_at", DateTime),
         )
-        engine = create_engine("sqlite:///:memory:")
+        # petrosa-data-manager#312: get_job() now runs via asyncio.to_thread,
+        # so the in-memory sqlite db must be pinned to one shared connection
+        # (StaticPool) instead of the default per-thread connection.
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
         metadata.create_all(engine)
         if rows:
             with engine.connect() as conn:
@@ -163,7 +181,8 @@ class TestBackfillRepository:
         mysql._ensure_connected.return_value = engine
         return mysql
 
-    def test_get_job_finds_matching_job_id(self):
+    @pytest.mark.asyncio
+    async def test_get_job_finds_matching_job_id(self):
         mysql = self._make_sqlite_mysql(
             [
                 {
@@ -187,12 +206,13 @@ class TestBackfillRepository:
             ]
         )
         repo = BackfillRepository(mysql_adapter=mysql, mongodb_adapter=None)
-        result = repo.get_job("j-2")
+        result = await repo.get_job("j-2")
         assert result is not None
         assert result["job_id"] == "j-2"
         assert result["status"] == "running"
 
-    def test_get_job_returns_none_when_not_found(self):
+    @pytest.mark.asyncio
+    async def test_get_job_returns_none_when_not_found(self):
         mysql = self._make_sqlite_mysql(
             [
                 {
@@ -207,27 +227,14 @@ class TestBackfillRepository:
             ]
         )
         repo = BackfillRepository(mysql_adapter=mysql, mongodb_adapter=None)
-        assert repo.get_job("missing") is None
+        assert await repo.get_job("missing") is None
 
-    def test_get_job_returns_none_on_exception(self):
+    @pytest.mark.asyncio
+    async def test_get_job_returns_none_on_exception(self):
         mysql = Mock()
         mysql._get_table.side_effect = RuntimeError("x")
         repo = BackfillRepository(mysql_adapter=mysql, mongodb_adapter=None)
-        assert repo.get_job("anything") is None
-
-    @pytest.mark.asyncio
-    async def test_update_status_returns_true(self):
-        # Current implementation is a stub but exercises the happy path.
-        repo = BackfillRepository(mysql_adapter=Mock(), mongodb_adapter=None)
-        assert await repo.update_status("j-1", "completed") is True
-
-    @pytest.mark.asyncio
-    async def test_update_status_with_error(self):
-        repo = BackfillRepository(mysql_adapter=Mock(), mongodb_adapter=None)
-        assert (
-            await repo.update_status("j-1", "failed", error="connection refused")
-            is True
-        )
+        assert await repo.get_job("anything") is None
 
 
 class TestCatalogRepository:
@@ -284,7 +291,7 @@ class TestCatalogRepository:
 
 class TestDepthRepository:
     @pytest.mark.asyncio
-    async def test_insert_writes_to_per_symbol_collection(self):
+    async def test_insert_writes_to_canonical_collection(self):
         mongodb = Mock()
         mongodb.write = AsyncMock(return_value=1)
         repo = DepthRepository(mysql_adapter=None, mongodb_adapter=mongodb)
@@ -359,7 +366,7 @@ class TestFundingRepository:
         mongodb.write = AsyncMock(return_value=1)
         repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
         assert await repo.insert(make_funding("BTCUSDT")) is True
-        assert mongodb.write.call_args[0][1] == "funding_rates_BTCUSDT"
+        assert mongodb.write.call_args[0][1] == "funding_rates"
 
     @pytest.mark.asyncio
     async def test_insert_returns_false_when_no_records(self):
@@ -383,12 +390,14 @@ class TestFundingRepository:
     @pytest.mark.asyncio
     async def test_batch_groups_by_symbol(self):
         mongodb = Mock()
-        mongodb.write = AsyncMock(side_effect=[2, 1])
+        mongodb.write = AsyncMock(return_value=3)
         repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
         total = await repo.insert_batch(
             [make_funding("BTCUSDT"), make_funding("BTCUSDT"), make_funding("ETHUSDT")]
         )
         assert total == 3
+        mongodb.write.assert_awaited_once()
+        assert mongodb.write.call_args.args[1] == "funding_rates"
 
     @pytest.mark.asyncio
     async def test_batch_returns_zero_on_exception(self):
@@ -407,7 +416,7 @@ class TestFundingRepository:
         result = await repo.get_range("BTCUSDT", start, end)
         assert result == [{"funding_rate": "0.0001"}]
         mongodb.query_range.assert_called_once_with(
-            "funding_rates_BTCUSDT", start, end, "BTCUSDT"
+            "funding_rates", start, end, "BTCUSDT"
         )
 
     @pytest.mark.asyncio
@@ -437,3 +446,72 @@ class TestFundingRepository:
         mongodb.query_latest = AsyncMock(side_effect=RuntimeError("x"))
         repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
         assert await repo.get_latest("BTCUSDT") == []
+
+    @pytest.mark.asyncio
+    async def test_get_range_falls_back_to_legacy_collection(self):
+        mongodb = Mock()
+        mongodb.query_range = AsyncMock(
+            side_effect=[[], [{"symbol": "BTCUSDT", "funding_rate": "0.001"}]]
+        )
+        repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+        result = await repo.get_range(
+            "BTCUSDT",
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 1, 2, tzinfo=UTC),
+        )
+        assert len(result) == 1
+        assert mongodb.query_range.call_args_list[1].args[0] == "funding_rates_BTCUSDT"
+
+    @pytest.mark.asyncio
+    async def test_get_latest_falls_back_to_legacy_collection(self):
+        mongodb = Mock()
+        mongodb.query_latest = AsyncMock(side_effect=[[], [{"symbol": "BTCUSDT"}]])
+        repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+        result = await repo.get_latest("BTCUSDT", limit=2)
+        assert result == [{"symbol": "BTCUSDT"}]
+        mongodb.query_latest.assert_any_await("funding_rates_BTCUSDT", "BTCUSDT", 2)
+
+    @pytest.mark.asyncio
+    async def test_find_paginated_uses_canonical_collection(self):
+        mongodb = Mock()
+        mongodb.find_paginated = AsyncMock(return_value=([{"symbol": "BTCUSDT"}], 1))
+        repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+        result = await repo.find_paginated(
+            "BTCUSDT",
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 1, 2, tzinfo=UTC),
+            10,
+            5,
+            True,
+        )
+        assert result[1] == 1
+        assert mongodb.find_paginated.call_args.kwargs["collection"] == "funding_rates"
+
+    @pytest.mark.asyncio
+    async def test_find_paginated_falls_back_to_legacy_collection(self):
+        mongodb = Mock()
+        mongodb.find_paginated = AsyncMock(
+            side_effect=[([], 0), ([{"symbol": "BTCUSDT"}], 1)]
+        )
+        repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+        result = await repo.find_paginated(
+            "BTCUSDT",
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 1, 2, tzinfo=UTC),
+            10,
+            0,
+            False,
+        )
+        assert result[1] == 1
+        assert (
+            mongodb.find_paginated.call_args_list[1].kwargs["collection"]
+            == "funding_rates_BTCUSDT"
+        )
+
+    @pytest.mark.asyncio
+    async def test_ensure_indexes_targets_canonical_collection(self):
+        mongodb = Mock()
+        mongodb.ensure_indexes = AsyncMock()
+        repo = FundingRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+        await repo.ensure_indexes()
+        mongodb.ensure_indexes.assert_awaited_once_with("funding_rates")

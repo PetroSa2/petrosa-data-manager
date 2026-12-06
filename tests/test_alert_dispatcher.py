@@ -14,8 +14,11 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,6 +35,7 @@ from data_manager.services.alert_dispatcher import (
     ALERTS_COLLECTION,
     AlertDispatcher,
     _persist_enabled,
+    alert_processing_time,
 )
 
 try:
@@ -163,6 +167,7 @@ def mock_db_manager():
     collection.replace_one = AsyncMock()
     mongo.db.__getitem__.return_value = collection
     db_manager.mongodb_adapter = mongo
+    db_manager.mysql_adapter = MagicMock()
     return db_manager
 
 
@@ -251,6 +256,73 @@ async def test_dispatch_persists_with_deterministic_id(dispatcher, mock_db_manag
     assert doc["_id"] == event.make_id()
     assert doc["category"] == "position.reconciliation.mismatch"
     assert doc["dedupe_key"] == "pos-42"
+    assert mock_db_manager.mysql_adapter.write.call_args_list[-1].args == (
+        [event],
+        ALERTS_COLLECTION,
+    )
+
+
+@pytest.mark.asyncio
+async def test_alert_mysql_failure_does_not_block_mongo(dispatcher, mock_db_manager):
+    mock_db_manager.mysql_adapter.write.side_effect = RuntimeError("offline")
+    event = await dispatcher.dispatch(
+        subject="alerts.position.reconciliation.mismatch.pos-42", body=_body()
+    )
+    assert event is not None
+    mock_db_manager.mongodb_adapter.db[ALERTS_COLLECTION].replace_one.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_alert_mysql_write_runs_off_event_loop(dispatcher, mock_db_manager):
+    loop_thread = threading.get_ident()
+    write_threads: list[int] = []
+
+    def write(*_args):
+        write_threads.append(threading.get_ident())
+
+    mock_db_manager.mysql_adapter.write.side_effect = write
+    event = await dispatcher.dispatch(
+        subject="alerts.position.reconciliation.mismatch.pos-thread",
+        body=_body(),
+    )
+
+    assert event is not None
+    assert write_threads
+    assert all(thread_id != loop_thread for thread_id in write_threads)
+
+
+@pytest.mark.asyncio
+async def test_slow_alert_mysql_write_does_not_block_event_loop(
+    dispatcher, mock_db_manager
+):
+    started = threading.Event()
+    release = threading.Event()
+    peer_ran = threading.Event()
+
+    def slow_write(*_args):
+        started.set()
+        time.sleep(0.5)
+        release.set()
+
+    mock_db_manager.mysql_adapter.write.side_effect = slow_write
+    persist_task = asyncio.create_task(
+        dispatcher.dispatch(
+            subject="alerts.position.reconciliation.mismatch.pos-slow",
+            body=_body(),
+        )
+    )
+    assert await asyncio.to_thread(started.wait, 1)
+
+    async def mark_peer() -> None:
+        peer_ran.set()
+
+    peer_task = asyncio.create_task(mark_peer())
+    assert await asyncio.to_thread(peer_ran.wait, 0.1)
+    await peer_task
+    await persist_task
+
+    assert peer_ran.is_set()
+    assert release.is_set()
 
 
 @pytest.mark.asyncio
@@ -525,6 +597,25 @@ async def test_on_message_dispatches_valid_json(dispatcher, mock_db_manager):
     await dispatcher._on_message(msg)
     collection = mock_db_manager.mongodb_adapter.db[ALERTS_COLLECTION]
     collection.replace_one.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_on_message_records_processing_after_dispatch(dispatcher, monkeypatch):
+    observed = []
+    monkeypatch.setattr(
+        alert_processing_time,
+        "record",
+        lambda value, attributes: observed.append((value, attributes)),
+    )
+
+    async def slow_dispatch(**kwargs):
+        await asyncio.sleep(0.01)
+
+    dispatcher.dispatch = slow_dispatch
+    msg = MagicMock(subject="alerts.test", data=json.dumps(_body()).encode())
+    await dispatcher._on_message(msg)
+
+    assert observed and observed[0][0] > 0
 
 
 # Silence pytest's unused-import linter — datetime is referenced in test bodies

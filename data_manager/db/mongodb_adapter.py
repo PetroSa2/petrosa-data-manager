@@ -4,6 +4,7 @@ MongoDB adapter implementation for Data Manager.
 Handles time series data storage in MongoDB.
 """
 
+import inspect
 import logging
 import re
 from datetime import datetime, timezone
@@ -20,8 +21,8 @@ from pydantic import BaseModel
 
 try:
     from motor import motor_asyncio
-    from pymongo import ASCENDING, IndexModel
-    from pymongo.errors import DuplicateKeyError, PyMongoError
+    from pymongo import ASCENDING, DESCENDING, IndexModel, ReturnDocument
+    from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError
 
     MOTOR_AVAILABLE = True
 except ImportError:
@@ -29,12 +30,20 @@ except ImportError:
 
 import constants
 from data_manager.db.base_adapter import BaseAdapter, DatabaseError
+from data_manager.db.write_result import WriteResult
+from data_manager.observability.mongo_metrics import AtlasCommandListener
+from data_manager.persistence_registry import ttl_policy_for_collection
 
 logger = logging.getLogger(__name__)
+
+#: Collections read by the rounds overlay's live closed-entry-order ids read (#955), and the index that covers it.
+OVERLAY_INDEX_COLLECTIONS = ("positions", "strategy_positions")
+OVERLAY_INDEX_NAME = "status_entry_order_id"
 
 # Matches a numeric UTC offset immediately followed by a literal "Z", e.g.
 # "2026-08-24T00:00:00+00:00Z" — the malformed double-suffix case from #263.
 _DOUBLE_TZ_SUFFIX_RE = re.compile(r"([+-]\d{2}:\d{2})Z$")
+_SYNTHETIC_ID_COLLECTION_PREFIXES = ("klines_", "candles_")
 
 
 def _normalize_iso_timestamp(ts: str) -> str:
@@ -61,7 +70,13 @@ class MongoDBAdapter(BaseAdapter):
     Uses Motor async client for time series data operations.
     """
 
-    def __init__(self, connection_string: str | None = None, **kwargs):
+    def __init__(
+        self,
+        connection_string: str | None = None,
+        *,
+        database_name: str | None = None,
+        **kwargs,
+    ):
         """
         Initialize MongoDB adapter.
 
@@ -78,7 +93,16 @@ class MongoDBAdapter(BaseAdapter):
 
         self.client = None
         self.db = None
-        self.db_name = self._extract_db_name(connection_string)
+        self.analytics_client = None
+        self.analytics_db = None
+        self.lease_client = None
+        self.lease_db = None
+        self.readiness_client = None
+        self.readiness_db = None
+        self.db_name = database_name or self._extract_db_name(connection_string)
+        self.server_selection_timeout_ms = self.connection_params.get(
+            "server_selection_timeout_ms"
+        )
 
     def _extract_db_name(self, connection_string: str) -> str:
         """Extract database name from connection string."""
@@ -90,11 +114,64 @@ class MongoDBAdapter(BaseAdapter):
                 return db_name if db_name else "petrosa_data_manager"
         return "petrosa_data_manager"
 
+    @staticmethod
+    def _as_utc_datetime(value: str) -> datetime:
+        """Parse a producer timestamp into a timezone-aware UTC datetime."""
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            parsed = datetime.fromisoformat(_normalize_iso_timestamp(value))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+
     def connect(self) -> None:
         """Establish connection to MongoDB."""
         try:
-            self.client = motor_asyncio.AsyncIOMotorClient(self.connection_string)
+            timeout_ms = (
+                self.server_selection_timeout_ms
+                or constants.MONGODB_ANALYTICS_TIMEOUT_MS
+            )
+            self.client = motor_asyncio.AsyncIOMotorClient(
+                self.connection_string,
+                event_listeners=[AtlasCommandListener("primary")],
+                tz_aware=True,
+                maxPoolSize=constants.MONGODB_PRIMARY_MAX_POOL_SIZE,
+                serverSelectionTimeoutMS=timeout_ms,
+                connectTimeoutMS=timeout_ms,
+                socketTimeoutMS=timeout_ms,
+            )
             self.db = self.client[self.db_name]
+            self.analytics_client = motor_asyncio.AsyncIOMotorClient(
+                self.connection_string,
+                event_listeners=[AtlasCommandListener("analytics")],
+                tz_aware=True,
+                maxPoolSize=constants.MONGODB_ANALYTICS_MAX_POOL_SIZE,
+                serverSelectionTimeoutMS=timeout_ms,
+                connectTimeoutMS=timeout_ms,
+                socketTimeoutMS=timeout_ms,
+            )
+            self.analytics_db = self.analytics_client[self.db_name]
+            self.lease_client = motor_asyncio.AsyncIOMotorClient(
+                self.connection_string,
+                event_listeners=[AtlasCommandListener("lease")],
+                tz_aware=True,
+                maxPoolSize=constants.MONGODB_LEASE_MAX_POOL_SIZE,
+                serverSelectionTimeoutMS=timeout_ms,
+                connectTimeoutMS=timeout_ms,
+                socketTimeoutMS=timeout_ms,
+            )
+            self.lease_db = self.lease_client[self.db_name]
+            self.readiness_client = motor_asyncio.AsyncIOMotorClient(
+                self.connection_string,
+                event_listeners=[AtlasCommandListener("readiness")],
+                tz_aware=True,
+                maxPoolSize=constants.MONGODB_READINESS_MAX_POOL_SIZE,
+                serverSelectionTimeoutMS=timeout_ms,
+                connectTimeoutMS=timeout_ms,
+                socketTimeoutMS=timeout_ms,
+            )
+            self.readiness_db = self.readiness_client[self.db_name]
             self._connected = True
             logger.info(f"Connected to MongoDB database: {self.db_name}")
         except Exception as e:
@@ -104,16 +181,30 @@ class MongoDBAdapter(BaseAdapter):
         """Close MongoDB connection."""
         if self.client:
             self.client.close()
-            self._connected = False
-            logger.info("Disconnected from MongoDB")
+        if self.analytics_client:
+            self.analytics_client.close()
+            self.analytics_client = None
+            self.analytics_db = None
+        if self.lease_client:
+            self.lease_client.close()
+            self.lease_client = None
+            self.lease_db = None
+        if self.readiness_client:
+            self.readiness_client.close()
+            self.readiness_client = None
+            self.readiness_db = None
+        self._connected = False
+        logger.info("Disconnected from MongoDB")
 
-    async def write(self, model_instances: list[BaseModel], collection: str) -> int:
+    async def write(
+        self, model_instances: list[BaseModel], collection: str
+    ) -> WriteResult:
         """Write model instances to MongoDB collection."""
         if not self._connected:
             raise DatabaseError("Not connected to database")
 
         if not model_instances:
-            return 0
+            return WriteResult()
 
         try:
             coll = self.db[collection]
@@ -122,27 +213,43 @@ class MongoDBAdapter(BaseAdapter):
             documents = []
             for instance in model_instances:
                 doc = instance.model_dump()
-                # Create _id from symbol and timestamp for deduplication
-                if "symbol" in doc and "timestamp" in doc:
+                if collection.startswith("analytics_"):
+                    computed_at = doc.get("metadata", {}).get("computed_at")
+                    if computed_at is not None:
+                        doc["timestamp"] = computed_at
+                if collection == "strategy_positions":
+                    doc["_updated_at"] = datetime.now(UTC)
+                if "timestamp" in doc and isinstance(doc["timestamp"], str):
                     ts = doc["timestamp"]
-                    if isinstance(ts, str):
-                        try:
-                            ts = datetime.fromisoformat(ts)
-                        except ValueError:
-                            # Handle malformed producer timestamps (#263): bare
-                            # "Z" suffix, or a numeric UTC offset with a
-                            # redundant trailing "Z" (e.g. "+00:00Z").
-                            normalized = _normalize_iso_timestamp(ts)
-                            ts = datetime.fromisoformat(normalized)
-                            logger.warning(
-                                "Normalized malformed timestamp %r -> %r for "
-                                "collection %s",
-                                doc["timestamp"],
-                                normalized,
-                                collection,
-                            )
-                        # Normalize back into document for correct storage type
-                        doc["timestamp"] = ts
+                    try:
+                        ts = self._as_utc_datetime(ts)
+                    except ValueError:
+                        # Handle malformed producer timestamps (#263): bare
+                        # "Z" suffix, or a numeric UTC offset with a
+                        # redundant trailing "Z" (e.g. "+00:00Z").
+                        logger.warning(
+                            "Rejected malformed timestamp %r for collection %s",
+                            doc["timestamp"],
+                            collection,
+                        )
+                        raise ValueError(
+                            f"invalid timestamp for MongoDB collection {collection}"
+                        ) from None
+                    doc["timestamp"] = ts
+
+                ttl_policy = ttl_policy_for_collection(collection)
+                if ttl_policy and ttl_policy.field == "_ttl_inserted_at":
+                    doc.setdefault("_ttl_inserted_at", datetime.now(UTC))
+
+                # Candles are one-row-per-symbol/timestamp. Signals carry their
+                # own unique identity and must not use millisecond timestamps.
+                if collection == "signals" and doc.get("signal_id"):
+                    doc["_id"] = doc["signal_id"]
+                elif collection.startswith(_SYNTHETIC_ID_COLLECTION_PREFIXES) and {
+                    "symbol",
+                    "timestamp",
+                }.issubset(doc):
+                    ts = doc["timestamp"]
                     timestamp_ms = int(ts.timestamp() * 1000)
                     doc["_id"] = f"{doc['symbol']}_{timestamp_ms}"
 
@@ -153,26 +260,31 @@ class MongoDBAdapter(BaseAdapter):
             # Insert with ordered=False to continue on duplicates
             try:
                 result = await coll.insert_many(documents, ordered=False)
-                return len(result.inserted_ids)
-            except DuplicateKeyError as e:
-                # Extract actual inserted count from error details
-                # This is expected behavior - duplicates are normal during backfill/replay
-                inserted_count = 0
-                if hasattr(e, "details") and e.details:
-                    inserted_count = e.details.get("nInserted", 0)
-                # Only log if we actually inserted something, otherwise it's just duplicates
-                if inserted_count > 0:
-                    logger.debug(
-                        f"Inserted {inserted_count}/{len(documents)} records to {collection} "
-                        f"(skipped {len(documents) - inserted_count} duplicates)"
+                return WriteResult(inserted=len(result.inserted_ids))
+            except BulkWriteError as e:
+                details = e.details or {}
+                write_errors = details.get("writeErrors", [])
+                duplicates = sum(error.get("code") == 11000 for error in write_errors)
+                failed = len(write_errors) - duplicates
+                inserted = int(details.get("nInserted", 0))
+                if failed:
+                    logger.error(
+                        "MongoDB bulk write had non-duplicate failures for %s: %s",
+                        collection,
+                        [error for error in write_errors if error.get("code") != 11000],
                     )
-                return inserted_count if inserted_count > 0 else 0
+                return WriteResult(inserted, duplicates, failed)
+            except DuplicateKeyError as e:
+                details = e.details or {}
+                return WriteResult(
+                    inserted=int(details.get("nInserted", 0)), duplicates=1
+                )
 
         except PyMongoError as e:
             # Check if this is a duplicate key error wrapped in another exception
             if "duplicate key error" in str(e).lower():
                 # Duplicates are expected - no need to log
-                return 0
+                return WriteResult(0, duplicates=1)
             # Only raise for actual errors, not duplicates
             logger.warning(f"MongoDB write error for {collection}: {e}")
             raise DatabaseError(f"Failed to write to MongoDB {collection}: {e}") from e
@@ -243,10 +355,111 @@ class MongoDBAdapter(BaseAdapter):
         try:
             coll = self.db[collection]
             update_data = self._prepare_for_bson(dict(data))
+            if collection == "strategy_positions":
+                update_data["_updated_at"] = datetime.now(UTC)
             result = await coll.update_many(filter_dict, {"$set": update_data})
             return int(result.modified_count)
         except PyMongoError as e:
             raise DatabaseError(f"Failed to update {collection}: {e}") from e
+
+    async def upsert_one(
+        self, collection: str, filter_dict: dict[str, Any], data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Atomically update the one document matching ``filter_dict``, or insert it.
+
+        One ``update_one(..., upsert=True)``, so there is no read-then-write
+        window (data-manager#378). ``created_at`` is stamped with
+        ``$setOnInsert`` only when ``data`` has none: naming a path in both
+        ``$set`` and ``$setOnInsert`` is a MongoDB conflict error.
+
+        Concurrent upserts are race-free only when the filter fields have a
+        unique index. The losing insert then fails with a duplicate-key error
+        and is retried once, which updates the winner's document.
+
+        Returns ``{"matched", "modified", "upserted_id"}``.
+        """
+        if not self._connected:
+            raise DatabaseError("Not connected to database")
+        query = self._build_equality_query(filter_dict)
+        if not query:
+            raise DatabaseError("upsert_one() refused: empty filter")
+        set_data = self._prepare_for_bson(dict(data))
+        if collection == "strategy_positions":
+            set_data["_updated_at"] = datetime.now(UTC)
+        update: dict[str, Any] = {"$set": set_data}
+        if "created_at" not in set_data:
+            update["$setOnInsert"] = {"created_at": datetime.now(UTC)}
+        coll = self.db[collection]
+        try:
+            try:
+                result = await coll.update_one(query, update, upsert=True)
+            except DuplicateKeyError:
+                result = await coll.update_one(query, update, upsert=True)
+        except PyMongoError as e:
+            raise DatabaseError(f"Failed to upsert {collection}: {e}") from e
+        return {
+            "matched": int(result.matched_count),
+            "modified": int(result.modified_count),
+            "upserted_id": (
+                str(result.upserted_id) if result.upserted_id is not None else None
+            ),
+        }
+
+    async def find_one_and_update(
+        self,
+        collection: str,
+        filter_dict: dict[str, Any],
+        set_data: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> dict[str, Any] | None:
+        """Equality compare-and-set: ``$set`` ``set_data`` if a document matches.
+
+        One ``findOneAndUpdate`` returning the document after the update
+        (``_id`` removed), or ``None`` when nothing matched. With ``upsert``, a
+        duplicate-key error means a document with the same unique key exists
+        but does not hold the expected values: that is a CAS conflict, so it
+        also returns ``None`` (the lease API treats it the same way).
+        """
+        if not self._connected:
+            raise DatabaseError("Not connected to database")
+        query = self._build_equality_query(filter_dict)
+        if not query:
+            raise DatabaseError("find_one_and_update() refused: empty filter")
+        try:
+            update_values = self._prepare_for_bson(dict(set_data))
+            if collection == "strategy_positions":
+                update_values["_updated_at"] = datetime.now(UTC)
+            document = await self.db[collection].find_one_and_update(
+                query,
+                {"$set": update_values},
+                upsert=upsert,
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError as e:
+            if upsert:
+                return None
+            raise DatabaseError(f"Failed to compare-and-set {collection}: {e}") from e
+        except PyMongoError as e:
+            raise DatabaseError(f"Failed to compare-and-set {collection}: {e}") from e
+        if document:
+            document.pop("_id", None)
+        return document
+
+    async def delete_many(self, collection: str, filter_dict: dict[str, Any]) -> int:
+        """Delete every document matching a flat equality filter; return the count.
+
+        An empty filter is refused: this never deletes a whole collection.
+        """
+        if not self._connected:
+            raise DatabaseError("Not connected to database")
+        query = self._build_equality_query(filter_dict)
+        if not query:
+            raise DatabaseError("delete_many() refused: empty filter")
+        try:
+            return int((await self.db[collection].delete_many(query)).deleted_count)
+        except PyMongoError as e:
+            raise DatabaseError(f"Failed to delete from {collection}: {e}") from e
 
     async def query_range(
         self,
@@ -254,8 +467,20 @@ class MongoDBAdapter(BaseAdapter):
         start: datetime,
         end: datetime,
         symbol: str | None = None,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        descending: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query records within time range."""
+        """Query records within time range.
+
+        ``limit``/``offset``/``descending`` push the row cap and sort
+        direction down to the cursor (petrosa-data-manager#331) instead of
+        the caller fetching the full range and slicing it in Python. When
+        ``limit`` is ``None`` the full range is returned, preserving the
+        original behaviour for callers that still need every row (e.g. the
+        cutover fallback path, analytics calculators).
+        """
         if not self._connected:
             raise DatabaseError("Not connected to database")
 
@@ -266,8 +491,11 @@ class MongoDBAdapter(BaseAdapter):
             if symbol:
                 query["symbol"] = symbol
 
-            cursor = coll.find(query).sort("timestamp", ASCENDING)
-            documents = await cursor.to_list(length=None)
+            sort_direction = DESCENDING if descending else ASCENDING
+            cursor = coll.find(query).sort("timestamp", sort_direction)
+            if limit is not None:
+                cursor = cursor.skip(offset).limit(limit)
+            documents = await cursor.to_list(length=limit)
 
             # Remove _id from results
             for doc in documents:
@@ -292,7 +520,17 @@ class MongoDBAdapter(BaseAdapter):
             if symbol:
                 query["symbol"] = symbol
 
-            cursor = coll.find(query).sort("timestamp", -1).limit(limit)
+            cursor = (
+                coll.find(query)
+                .sort(
+                    [
+                        ("timestamp", -1),
+                        ("metadata.computed_at", -1),
+                        ("_id", -1),
+                    ]
+                )
+                .limit(limit)
+            )
             documents = await cursor.to_list(length=limit)
 
             # Remove _id from results
@@ -370,12 +608,171 @@ class MongoDBAdapter(BaseAdapter):
                 f"Failed to query {collection} with filters: {e}"
             ) from e
 
+    @staticmethod
+    def _build_equality_query(filter_dict: dict[str, Any] | None) -> dict[str, Any]:
+        """Validate and pass through a flat equality filter.
+
+        Refuses raw MongoDB query operators (keys starting with ``$``, or any
+        dict-valued entry implying an operator like ``{"$gte": 5}``) — mirrors
+        the same guard already applied in :meth:`update`. The generic query
+        API's ``filter`` query param (petrosa-data-manager#282) is reachable
+        without authentication; accepting raw Mongo operators here would let a
+        caller run arbitrary ``$where``/``$expr`` queries against production
+        data instead of the flat equality semantics the route has always
+        documented and the in-memory ``_apply_filter`` helper enforced.
+        """
+        if not filter_dict:
+            return {}
+        query: dict[str, Any] = {}
+        for key, value in filter_dict.items():
+            if key.startswith("$") or isinstance(value, dict):
+                raise DatabaseError(
+                    "filter must be a flat equality match, "
+                    f"got operator-like entry {key!r}: {value!r}"
+                )
+            query[key] = value
+        return query
+
+    async def find_paginated(
+        self,
+        collection: str,
+        *,
+        filter_dict: dict[str, Any] | None = None,
+        sort_list: list[tuple[str, int]] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        cursor: dict[str, Any] | None = None,
+        include_cursor: bool = False,
+        unique_sort: bool = False,
+    ) -> (
+        tuple[list[dict[str, Any]], int]
+        | tuple[list[dict[str, Any]], int, dict[str, Any] | None]
+    ):
+        """Query a collection with filter/sort/limit/offset pushed to the driver.
+
+        Resolves petrosa-data-manager#282: the generic query API previously
+        loaded the entire collection into memory via ``query_range(start=
+        datetime.min, end=datetime.max)`` and then filtered/sorted/paginated
+        in Python — response time scaled with collection size instead of
+        ``limit``, making ``klines_5m`` (68k+ docs) effectively unqueryable.
+        Here ``filter``/``sort``/``limit``/``offset`` are all executed by
+        MongoDB itself (``find().sort().skip().limit()``), and ``total`` comes
+        from ``count_documents()`` rather than ``len(records)``.
+
+        Args:
+            collection: Collection name.
+            filter_dict: Flat equality filter (``{field: value}``); operator
+                keys/values are refused, see :meth:`_build_equality_query`.
+            sort_list: Ordered ``[(field, direction), ...]`` pairs, direction
+                is ``1`` (ascending) or ``-1`` (descending). First entry is
+                the primary sort key, matching pymongo's ``cursor.sort()``
+                semantics and the previous in-memory ``_apply_sort`` behavior.
+            limit: Max documents to return.
+            offset: Documents to skip before collecting ``limit``.
+            cursor: Keyset cursor from a previous page; implies ``unique_sort``.
+            include_cursor: Return ``(documents, total, next_cursor_data)``.
+            unique_sort: Opt in to keyset pagination: ``_id`` is appended to
+                the sort as a tiebreaker and one extra document is fetched to
+                detect a next page. Off by default, so a plain sorted request
+                uses exactly the caller's sort spec and ``limit`` (index-backed
+                sorts such as ``{"close_time": -1}`` stay index-backed).
+
+        Returns:
+            ``(documents, total_count)`` — ``total_count`` reflects the full
+            filtered set, not just the page returned.
+        """
+        if not self._connected:
+            raise DatabaseError("Not connected to database")
+
+        query = self._build_equality_query(filter_dict)
+        if start is not None or end is not None:
+            timestamp_filter: dict[str, datetime] = {}
+            if start is not None:
+                timestamp_filter["$gte"] = start
+            if end is not None:
+                timestamp_filter["$lt"] = end
+            query["timestamp"] = timestamp_filter
+        keyset = unique_sort or (bool(cursor) and "sort" in cursor)
+        effective_sort = list(sort_list or [])
+        if (
+            keyset
+            and effective_sort
+            and "_id" not in {field for field, _ in effective_sort}
+        ):
+            effective_sort.append(("_id", effective_sort[0][1]))
+        if cursor:
+            cursor_sort = [tuple(item) for item in cursor.get("sort", [])]
+            cursor_values = cursor.get("values", [])
+            if not cursor_sort:
+                cursor_sort = [(cursor["field"], cursor["direction"])]
+                cursor_values = [cursor["value"]]
+            if cursor_sort != effective_sort or len(cursor_values) != len(cursor_sort):
+                raise DatabaseError("cursor does not match the unique sort")
+            normalized_values = []
+            for (field, _), value in zip(cursor_sort, cursor_values, strict=True):
+                if field == "timestamp" and isinstance(value, str):
+                    value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                normalized_values.append(value)
+            comparisons = []
+            for index, (field, direction) in enumerate(cursor_sort):
+                value = normalized_values[index]
+                prefix = [
+                    {name: normalized_values[pos]}
+                    for pos, (name, _) in enumerate(cursor_sort[:index])
+                ]
+                boundary = {"$gt" if direction == 1 else "$lt": value}
+                comparisons.append({"$and": [*prefix, {field: boundary}]})
+            cursor_query = {"$or": comparisons}
+            query = {"$and": [query, cursor_query]} if query else cursor_query
+
+        try:
+            coll = self.db[collection]
+
+            total = await coll.count_documents(query)
+
+            db_cursor = coll.find(query)
+            if effective_sort:
+                db_cursor = db_cursor.sort(effective_sort)
+            fetch_limit = limit + 1 if keyset and effective_sort else limit
+            if not cursor:
+                db_cursor = db_cursor.skip(offset)
+            db_cursor = db_cursor.limit(fetch_limit)
+            documents = await db_cursor.to_list(length=fetch_limit)
+            has_next = len(documents) > limit
+            if has_next:
+                documents = documents[:limit]
+
+            next_values = (
+                [documents[-1].get(field) for field, _ in effective_sort]
+                if has_next and effective_sort and documents
+                else None
+            )
+            for doc in documents:
+                doc.pop("_id", None)
+
+            next_data = None
+            if keyset and has_next and effective_sort and documents:
+                next_data = {
+                    "sort": effective_sort,
+                    "values": next_values,
+                }
+            result = (documents, int(total), next_data)
+            return result if include_cursor else result[:2]
+
+        except PyMongoError as e:
+            raise DatabaseError(
+                f"Failed to query {collection} with pagination: {e}"
+            ) from e
+
     async def get_record_count(
         self,
         collection: str,
         start: datetime | None = None,
         end: datetime | None = None,
         symbol: str | None = None,
+        max_count: int | None = None,
     ) -> int:
         """Get count of records matching criteria."""
         if not self._connected:
@@ -394,19 +791,41 @@ class MongoDBAdapter(BaseAdapter):
             if symbol:
                 query["symbol"] = symbol
 
-            count = await coll.count_documents(query)
+            # count_documents(limit=None) becomes {"$limit": null}, which Mongo
+            # rejects -- only cap the count when a positive max_count is given.
+            count_kwargs = {}
+            if max_count is not None and max_count > 0:
+                count_kwargs["limit"] = max_count
+            count = await coll.count_documents(query, **count_kwargs)
             return count
 
         except PyMongoError as e:
             raise DatabaseError(f"Failed to count records in {collection}: {e}") from e
 
-    async def ensure_indexes(self, collection: str) -> None:
+    async def ensure_indexes(
+        self, collection: str, *, database: Any | None = None
+    ) -> None:
         """Ensure indexes exist for collection."""
         if not self._connected:
             raise DatabaseError("Not connected to database")
 
+        # petrosa-data-manager#923: the PyMongoError handler below reads these. Bind them before the
+        # try, so an error in index_information() reaches the TTL fallback instead of an
+        # UnboundLocalError that skipped the rest of startup's index/TTL coverage.
+        ttl_policy = ttl_policy_for_collection(collection)
+        existing_ttl = False
+        coll = None
         try:
-            coll = self.db[collection]
+            target_database = (
+                database
+                if database is not None
+                else (
+                    self.lease_db
+                    if collection == "service_leases" and self.lease_db is not None
+                    else self.db
+                )
+            )
+            coll = target_database[collection]
 
             # Create indexes based on collection type
             if collection == "schemas":
@@ -442,6 +861,76 @@ class MongoDBAdapter(BaseAdapter):
                         name="received_at_ttl_1d",
                     ),
                 ]
+            elif collection == "positions":
+                indexes = [
+                    IndexModel([("position_id", ASCENDING)], unique=True),
+                    IndexModel([("status", ASCENDING), ("symbol", ASCENDING)]),
+                    IndexModel([("strategy_id", ASCENDING), ("status", ASCENDING)]),
+                    IndexModel([("entry_time", DESCENDING)]),
+                    IndexModel(
+                        [
+                            ("_mysql_copy_pending", ASCENDING),
+                            ("_mysql_copy_attempted_at", ASCENDING),
+                            ("_id", ASCENDING),
+                        ],
+                        name="trading_state_mysql_pending",
+                    ),
+                ]
+            elif collection == "strategy_positions":
+                indexes = [
+                    IndexModel([("timestamp", ASCENDING)]),
+                    IndexModel([("symbol", ASCENDING), ("timestamp", ASCENDING)]),
+                    IndexModel([("_updated_at", ASCENDING)], name="updated_at_asc"),
+                ]
+            elif collection == "daily_pnl":
+                indexes = [
+                    IndexModel([("date", ASCENDING)], unique=True),
+                    IndexModel(
+                        [
+                            ("_mysql_copy_pending", ASCENDING),
+                            ("_mysql_copy_attempted_at", ASCENDING),
+                            ("_id", ASCENDING),
+                        ],
+                        name="trading_state_mysql_pending",
+                    ),
+                ]
+            elif collection == "strategy_configs_global":
+                indexes = [IndexModel([("strategy_id", ASCENDING)], unique=True)]
+            elif collection == "strategy_configs_symbol":
+                indexes = [
+                    IndexModel(
+                        [
+                            ("strategy_id", ASCENDING),
+                            ("symbol", ASCENDING),
+                            ("side", ASCENDING),
+                        ],
+                        unique=True,
+                    )
+                ]
+            elif collection == "strategy_config_audit":
+                indexes = [
+                    IndexModel([("strategy_id", ASCENDING), ("changed_at", DESCENDING)])
+                ]
+            elif collection == "strategy_lifecycle_events":
+                indexes = [
+                    IndexModel(
+                        [("strategy_id", ASCENDING), ("transitioned_at", DESCENDING)],
+                        name="strategy_id_transitioned_at",
+                    )
+                ]
+            elif collection == "strategy_lifecycle_states":
+                indexes = [
+                    IndexModel(
+                        [("strategy_id", ASCENDING), ("timestamp", DESCENDING)],
+                        name="strategy_id_timestamp_desc",
+                    )
+                ]
+            elif collection == "performance_snapshots":
+                indexes = [
+                    IndexModel([("strategy_id", ASCENDING)], unique=True),
+                ]
+            elif collection == "cio_auto_resume_registry":
+                indexes = [IndexModel([("strategy_id", ASCENDING)], unique=True)]
             elif collection == "cio_decisions":
                 # Cross-service identifier contract (P0.2b): `cio_decisions` collection
                 # CIO has assigned decision_id by the time it publishes onto
@@ -451,6 +940,26 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("strategy_id", ASCENDING)]),
                     IndexModel([("timestamp", ASCENDING)]),
                     IndexModel([("action", ASCENDING)]),
+                    # TTL self-heal (2026-09-20). Same pattern + rationale as
+                    # `intents` above: a dedicated index name on the
+                    # subscriber-set `received_at` datetime (always a real
+                    # BSON Date — `DecisionEvent.received_at`
+                    # default_factory=datetime.now(UTC)), recreated on every
+                    # startup so the collection self-heals even if an
+                    # operator drops the index. Unlike `signals`, this
+                    # self-heal is baked in from day one — the `signals` TTL
+                    # was maintenance-job-only, which is exactly why it went
+                    # unapplied in prod for weeks undetected. `cio_decisions`
+                    # has confirmed readers (see constants.CIO_DECISIONS_TTL_SECONDS),
+                    # so this window is bounded by the `intents` join, not
+                    # "no reader" like `signals`/`alerts`. MySQL
+                    # `cio_decisions` (see mysql_adapter.py) is the unbounded
+                    # permanent copy.
+                    IndexModel(
+                        [("received_at", ASCENDING)],
+                        expireAfterSeconds=constants.CIO_DECISIONS_TTL_SECONDS,
+                        name="received_at_ttl_1d",
+                    ),
                 ]
             elif collection == "execution_events":
                 # Cross-service identifier contract (P0.2c): `execution_events` collection
@@ -462,9 +971,33 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("decision_id", ASCENDING)]),
                     IndexModel([("order_id", ASCENDING)]),
                     IndexModel([("strategy_id", ASCENDING)]),
-                    IndexModel([("timestamp", ASCENDING)]),
                     IndexModel([("event_type", ASCENDING)]),
+                    IndexModel(
+                        [("event_type", ASCENDING), ("timestamp", DESCENDING)],
+                        name="event_type_timestamp_desc",
+                    ),
+                    IndexModel(
+                        [
+                            ("strategy_id", ASCENDING),
+                            ("event_type", ASCENDING),
+                            ("timestamp", DESCENDING),
+                        ],
+                        name="strategy_event_type_timestamp_desc",
+                    ),
                 ]
+                if constants.HISTORIC_COPY_PROOF_ENABLED:
+                    indexes.append(
+                        IndexModel(
+                            [("timestamp", ASCENDING)],
+                            expireAfterSeconds=constants.EXECUTION_EVENTS_TTL_SECONDS,
+                            name="timestamp_ttl",
+                            partialFilterExpression={
+                                "mysql_copied_at": {"$exists": True}
+                            },
+                        )
+                    )
+                else:
+                    indexes.append(IndexModel([("timestamp", ASCENDING)]))
             elif collection == "pnl_events":
                 # Cross-service identifier contract (P0.2d): `pnl_events` collection.
                 # A single decision can produce many P&L events over time
@@ -501,6 +1034,86 @@ class MongoDBAdapter(BaseAdapter):
                         name="_ttl_inserted_at_ttl",
                     ),
                 ]
+            elif collection == "health_metrics":
+                indexes = [
+                    IndexModel([("symbol", ASCENDING), ("timestamp", DESCENDING)]),
+                    IndexModel(
+                        [("timestamp", ASCENDING)],
+                        expireAfterSeconds=constants.HEALTH_METRICS_TTL_SECONDS,
+                        name="timestamp_ttl",
+                    ),
+                ]
+            elif collection == "audit_logs":
+                indexes = [
+                    IndexModel([("dataset_id", ASCENDING), ("timestamp", DESCENDING)]),
+                    IndexModel([("timestamp", DESCENDING)]),
+                    IndexModel(
+                        [("timestamp", ASCENDING)],
+                        expireAfterSeconds=constants.AUDIT_LOGS_TTL_SECONDS,
+                        name="timestamp_ttl",
+                    ),
+                ]
+            elif collection == "datasets":
+                indexes = [IndexModel([("dataset_id", ASCENDING)], unique=True)]
+            elif collection == "lineage_records":
+                indexes = [
+                    IndexModel([("dataset_id", ASCENDING), ("created_at", DESCENDING)])
+                ]
+            elif collection == "service_leases":
+                indexes = [
+                    IndexModel([("name", ASCENDING)], unique=True, name="name_unique"),
+                    IndexModel(
+                        [("expires_at", ASCENDING)],
+                        expireAfterSeconds=3600,
+                        name="expires_at_ttl",
+                    ),
+                ]
+            elif collection == "config_rate_limits":
+                indexes = [
+                    IndexModel([("changed_by", ASCENDING), ("timestamp", DESCENDING)]),
+                ]
+            elif collection == "funding_rates":
+                indexes = [
+                    IndexModel([("symbol", ASCENDING), ("timestamp", DESCENDING)])
+                ]
+            elif collection.startswith("klines_"):
+                indexes = [
+                    IndexModel(
+                        [("symbol", ASCENDING), ("timestamp", ASCENDING)],
+                        unique=True,
+                        name="symbol_timestamp_unique",
+                    )
+                ]
+            elif collection.startswith("analytics_"):
+                indexes = [
+                    IndexModel(
+                        [
+                            ("symbol", ASCENDING),
+                            ("timestamp", DESCENDING),
+                            ("metadata.computed_at", DESCENDING),
+                        ],
+                        name="latest_analytics",
+                    ),
+                    IndexModel(
+                        [("metadata.computed_at", ASCENDING)],
+                        expireAfterSeconds=constants.ANALYTICS_TTL_SECONDS,
+                        name="computed_at_ttl",
+                    ),
+                ]
+            elif collection.startswith("trades_"):
+                indexes = [
+                    IndexModel([("symbol", ASCENDING), ("timestamp", ASCENDING)])
+                ]
+                if constants.HISTORIC_COPY_PROOF_ENABLED:
+                    indexes.append(
+                        IndexModel(
+                            [("timestamp", ASCENDING)],
+                            expireAfterSeconds=constants.TRADES_TTL_SECONDS,
+                            name="timestamp_ttl",
+                        )
+                    )
+                else:
+                    indexes.append(IndexModel([("timestamp", ASCENDING)]))
             else:
                 # Default time-series indexes
                 indexes = [
@@ -508,13 +1121,185 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("symbol", ASCENDING), ("timestamp", ASCENDING)]),
                 ]
 
-            await coll.create_indexes(indexes)
+            existing_indexes_result = coll.index_information()
+            existing_indexes = (
+                await existing_indexes_result
+                if inspect.isawaitable(existing_indexes_result)
+                else {}
+            )
+            if not isinstance(existing_indexes, dict):
+                existing_indexes = {}
+            if ttl_policy:
+                ttl_key = {ttl_policy.field: ASCENDING}
+                ttl_options: dict[str, Any] = {
+                    "expireAfterSeconds": ttl_policy.seconds,
+                    "name": (
+                        "timestamp_ttl_1h"
+                        if collection == "config_rate_limits"
+                        else "application_ttl"
+                    ),
+                }
+                if ttl_policy.partial_filter_expression:
+                    ttl_options["partialFilterExpression"] = (
+                        ttl_policy.partial_filter_expression
+                    )
+                existing_ttl = any(
+                    dict(definition.get("key", {})) == ttl_key
+                    and definition.get("expireAfterSeconds")
+                    == ttl_options["expireAfterSeconds"]
+                    and definition.get("partialFilterExpression", {})
+                    == ttl_options.get("partialFilterExpression", {})
+                    for definition in existing_indexes.values()
+                )
+                index_ttl = any(
+                    index.document.get("key") == ttl_key
+                    and index.document.get("expireAfterSeconds")
+                    == ttl_options["expireAfterSeconds"]
+                    and index.document.get("partialFilterExpression", {})
+                    == ttl_options.get("partialFilterExpression", {})
+                    for index in indexes
+                )
+                indexes = [
+                    index
+                    for index in indexes
+                    if index.document.get("key") != ttl_key
+                    or "expireAfterSeconds" not in index.document
+                    or (
+                        index_ttl
+                        and not existing_ttl
+                        and index.document.get("expireAfterSeconds")
+                        == ttl_options["expireAfterSeconds"]
+                        and index.document.get("partialFilterExpression", {})
+                        == ttl_options.get("partialFilterExpression", {})
+                    )
+                ]
+                if not existing_ttl:
+                    for name, definition in existing_indexes.items():
+                        definition_key = dict(definition.get("key", {}))
+                        if definition_key == ttl_key or (
+                            name == ttl_options["name"] and definition_key != ttl_key
+                        ):
+                            await coll.drop_index(name)
+                if not existing_ttl and not index_ttl:
+                    indexes.append(
+                        IndexModel([(ttl_policy.field, ASCENDING)], **ttl_options)
+                    )
+
+            # MongoDB rejects an equivalent key pattern when the requested name
+            # differs from an existing plain index. Reuse equivalent indexes so
+            # legacy names cannot prevent startup from reaching TTL coverage.
+            def _index_options(definition: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    key: definition[key]
+                    for key in (
+                        "expireAfterSeconds",
+                        "partialFilterExpression",
+                        "unique",
+                        "sparse",
+                        "collation",
+                    )
+                    if key in definition
+                }
+
+            def _index_key(definition: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+                return tuple(dict(definition.get("key", {})).items())
+
+            existing_equivalent_keys = {
+                (
+                    _index_key(definition),
+                    repr(_index_options(definition)),
+                )
+                for definition in existing_indexes.values()
+            }
+            existing_ttl_keys = {
+                _index_key(definition)
+                for definition in existing_indexes.values()
+                if "expireAfterSeconds" in definition
+            }
+            indexes = [
+                index
+                for index in indexes
+                if (
+                    _index_key(index.document),
+                    repr(_index_options(index.document)),
+                )
+                not in existing_equivalent_keys
+                and not (
+                    _index_key(index.document) in existing_ttl_keys
+                    and "expireAfterSeconds" not in index.document
+                )
+            ]
+
+            if collection.startswith("klines_"):
+                await coll.create_index(
+                    [("symbol", ASCENDING), ("timestamp", ASCENDING)],
+                    unique=True,
+                    name="symbol_timestamp_unique",
+                )
+                if ttl_policy and not existing_ttl:
+                    ttl_options = {
+                        "expireAfterSeconds": ttl_policy.seconds,
+                        "name": "application_ttl",
+                    }
+                    await coll.create_index(
+                        [(ttl_policy.field, ASCENDING)], **ttl_options
+                    )
+            else:
+                if indexes:
+                    await coll.create_indexes(indexes)
             logger.info(
                 f"Indexes created/verified for MongoDB collection: {collection}"
             )
 
         except PyMongoError as e:
             logger.warning(f"Failed to ensure indexes for {collection}: {e}")
+            if ttl_policy and not existing_ttl and coll is not None:
+                ttl_options = {
+                    "expireAfterSeconds": ttl_policy.seconds,
+                    "name": (
+                        "timestamp_ttl_1h"
+                        if collection == "config_rate_limits"
+                        else "application_ttl"
+                    ),
+                }
+                if ttl_policy.partial_filter_expression:
+                    ttl_options["partialFilterExpression"] = (
+                        ttl_policy.partial_filter_expression
+                    )
+                try:
+                    await coll.create_index(
+                        [(ttl_policy.field, ASCENDING)], **ttl_options
+                    )
+                except PyMongoError as ttl_error:
+                    logger.warning(
+                        "Failed to ensure TTL index for %s after index batch failure: %s",
+                        collection,
+                        ttl_error,
+                    )
+        finally:
+            await self._ensure_overlay_index(collection, coll)
+
+    async def _ensure_overlay_index(self, collection: str, coll: Any) -> None:
+        """Ensure the index behind the live closed-entry-order read (#955), on its own.
+
+        It is not part of the batch above: a failing sibling index must not skip it. A failure is an ERROR with the
+        index name and never raises, so startup goes on (the read is then only slower).
+        """
+        if collection not in OVERLAY_INDEX_COLLECTIONS or coll is None:
+            return
+        try:
+            await coll.create_index(
+                [("status", ASCENDING), ("entry_order_id", ASCENDING)],
+                name=OVERLAY_INDEX_NAME,
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to ensure index %s on %s: %s: %s",
+                OVERLAY_INDEX_NAME,
+                collection,
+                type(exc).__name__,
+                exc,
+            )
 
     async def delete_range(
         self,
@@ -550,6 +1335,34 @@ class MongoDBAdapter(BaseAdapter):
             return collections
         except PyMongoError as e:
             raise DatabaseError(f"Failed to list collections: {e}") from e
+
+    async def ensure_ttl_coverage(self) -> None:
+        """Ensure and verify TTL coverage for every live application collection."""
+        system_databases = {"admin", "config", "local"}
+        for database_name in await self.client.list_database_names():
+            if database_name in system_databases:
+                continue
+            database = self.client[database_name]
+            for collection in await database.list_collection_names():
+                policy = ttl_policy_for_collection(collection)
+                if policy is None:
+                    raise DatabaseError(
+                        f"MongoDB collection {database_name}.{collection} "
+                        "has no registered TTL policy"
+                    )
+                await self.ensure_indexes(collection, database=database)
+                index_information = await database[collection].index_information()
+                if not any(
+                    dict(definition.get("key", {})) == {policy.field: ASCENDING}
+                    and definition.get("expireAfterSeconds") == policy.seconds
+                    and definition.get("partialFilterExpression", {})
+                    == (policy.partial_filter_expression or {})
+                    for definition in index_information.values()
+                ):
+                    raise DatabaseError(
+                        f"MongoDB collection {database_name}.{collection} "
+                        "has no verified TTL index"
+                    )
 
     # -------------------------------------------------------------------------
     # Read-only introspection helpers (petrosa_k8s#794 storage-inventory audit)
@@ -635,9 +1448,10 @@ class MongoDBAdapter(BaseAdapter):
 
         try:
             target_db = self.client[db_name]
-            spec = await target_db.list_collections(
-                filter={"name": collection}
-            ).to_list(length=1)
+            cursor = target_db.list_collections(filter={"name": collection})
+            if inspect.isawaitable(cursor):
+                cursor = await cursor
+            spec = await cursor.to_list(length=1)
         except PyMongoError as exc:
             raise DatabaseError(
                 f"Failed to read collection spec for {db_name}.{collection}: {exc}"
@@ -694,34 +1508,26 @@ class MongoDBAdapter(BaseAdapter):
         """
         from decimal import Decimal
 
-        new_doc = {}
-        for key, value in doc.items():
-            str_key = str(key)
-            if str_key in new_doc:
-                logger.warning(
-                    "Key collision detected during BSON preparation: '%s' "
-                    "already exists in document. Data may be overwritten.",
-                    str_key,
-                )
-
+        def prepare(value: Any) -> Any:
             if isinstance(value, Decimal):
-                new_doc[str_key] = float(value)
-            elif isinstance(value, dict):
-                new_doc[str_key] = MongoDBAdapter._prepare_for_bson(value)
-            elif isinstance(value, list):
-                new_doc[str_key] = [
-                    (
-                        MongoDBAdapter._prepare_for_bson(item)
-                        if isinstance(item, dict)
-                        else float(item)
-                        if isinstance(item, Decimal)
-                        else item
-                    )
-                    for item in value
-                ]
-            else:
-                new_doc[str_key] = value
-        return new_doc
+                return float(value)
+            if isinstance(value, dict):
+                result: dict[str, Any] = {}
+                for key, item in value.items():
+                    str_key = str(key)
+                    if str_key in result:
+                        logger.warning(
+                            "Key collision detected during BSON preparation: '%s' "
+                            "already exists in document. Data may be overwritten.",
+                            str_key,
+                        )
+                    result[str_key] = prepare(item)
+                return result
+            if isinstance(value, list | tuple):
+                return [prepare(item) for item in value]
+            return value
+
+        return prepare(doc)
 
     # -------------------------------------------------------------------------
     # Configuration Management Methods

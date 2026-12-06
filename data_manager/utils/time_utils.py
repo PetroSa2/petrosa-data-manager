@@ -2,7 +2,45 @@
 Time utility functions for Data Manager.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+try:
+    from datetime import UTC
+except ImportError:  # pragma: no cover - py<3.11 fallback, matches rest of repo
+    UTC = timezone.utc  # noqa: UP017
+
+
+def as_aware_utc(value: datetime | str) -> datetime:
+    """Normalize a timestamp value to a timezone-aware UTC ``datetime``.
+
+    MongoDB drivers (PyMongo/Motor) return **naive** ``datetime`` objects for
+    BSON dates by default -- the driver does not attach ``tzinfo`` even
+    though the underlying value is always UTC. Mixing such a naive value
+    with an aware ``datetime.now(timezone.utc)`` in a subtraction or
+    comparison raises ``TypeError: can't subtract/compare offset-naive and
+    offset-aware datetimes`` (petrosa-data-manager#312).
+
+    Mirrors the ``_as_aware_utc()`` helper pattern already used in
+    ``petrosa-otel`` ``rate_limiter.py`` (petrosa_k8s#1095 / commit
+    ``992edc8b``).
+
+    Args:
+        value: An ISO-format string or a ``datetime`` (naive or aware).
+
+    Returns:
+        An aware UTC ``datetime``. Naive values are treated as already UTC,
+        matching how MongoDB stores BSON dates internally.
+    """
+    if isinstance(value, str):
+        normalized = value.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1]
+            if not normalized.endswith("+00:00"):
+                normalized += "+00:00"
+        value = datetime.fromisoformat(normalized)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value
 
 
 def parse_timeframe_to_minutes(timeframe: str) -> int:
@@ -48,6 +86,14 @@ def parse_timeframe_to_seconds(timeframe: str) -> int:
         Number of seconds
     """
     return parse_timeframe_to_minutes(timeframe) * 60
+
+
+def last_closed_candle_open(now: datetime, timeframe: str) -> datetime:
+    """Return the open time of the latest fully closed candle."""
+    now = as_aware_utc(now)
+    interval_seconds = parse_timeframe_to_seconds(timeframe)
+    closed_epoch = int(now.timestamp()) // interval_seconds * interval_seconds
+    return datetime.fromtimestamp(closed_epoch - interval_seconds, tz=UTC)
 
 
 def calculate_expected_records(start: datetime, end: datetime, timeframe: str) -> int:

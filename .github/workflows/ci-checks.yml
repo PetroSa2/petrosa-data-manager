@@ -11,10 +11,18 @@ on:
 jobs:
   pipeline:
     name: CI Pipeline
-    uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@ac55a0ad451d63a6973d6228deebb5651814ca98  # yamllint disable-line rule:line-length
+    uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@7a2c990db8bf18394ca8f104694092c16f86349a  # yamllint disable-line rule:line-length
     with:
       service-name: 'data-manager'
       image-name: 'yurisa2/petrosa-data-manager'
       python-version: '3.11'
       skip-docker-build: true
+      # Explicit per-repo floor (petrosa_k8s#1052 epic step 5 / #290). Measured
+      # coverage is 87% (quality-baseline-2026-09.md §1), far above the
+      # shared-workflow default of 40 — per the socket-client precedent
+      # (petrosa-socket-client#136 / PR #140) and siblings extractor#286/
+      # tradeengine#575, pin the canonical Golden Standard floor of 40
+      # explicitly instead of a narrower ratchet that would need repeated
+      # manual bumps as coverage naturally grows.
+      coverage-threshold: '40'
     secrets: inherit

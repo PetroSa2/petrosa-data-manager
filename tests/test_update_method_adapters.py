@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import sqlalchemy as sa
 
-from data_manager.db.base_adapter import DatabaseError
+from data_manager.db.base_adapter import DatabaseError, TemporalValueError
 from data_manager.db.mongodb_adapter import MongoDBAdapter
 from data_manager.db.mysql_adapter import MySQLAdapter
 
@@ -22,7 +22,7 @@ from data_manager.db.mysql_adapter import MySQLAdapter
 @pytest.fixture
 def positions_adapter():
     """MySQLAdapter backed by SQLite with a positions-shaped table pre-seeded."""
-    a = MySQLAdapter("sqlite:///:memory:")
+    a = MySQLAdapter("sqlite:///:memory:", role="serving")
     a.engine_options = {}
     a.engine = sa.create_engine("sqlite:///:memory:")
     a._connected = True
@@ -83,17 +83,29 @@ class TestMySQLAdapterUpdate:
         )
         assert rowcount == 0
 
-    def test_update_empty_filter_refuses_full_table_update(self, positions_adapter):
-        with pytest.raises(DatabaseError, match="would UPDATE every row") as exc_info:
-            positions_adapter.update("positions", {}, {"quantity": 9.0})
-        assert "would UPDATE every row" in str(exc_info.value)
-
-    def test_update_filter_key_not_a_column_refuses(self, positions_adapter):
-        with pytest.raises(DatabaseError, match="would UPDATE every row") as exc_info:
-            positions_adapter.update(
-                "positions", {"not_a_column": "x"}, {"quantity": 9.0}
+    def test_update_unknown_filter_key_matches_no_rows(self, positions_adapter, caplog):
+        with caplog.at_level("WARNING"):
+            rowcount = positions_adapter.update(
+                "positions",
+                {"no_such_col": 1, "symbol": "BTCUSDT"},
+                {"quantity": 9.0},
             )
-        assert "would UPDATE every row" in str(exc_info.value)
+
+        assert rowcount == 0
+        assert "no_such_col" in caplog.text
+        assert "positions" in caplog.text
+        rows = positions_adapter.query_range("positions", datetime.min, datetime.max)
+        assert {row["quantity"] for row in rows} == {1.0, 5.0}
+
+    def test_update_operator_filter_is_rejected(self, positions_adapter):
+        with pytest.raises(DatabaseError, match="flat equality match") as exc_info:
+            positions_adapter.update("positions", {"$where": "1=1"}, {"quantity": 9.0})
+        assert "flat equality match" in str(exc_info.value)
+
+    def test_update_empty_filter_refuses_full_table_update(self, positions_adapter):
+        with pytest.raises(DatabaseError, match="empty filter") as exc_info:
+            positions_adapter.update("positions", {}, {"quantity": 9.0})
+        assert "empty filter" in str(exc_info.value)
 
     def test_update_data_with_no_matching_columns_is_noop(self, positions_adapter):
         rowcount = positions_adapter.update(
@@ -122,6 +134,31 @@ class TestMySQLAdapterUpdate:
         eth = next(r for r in rows if r["symbol"] == "ETHUSDT")
         assert eth["updated_at"] is not None
 
+    def test_update_aware_datetime_is_normalized_to_naive_utc(self, positions_adapter):
+        assert (
+            positions_adapter.update(
+                "positions",
+                {"symbol": "ETHUSDT"},
+                {"updated_at": "2026-08-25T03:00:00-03:00"},
+            )
+            == 1
+        )
+        eth = next(
+            row
+            for row in positions_adapter.query_range(
+                "positions", datetime.min, datetime.max
+            )
+            if row["symbol"] == "ETHUSDT"
+        )
+        assert eth["updated_at"] == datetime(2026, 8, 25, 6, 0)
+
+    def test_update_invalid_temporal_value_is_rejected(self, positions_adapter):
+        with pytest.raises(TemporalValueError) as exc_info:
+            positions_adapter.update(
+                "positions", {"symbol": "ETHUSDT"}, {"updated_at": "not-a-date"}
+            )
+        assert "updated_at" in str(exc_info.value)
+
 
 class TestMongoDBAdapterUpdate:
     @pytest.fixture
@@ -145,6 +182,19 @@ class TestMongoDBAdapterUpdate:
         call_args = coll.update_many.call_args
         assert call_args.args[0] == {"symbol": "BTCUSDT"}
         assert call_args.args[1] == {"$set": {"pnl": 42.0}}
+
+    @pytest.mark.asyncio
+    async def test_update_stamps_strategy_position_updates(self, adapter):
+        coll = MagicMock()
+        coll.update_many = AsyncMock(return_value=MagicMock(modified_count=1))
+        adapter.db.__getitem__.return_value = coll
+
+        await adapter.update(
+            "strategy_positions", {"strategy_position_id": "id"}, {"status": "open"}
+        )
+
+        update = coll.update_many.call_args.args[1]["$set"]
+        assert isinstance(update["_updated_at"], datetime)
 
     @pytest.mark.asyncio
     async def test_update_empty_filter_refuses_update_all(self, adapter):

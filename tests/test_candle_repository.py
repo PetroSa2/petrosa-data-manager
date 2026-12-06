@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from data_manager.db.repositories.candle_repository import CandleRepository
-from data_manager.models.market_data import Candle
+from data_manager.models.market_data import Candle, MySQLKlineRow
 
 
 def make_candle(symbol: str = "BTCUSDT", timeframe: str = "1h") -> Candle:
@@ -29,11 +29,26 @@ def make_candle(symbol: str = "BTCUSDT", timeframe: str = "1h") -> Candle:
     )
 
 
+def mongo_doc(close: str = "105", timestamp: datetime | None = None) -> dict:
+    return {
+        "timestamp": timestamp or datetime(2026, 1, 1, tzinfo=UTC),
+        "open_price": "100",
+        "high_price": "110",
+        "low_price": "90",
+        "close_price": close,
+        "volume": "1000",
+        "quote_asset_volume": "100000",
+        "number_of_trades": 1,
+        "symbol": "BTCUSDT",
+        "interval": "1h",
+    }
+
+
 class TestCollectionNaming:
     def test_collection_name_format(self):
         repo = CandleRepository(mysql_adapter=None, mongodb_adapter=None)
-        assert repo._get_collection_name("BTCUSDT", "1h") == "candles_BTCUSDT_1h"
-        assert repo._get_collection_name("ETHUSDT", "15m") == "candles_ETHUSDT_15m"
+        assert repo._get_collection_name("BTCUSDT", "1h") == "klines_1h"
+        assert repo._get_collection_name("ETHUSDT", "15m") == "klines_15m"
 
 
 class TestMysqlTableNaming:
@@ -59,7 +74,7 @@ class TestMysqlTableNaming:
 
 class TestMongoPath:
     @pytest.mark.asyncio
-    async def test_insert_writes_to_candles_collection(self):
+    async def test_insert_writes_to_klines_collection(self):
         with patch(
             "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
             "mongodb",
@@ -68,7 +83,8 @@ class TestMongoPath:
             mongodb.write = AsyncMock(return_value=1)
             repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
             assert await repo.insert(make_candle("BTCUSDT", "1h")) is True
-            assert mongodb.write.call_args[0][1] == "candles_BTCUSDT_1h"
+            assert mongodb.write.call_args[0][1] == "klines_1h"
+            assert mongodb.write.call_args[0][0][0].open_price == "100"
 
     @pytest.mark.asyncio
     async def test_insert_returns_false_when_no_records_written(self):
@@ -108,7 +124,7 @@ class TestMongoPath:
             "mongodb",
         ):
             mongodb = Mock()
-            mongodb.write = AsyncMock(side_effect=[2, 1, 1])
+            mongodb.write = AsyncMock(side_effect=[3, 1])
             repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
             total = await repo.insert_batch(
                 [
@@ -119,8 +135,7 @@ class TestMongoPath:
                 ]
             )
             assert total == 4
-            # Three distinct collections: BTCUSDT-1h, BTCUSDT-15m, ETHUSDT-1h
-            assert mongodb.write.call_count == 3
+            assert mongodb.write.call_count == 2
 
     @pytest.mark.asyncio
     async def test_batch_returns_zero_on_exception(self):
@@ -140,15 +155,32 @@ class TestMongoPath:
             "mongodb",
         ):
             mongodb = Mock()
-            mongodb.query_range = AsyncMock(return_value=[{"close": "100"}])
+            mongodb.query_range = AsyncMock(return_value=[mongo_doc()])
             repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
             start = datetime(2026, 1, 1, tzinfo=UTC)
             end = datetime(2026, 1, 2, tzinfo=UTC)
             assert await repo.get_range("BTCUSDT", "1h", start, end) == [
-                {"close": "100"}
+                {
+                    "open": Decimal("100"),
+                    "high": Decimal("110"),
+                    "low": Decimal("90"),
+                    "close": Decimal("105"),
+                    "volume": Decimal("1000"),
+                    "timestamp": datetime(2026, 1, 1, tzinfo=UTC),
+                    "symbol": "BTCUSDT",
+                    "timeframe": "1h",
+                    "quote_volume": Decimal("100000"),
+                    "trades_count": 1,
+                }
             ]
             mongodb.query_range.assert_called_once_with(
-                "candles_BTCUSDT_1h", start, end, "BTCUSDT"
+                "klines_1h",
+                start,
+                end,
+                "BTCUSDT",
+                limit=None,
+                offset=0,
+                descending=False,
             )
 
     @pytest.mark.asyncio
@@ -177,12 +209,109 @@ class TestMongoPath:
             "mongodb",
         ):
             mongodb = Mock()
-            mongodb.query_latest = AsyncMock(return_value=[{"close": "1"}])
+            mongodb.query_latest = AsyncMock(return_value=[mongo_doc(close="105")])
             repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
-            assert await repo.get_latest("BTCUSDT", "1h", limit=5) == [{"close": "1"}]
-            mongodb.query_latest.assert_called_once_with(
-                "candles_BTCUSDT_1h", "BTCUSDT", 5
+            assert await repo.get_latest("BTCUSDT", "1h", limit=5) == [
+                {
+                    "open": Decimal("100"),
+                    "high": Decimal("110"),
+                    "low": Decimal("90"),
+                    "close": Decimal("105"),
+                    "volume": Decimal("1000"),
+                    "timestamp": datetime(2026, 1, 1, tzinfo=UTC),
+                    "symbol": "BTCUSDT",
+                    "timeframe": "1h",
+                    "quote_volume": Decimal("100000"),
+                    "trades_count": 1,
+                }
+            ]
+            mongodb.query_latest.assert_called_once_with("klines_1h", "BTCUSDT", 6)
+
+    @pytest.mark.asyncio
+    async def test_get_latest_excludes_forming_candle_and_keeps_requested_count(self):
+        fixed_now = datetime(2026, 9, 25, 18, 17, tzinfo=UTC)
+        timestamps = [
+            datetime(2026, 9, 25, 18, 0, tzinfo=UTC),
+            datetime(2026, 9, 25, 17, 0, tzinfo=UTC),
+            datetime(2026, 9, 25, 16, 0, tzinfo=UTC),
+            datetime(2026, 9, 25, 15, 0, tzinfo=UTC),
+        ]
+        with (
+            patch(
+                "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
+                "mongodb",
+            ),
+            patch("data_manager.db.repositories.candle_repository.datetime") as clock,
+        ):
+            clock.now.return_value = fixed_now
+            mongodb = Mock()
+            mongodb.query_latest = AsyncMock(
+                return_value=[
+                    mongo_doc(timestamp=timestamp) for timestamp in timestamps
+                ]
             )
+            repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+
+            result = await repo.get_latest("BTCUSDT", "1h", limit=3)
+
+            assert [candle["timestamp"] for candle in result] == timestamps[1:]
+            mongodb.query_latest.assert_called_once_with("klines_1h", "BTCUSDT", 4)
+
+    @pytest.mark.asyncio
+    async def test_get_latest_accepts_naive_mongo_utc_timestamps(self):
+        fixed_now = datetime(2026, 9, 25, 18, 17, tzinfo=UTC)
+        with (
+            patch(
+                "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
+                "mongodb",
+            ),
+            patch("data_manager.db.repositories.candle_repository.datetime") as clock,
+        ):
+            clock.now.return_value = fixed_now
+            mongodb = Mock()
+            mongodb.query_latest = AsyncMock(
+                return_value=[
+                    mongo_doc(
+                        timestamp=datetime(2026, 9, 25, 18, 0),
+                    ),
+                    mongo_doc(
+                        timestamp=datetime(2026, 9, 25, 17, 0),
+                    ),
+                ]
+            )
+            repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+
+            result = await repo.get_latest("BTCUSDT", "1h", limit=1)
+
+            assert result[0]["timestamp"] == datetime(2026, 9, 25, 17, 0)
+
+    @pytest.mark.asyncio
+    async def test_get_latest_includes_closed_fifteen_minute_candle(self):
+        fixed_now = datetime(2026, 9, 25, 18, 17, tzinfo=UTC)
+        with (
+            patch(
+                "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
+                "mongodb",
+            ),
+            patch("data_manager.db.repositories.candle_repository.datetime") as clock,
+        ):
+            clock.now.return_value = fixed_now
+            mongodb = Mock()
+            mongodb.query_latest = AsyncMock(
+                return_value=[
+                    mongo_doc(
+                        timestamp=datetime(2026, 9, 25, 18, 15, tzinfo=UTC),
+                    ),
+                    mongo_doc(
+                        timestamp=datetime(2026, 9, 25, 18, 0, tzinfo=UTC),
+                    ),
+                ]
+            )
+            repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+
+            result = await repo.get_latest("BTCUSDT", "15m", limit=1)
+
+            assert result[0]["timestamp"] == datetime(2026, 9, 25, 18, 0, tzinfo=UTC)
 
     @pytest.mark.asyncio
     async def test_get_latest_returns_empty_on_exception(self):
@@ -206,7 +335,7 @@ class TestMongoPath:
             repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
             assert await repo.count("BTCUSDT", "1h") == 100
             mongodb.get_record_count.assert_called_once_with(
-                "candles_BTCUSDT_1h", None, None, "BTCUSDT"
+                "klines_1h", None, None, "BTCUSDT"
             )
 
     @pytest.mark.asyncio
@@ -230,7 +359,7 @@ class TestMongoPath:
             mongodb.ensure_indexes = AsyncMock()
             repo = CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
             await repo.ensure_indexes("BTCUSDT", "1h")
-            mongodb.ensure_indexes.assert_called_once_with("candles_BTCUSDT_1h")
+            mongodb.ensure_indexes.assert_called_once_with("klines_1h")
 
     @pytest.mark.asyncio
     async def test_ensure_indexes_swallows_exception(self):
@@ -258,6 +387,9 @@ class TestMysqlPath:
             repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=None)
             assert await repo.insert(make_candle("BTCUSDT", "1h")) is True
             assert mysql.write.call_args[0][1] == "klines_h1"
+            assert isinstance(mysql.write.call_args[0][0][0], MySQLKlineRow)
+            assert mysql.write.call_args[0][0][0].open_time == datetime(2026, 1, 1)
+            assert mysql.write.call_args[0][0][0].open_price == Decimal("100")
 
     @pytest.mark.asyncio
     async def test_batch_groups_by_table(self):
@@ -277,6 +409,8 @@ class TestMysqlPath:
             )
             assert total == 3
             assert mysql.write_batch.call_count == 2
+            for call in mysql.write_batch.call_args_list:
+                assert all(isinstance(row, MySQLKlineRow) for row in call.args[0])
 
     @pytest.mark.asyncio
     async def test_get_range_maps_mysql_columns(self):
@@ -311,6 +445,82 @@ class TestMysqlPath:
             assert result[0]["open"] == "100"
             assert result[0]["high"] == "110"
             assert result[0]["close"] == "105"
+
+    @pytest.mark.asyncio
+    async def test_get_historic_range_always_reads_mysql(self):
+        with patch(
+            "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
+            "mongodb",
+        ):
+            mysql = Mock()
+            mysql.query_range = Mock(
+                return_value=[
+                    {
+                        "open_price": "100",
+                        "high_price": "110",
+                        "low_price": "90",
+                        "close_price": "105",
+                        "volume": "1000",
+                        "timestamp": datetime(2020, 1, 1, tzinfo=UTC),
+                        "symbol": "BTCUSDT",
+                        "interval": "1h",
+                    }
+                ]
+            )
+            mongodb = Mock()
+            repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
+
+            result = await repo.get_historic_range(
+                "BTCUSDT",
+                "1h",
+                datetime(2020, 1, 1, tzinfo=UTC),
+                datetime(2020, 1, 2, tzinfo=UTC),
+                limit=10,
+                offset=2,
+                descending=True,
+            )
+
+            assert result[0]["close"] == "105"
+            mysql.query_range.assert_called_once()
+            mongodb.query_range.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_count_historic_reads_mysql_without_fallback(self):
+        mysql = Mock()
+        mysql.get_record_count = Mock(return_value=42)
+        mongodb = Mock()
+        repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=mongodb)
+
+        result = await repo.count_historic("BTCUSDT", "1h", max_count=100)
+
+        assert result == 42
+        mysql.get_record_count.assert_called_once_with(
+            "klines_h1", None, None, "BTCUSDT", 100
+        )
+        mongodb.get_record_count.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_historic_reads_return_empty_without_mysql(self):
+        repo = CandleRepository(mysql_adapter=None, mongodb_adapter=Mock())
+
+        assert (
+            await repo.get_historic_range("BTCUSDT", "1h", datetime.min, datetime.max)
+            == []
+        )
+        assert await repo.count_historic("BTCUSDT", "1h") == 0
+
+    @pytest.mark.asyncio
+    async def test_historic_reads_swallow_mysql_errors(self):
+        mysql = Mock()
+        mysql.query_range.side_effect = RuntimeError("offline")
+        mysql.get_record_count.side_effect = RuntimeError("offline")
+        repo = CandleRepository(mysql_adapter=mysql, mongodb_adapter=None)
+
+        assert (
+            await repo.get_historic_range("BTCUSDT", "1h", datetime.min, datetime.max)
+            == []
+        )
+        assert await repo.count_historic("BTCUSDT", "1h") == 0
 
     @pytest.mark.asyncio
     async def test_get_latest_maps_mysql_columns(self):

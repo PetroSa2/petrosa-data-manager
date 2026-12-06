@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+import sqlalchemy as sa
 
 from data_manager.maintenance import klines_retention as kr
 
@@ -36,6 +38,43 @@ def test_resolve_window_days_prefers_override_then_default_then_fallback():
     assert kr.resolve_window_days("17h", overrides) == kr.FALLBACK_RETENTION_DAYS
     # None timeframe → FALLBACK
     assert kr.resolve_window_days(None, overrides) == kr.FALLBACK_RETENTION_DAYS
+
+
+@pytest.mark.parametrize(
+    ("financial", "binance"),
+    [
+        ("m5", "5m"),
+        ("m15", "15m"),
+        ("m30", "30m"),
+        ("h1", "1h"),
+        ("h4", "4h"),
+        ("d1", "1d"),
+    ],
+)
+def test_normalize_timeframe_maps_mysql_suffixes(financial, binance):
+    assert kr.normalize_timeframe(financial) == binance
+
+
+def test_normalize_timeframe_preserves_unknown_suffix():
+    assert kr.normalize_timeframe("quarter") == "quarter"
+    assert (
+        kr.resolve_window_days(kr.normalize_timeframe("quarter"), {})
+        == kr.FALLBACK_RETENTION_DAYS
+    )
+
+
+def test_mysql_windows_keep_at_least_400_candles():
+    intervals = {
+        "1m": 60,
+        "5m": 300,
+        "15m": 900,
+        "30m": 1800,
+        "1h": 3600,
+        "4h": 14400,
+        "1d": 86400,
+    }
+    for timeframe, seconds in intervals.items():
+        assert kr.DEFAULT_RETENTION_DAYS[timeframe] * 86400 >= 400 * seconds
 
 
 def test_compute_cutoff_subtracts_days_from_now():
@@ -69,6 +108,308 @@ def test_load_config_from_env_ignores_non_integer_values_and_clamps_below_minimu
     config = kr.load_config_from_env(env)
     assert config.windows_days["1h"] == kr.DEFAULT_RETENTION_DAYS["1h"]
     assert config.batch_days == 1
+
+
+def test_load_config_from_env_defaults_to_mongodb():
+    config = kr.load_config_from_env({})
+    assert config.backends == ("mongodb",)
+    assert config.mysql_dry_run is True
+    assert config.mysql_chunk_sleep_ms == 250
+    assert config.mysql_max_rows_per_chunk == 50_000
+    assert config.mongo_retries == 3
+    assert config.mongo_retry_backoff_seconds == 5.0
+    assert config.mongo_server_selection_timeout_ms == 30_000
+
+
+def test_load_config_from_env_reads_mongo_retry_settings():
+    config = kr.load_config_from_env(
+        {
+            "KLINES_RETENTION_MONGO_RETRIES": "4",
+            "KLINES_RETENTION_MONGO_RETRY_BACKOFF_SECONDS": "1.5",
+            "KLINES_RETENTION_MONGO_SERVER_SELECTION_TIMEOUT_MS": "45000",
+        }
+    )
+    assert config.mongo_retries == 4
+    assert config.mongo_retry_backoff_seconds == 1.5
+    assert config.mongo_server_selection_timeout_ms == 45_000
+
+
+@pytest.mark.parametrize("backends", ["mysql", "mongodb,mysql"])
+def test_load_config_from_env_rejects_mysql_backend(backends):
+    with pytest.raises(ValueError) as exc_info:
+        kr.load_config_from_env({"KLINES_RETENTION_BACKENDS": backends})
+    assert "restricted to MongoDB" in str(exc_info.value)
+
+
+class _FakeMySQLAdapter:
+    engine = object()
+
+    def __init__(self):
+        self.query_calls = []
+
+    def query_range(self, *args, **kwargs):
+        self.query_calls.append((args, kwargs))
+        return [{"timestamp": _aware(2026, 5, 1)}]
+
+
+@pytest.mark.asyncio
+async def test_mysql_discovery_filters_views_and_oldest_query_is_bounded(monkeypatch):
+    adapter = _FakeMySQLAdapter()
+    monkeypatch.setattr(
+        kr.mysql_adapter,
+        "table_inventory",
+        lambda engine, schema: [
+            {"TABLE_NAME": "klines_m5", "TABLE_TYPE": "BASE TABLE"},
+            {"TABLE_NAME": "klines_5m", "TABLE_TYPE": "VIEW"},
+            {"TABLE_NAME": "other", "TABLE_TYPE": "BASE TABLE"},
+        ],
+    )
+    backend = kr.MySQLRetentionBackend(
+        cast(kr.MySQLAdapter, adapter), schema="petrosa_crypto"
+    )
+    assert await backend.list_klines_collections() == ["klines_m5"]
+    assert await backend.oldest_timestamp(
+        "klines_m5", before=_aware(2026, 6, 1)
+    ) == _aware(2026, 5, 1)
+    assert adapter.query_calls[0][1]["limit"] == 1
+
+
+@pytest.mark.asyncio
+async def test_mysql_backend_delegates_count_and_delete_to_threads():
+    adapter = Mock()
+    adapter.get_record_count.return_value = 4
+    adapter.delete_range.return_value = 4
+    backend = kr.MySQLRetentionBackend(cast(kr.MySQLAdapter, adapter))
+    assert await backend.count_range("klines_m5", end=_aware(2026, 6, 1)) == 4
+    assert (
+        await backend.delete_range(
+            "klines_m5", start=_aware(2026, 5, 1), end=_aware(2026, 6, 1)
+        )
+        == 4
+    )
+    adapter.get_record_count.assert_called_once()
+    adapter.delete_range.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_mysql_discovery_requires_connected_engine():
+    adapter = cast(kr.MySQLAdapter, object())
+    backend = kr.MySQLRetentionBackend(adapter)
+    with pytest.raises(RuntimeError, match="connected engine"):
+        await backend.list_klines_collections()
+
+
+def test_mysql_schema_prefers_live_engine_database_over_env_default():
+    """The engine knows what we connected to; env MYSQL_DB may be unset."""
+
+    class _Engine:
+        url = sa.engine.make_url("mysql+pymysql://u:p@host:3306/petrosa_crypto")
+
+    adapter = Mock()
+    adapter.engine = _Engine()
+    backend = kr.MySQLRetentionBackend(cast(kr.MySQLAdapter, adapter))
+
+    assert backend.resolve_schema() == "petrosa_crypto"
+
+
+def test_mysql_schema_falls_back_to_connection_string():
+    """Before connect() there is no engine, but the URI is still authoritative."""
+
+    adapter = Mock(spec=["engine", "connection_string"])
+    adapter.engine = None
+    adapter.connection_string = "mysql+pymysql://u:p@host:3306/petrosa_crypto"
+    backend = kr.MySQLRetentionBackend(cast(kr.MySQLAdapter, adapter))
+
+    assert backend.resolve_schema() == "petrosa_crypto"
+
+
+def test_mysql_schema_falls_back_to_constant_when_uri_has_no_database():
+    adapter = Mock(spec=["engine", "connection_string"])
+    adapter.engine = None
+    adapter.connection_string = "mysql+pymysql://u:p@host:3306/"
+    backend = kr.MySQLRetentionBackend(cast(kr.MySQLAdapter, adapter))
+
+    assert backend.resolve_schema() == kr.constants.MYSQL_DB
+
+
+def test_mysql_explicit_schema_argument_still_wins():
+    adapter = Mock()
+    adapter.engine = Mock()
+    backend = kr.MySQLRetentionBackend(
+        cast(kr.MySQLAdapter, adapter), schema="explicit_db"
+    )
+
+    assert backend.resolve_schema() == "explicit_db"
+
+
+@pytest.mark.asyncio
+async def test_mysql_discovery_uses_uri_schema_without_explicit_argument(monkeypatch):
+    """Regression: production passes no `schema=`, so the URI must be honoured.
+
+    petrosa_k8s#1158 W2b shipped with the CronJob exporting only MYSQL_URI, so
+    `constants.MYSQL_DB` fell back to `petrosa_data_manager`, discovery matched
+    zero tables, and the job exited 0 having pruned nothing.
+    """
+    seen: dict[str, str] = {}
+
+    def _inventory(engine, schema):
+        seen["schema"] = schema
+        return [{"TABLE_NAME": "klines_m5", "TABLE_TYPE": "BASE TABLE"}]
+
+    adapter = _FakeMySQLAdapter()
+    adapter.connection_string = "mysql+pymysql://u:p@host:3306/petrosa_crypto"
+    monkeypatch.setattr(kr.mysql_adapter, "table_inventory", _inventory)
+
+    backend = kr.MySQLRetentionBackend(cast(kr.MySQLAdapter, adapter))
+
+    assert await backend.list_klines_collections() == ["klines_m5"]
+    assert seen["schema"] == "petrosa_crypto"
+    assert seen["schema"] != kr.constants.MYSQL_DB
+
+
+@pytest.mark.asyncio
+async def test_prune_klines_rejects_mysql_backend():
+    backend = _FakeBackend()
+    with pytest.raises(ValueError, match="restricted to MongoDB"):
+        await kr.prune_klines([backend], kr.RetentionConfig())
+
+
+class _FakeBackend:
+    name = "mysql"
+
+    def __init__(self):
+        self.deleted = []
+        self.counted = []
+
+    async def list_klines_collections(self):
+        return ["klines_m5"]
+
+    async def count_range(self, collection, *, start=None, end=None):
+        self.counted.append((start, end))
+        if start is not None and end is not None and end - start >= timedelta(days=1):
+            return 100_000
+        return 10
+
+    async def oldest_timestamp(self, collection, *, before):
+        return _aware(2026, 5, 1)
+
+    async def delete_range(self, collection, *, start, end):
+        self.deleted.append((start, end))
+        return 10
+
+
+@pytest.mark.asyncio
+async def test_mysql_prune_splits_oversized_chunks_and_paces(monkeypatch):
+    backend = _FakeBackend()
+    sleep = AsyncMock()
+    monkeypatch.setattr(kr.asyncio, "sleep", sleep)
+    result = await kr.prune_collection(
+        backend,
+        "klines_m5",
+        cutoff=_aware(2026, 5, 3),
+        batch_days=1,
+        max_chunks=1,
+        dry_run=False,
+        mysql_chunk_sleep_ms=250,
+        mysql_max_rows_per_chunk=50_000,
+    )
+    assert result.backend == "mysql"
+    assert result.chunks_processed == 1
+    assert backend.deleted[0][1] - backend.deleted[0][0] == timedelta(hours=12)
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mysql_prune_dry_run_counts_without_deleting():
+    backend = _FakeBackend()
+    result = await kr.prune_collection(
+        backend,
+        "klines_m5",
+        cutoff=_aware(2026, 5, 2),
+        batch_days=1,
+        max_chunks=1,
+        dry_run=True,
+        mysql_max_rows_per_chunk=50_000,
+    )
+    assert result.dry_run is True
+    assert result.docs_deleted == 10
+    assert backend.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_mysql_prune_dry_run_paces_between_chunks(monkeypatch):
+    backend = _FakeBackend()
+    sleep = AsyncMock()
+    monkeypatch.setattr(kr.asyncio, "sleep", sleep)
+    result = await kr.prune_collection(
+        backend,
+        "klines_m5",
+        cutoff=_aware(2026, 5, 3),
+        batch_days=1,
+        max_chunks=2,
+        dry_run=True,
+        mysql_chunk_sleep_ms=1,
+        mysql_max_rows_per_chunk=50_000,
+    )
+    assert result.chunks_processed == 2
+    sleep.assert_awaited_once_with(0.001)
+
+
+@pytest.mark.asyncio
+async def test_prune_klines_rejects_mysql_timeframes():
+    backend = _FakeBackend()
+    config = kr.RetentionConfig(
+        windows_days={"5m": 14},
+        collections_override=["klines_m5"],
+        mysql_dry_run=True,
+        max_chunks_per_collection=1,
+    )
+    with pytest.raises(ValueError, match="restricted to MongoDB"):
+        await kr.prune_klines(backend, config, now=_aware(2026, 6, 1))
+
+
+class _EmptyBackend:
+    name = "mongodb"
+
+    async def list_klines_collections(self):
+        return []
+
+    async def count_range(self, collection, *, start=None, end=None):
+        return 0
+
+    async def oldest_timestamp(self, collection, *, before):
+        return None
+
+    async def delete_range(self, collection, *, start, end):
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_prune_klines_skips_backend_without_collections():
+    config = kr.RetentionConfig()
+    assert await kr.prune_klines(_EmptyBackend(), config) == []
+
+
+@pytest.mark.asyncio
+async def test_amain_rejects_mysql_backend(monkeypatch):
+    monkeypatch.setenv("KLINES_RETENTION_BACKENDS", "mysql")
+    with pytest.raises(ValueError, match="restricted to MongoDB"):
+        await kr._amain([])
+
+
+@pytest.mark.asyncio
+async def test_mongo_retry_reconnects_after_transient_failure(monkeypatch):
+    adapter = Mock()
+    config = kr.RetentionConfig(mongo_retries=2, mongo_retry_backoff_seconds=0)
+    prune = AsyncMock(side_effect=[RuntimeError("timeout"), ["ok"]])
+    monkeypatch.setattr(kr, "prune_klines", prune)
+    sleep = AsyncMock()
+    monkeypatch.setattr(kr.asyncio, "sleep", sleep)
+
+    assert await kr._run_with_mongo_retries(adapter, config) == ["ok"]
+    assert adapter.connect.call_count == 2
+    adapter.disconnect.assert_called_once()
+    sleep.assert_awaited_once_with(0)
 
 
 @pytest.mark.asyncio
