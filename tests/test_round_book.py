@@ -1719,7 +1719,7 @@ async def test_live_closed_entry_order_ids_read_both_mongo_position_stores():
         ]
         assert all(p == {"entry_order_id": 1, "_id": 0} for _, p in collection.calls)
         assert collection.cursor.limit_value <= LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
-        assert collection.cursor.batch_size_value == 400
+        assert collection.cursor.batch_size_value == 5000
 
 
 @pytest.mark.asyncio
