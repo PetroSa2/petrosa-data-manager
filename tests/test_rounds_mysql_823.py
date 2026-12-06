@@ -10,6 +10,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from pymongo.errors import NetworkTimeout
 
 from data_manager.api.routes import analysis
@@ -395,6 +396,10 @@ async def test_live_closed_order_timeout_is_partial_with_the_overlay_left_off(
 ):
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     collection = FakeCollection()
+    # The live read cannot finish inside the budget: it waits for a gate opened after the call. A sleep longer
+    # than the budget is not enough: the historic reads run beside it, and when they take longer than the sleep
+    # the live read is already done when its result is awaited, so nothing times out (#975).
+    live_gate = asyncio.Event()
 
     class SlowLiveRead:
         def __init__(self, mysql, mongodb):
@@ -411,7 +416,7 @@ async def test_live_closed_order_timeout_is_partial_with_the_overlay_left_off(
             return {"o1"}
 
         async def live_closed_entry_order_ids(self):
-            await asyncio.sleep(0.02)
+            await live_gate.wait()
             return {"live-closure"}
 
     monkeypatch.setattr(
@@ -419,7 +424,14 @@ async def test_live_closed_order_timeout_is_partial_with_the_overlay_left_off(
     )
     monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
-    report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
+    try:
+        # the outer bound turns a lost timeout (a hang) into a failure instead of a stuck run
+        report = await asyncio.wait_for(
+            analysis.compute_closed_rounds(_manager(collection, mysql), None, 30), 10
+        )
+    finally:
+        live_gate.set()
+        await asyncio.sleep(0)  # let the shielded read finish
 
     assert report["orphan_overlay"] == "partial"
     assert report["status"] == "partial"
@@ -803,9 +815,24 @@ def _raise_timeout():
     raise TimeoutError()
 
 
+_OPEN_LIVE_GATES: list[asyncio.Event] = []
+
+
 async def _slow_live(self):
-    await asyncio.sleep(0.05)
+    """A live read that cannot finish inside any budget: it waits for a gate the fixture below opens (#975)."""
+    gate = asyncio.Event()
+    _OPEN_LIVE_GATES.append(gate)
+    await gate.wait()
     return set()
+
+
+@pytest_asyncio.fixture
+async def _release_live_gates():
+    yield
+    for gate in _OPEN_LIVE_GATES:
+        gate.set()
+    _OPEN_LIVE_GATES.clear()
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -818,7 +845,7 @@ async def _slow_live(self):
     ],
 )
 async def test_overlay_input_timeout_names_the_read_and_every_read_time(
-    monkeypatch, caplog, reads, failed
+    monkeypatch, caplog, reads, failed, _release_live_gates
 ):
     monkeypatch.setattr(
         "data_manager.db.repositories.ledger_repository.LedgerRepository",
@@ -828,8 +855,9 @@ async def test_overlay_input_timeout_names_the_read_and_every_read_time(
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     with caplog.at_level("WARNING"):
-        report = await analysis.compute_closed_rounds(
-            _manager(FakeCollection(), mysql), None, 30
+        report = await asyncio.wait_for(
+            analysis.compute_closed_rounds(_manager(FakeCollection(), mysql), None, 30),
+            10,
         )
 
     message = next(
@@ -849,7 +877,7 @@ async def test_overlay_input_timeout_names_the_read_and_every_read_time(
 
 @pytest.mark.asyncio
 async def test_overlay_timeout_message_carries_the_seconds_of_finished_reads(
-    monkeypatch, caplog
+    monkeypatch, caplog, _release_live_gates
 ):
     monkeypatch.setattr(
         "data_manager.db.repositories.ledger_repository.LedgerRepository",
@@ -859,8 +887,9 @@ async def test_overlay_timeout_message_carries_the_seconds_of_finished_reads(
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
     mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
     with caplog.at_level("WARNING"):
-        await analysis.compute_closed_rounds(
-            _manager(FakeCollection(), mysql), None, 30
+        await asyncio.wait_for(
+            analysis.compute_closed_rounds(_manager(FakeCollection(), mysql), None, 30),
+            10,
         )
 
     message = next(
