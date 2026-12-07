@@ -236,3 +236,73 @@ async def test_a_failed_income_read_does_not_fail_the_refresh_967(monkeypatch):
     job.db_manager.mysql_adapter = object()
     await job.run_once()
     assert store.save.await_args.args[0]["income_daily"] is None
+
+
+async def test_run_once_stores_funding_and_unrealized_from_the_ledger(monkeypatch):
+    """#994: both values come from stored ledger rows; the refresh adds no exchange call."""
+    import time
+    from datetime import date
+    from decimal import Decimal
+
+    gt = {
+        **GROUND_TRUTH,
+        "metadata": {
+            "window": {
+                "start": "2026-10-01T00:00:00+00:00",
+                "end": "2026-10-31T00:00:00+00:00",
+            },
+            "source": "binance",
+        },
+        "episodes": [
+            {
+                **GROUND_TRUTH["episodes"][0],
+                "episode": 0,
+                "symbol": "BTCUSDT",
+                "position_side": "BOTH",
+                "entry_notional": 100.0,
+                "open_time_ms": 1_790_985_600_000,  # 2026-10-03 00:00 UTC
+                "close_time_ms": 1_791_072_000_000,
+            },
+            {
+                "episode": 1,
+                "symbol": "ETHUSDT",
+                "position_side": "BOTH",
+                "status": "open_at_window_end",
+                "strategy_id": None,
+                "strategy_shares": {"iceberg": 1.0},
+                "open_time_ms": 1_791_000_000_000,
+                "close_time_ms": None,
+            },
+        ],
+    }
+    day = date(2026, 10, 3)
+
+    async def fake_read(_db, method, *_args):
+        if method == "funding_by_symbol_day":
+            return {("BTCUSDT", day): Decimal("-1.5")}, {day}
+        return {
+            "as_of_ms": int(time.time() * 1000),
+            "rows": [
+                {"symbol": "ETHUSDT", "position_side": "BOTH", "unrealized_pnl": "7"}
+            ],
+        }
+
+    monkeypatch.setattr(refresh_module, "_read_ledger", fake_read)
+    job, _store, _ = _refresh(compute=AsyncMock(return_value=gt))
+    snapshot = await job.run_once()
+    perf = snapshot["strategies"]["iceberg"]["performance"]
+    assert perf["funding_pnl"] == -1.5
+    assert perf["unrealized_pnl"] == 7.0
+    assert snapshot["funding_days"] == ["2026-10-03"]
+    assert snapshot["unrealized"]["exchange_total_usd"] == 7.0
+
+
+async def test_run_once_keeps_going_when_the_ledger_is_unreadable(monkeypatch):
+    async def none_read(*_a):
+        return None
+
+    monkeypatch.setattr(refresh_module, "_read_ledger", none_read)
+    job, _store, _ = _refresh()
+    snapshot = await job.run_once()
+    assert snapshot["funding_daily"] is None and snapshot["unrealized"] is None
+    assert snapshot["strategies"]["iceberg"]["performance"]["funding_pnl"] is None
