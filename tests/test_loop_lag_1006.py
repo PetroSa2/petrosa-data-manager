@@ -74,3 +74,48 @@ def test_watchdog_dump_lists_other_threads(caplog):
         worker.join()
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "other threads:" in text and "thread " in text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_does_not_cancel_the_shared_read(monkeypatch):
+    """Call site of the shield in _load_execution_events_once: cancelling one caller keeps the read for the other."""
+    from types import SimpleNamespace
+
+    import data_manager.api.app as api_module
+    import data_manager.services.historic_analytics as historic
+
+    started = []
+    release = threading.Event()
+
+    def slow_read(_mysql, **_kwargs):
+        started.append(1)
+        release.wait(5)
+        return ["row"], "7"
+
+    mysql = SimpleNamespace(query_range=lambda *a, **k: [])
+    monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
+    monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE_AT", 0.0)
+    monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_MYSQL_READS", {})
+    monkeypatch.setattr(historic, "read_execution_events", slow_read)
+    monkeypatch.setattr(
+        api_module,
+        "db_manager",
+        SimpleNamespace(mysql_adapter=mysql, mongodb_adapter=None),
+    )
+    monkeypatch.setattr(analysis, "_execution_events_timeout", lambda: 5.0)
+    monkeypatch.setattr(analysis.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 5.0)
+
+    first = asyncio.create_task(analysis._load_execution_events_once(None, "s"))
+    while not started:
+        await asyncio.sleep(0.01)
+    shared = next(iter(analysis._EXECUTION_EVENTS_MYSQL_READS.values()))
+    second = asyncio.create_task(analysis._load_execution_events_once(None, "s"))
+    await asyncio.sleep(0.05)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not shared.cancelled()
+    release.set()
+    rows, latest = await asyncio.wait_for(second, 5)
+    assert (rows, latest) == (["row"], "7")
+    assert len(started) == 1
