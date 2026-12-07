@@ -56,6 +56,9 @@ RUN_BUDGET_SECONDS = float(
     os.getenv("STRATEGY_STATS_REFRESH_RUN_BUDGET_SECONDS", "600")
 )
 
+#: Labelled fallback: the ledger read is one small grouped query over at most 31 days.
+INCOME_READ_TIMEOUT_SECONDS = 30.0
+
 strategy_stats_refresh_total = Counter(
     "data_manager_strategy_stats_refresh_total",
     "Exchange-truth strategy stats refresh runs by result",
@@ -77,6 +80,39 @@ def _enabled() -> bool:
         "true",
         "yes",
     }
+
+
+async def _read_income_daily(
+    db_manager: Any, window: Any
+) -> dict[str, dict[str, Any]] | None:
+    """Exchange income per UTC day from the stored MySQL ledger, for the snapshot window (#967).
+
+    Runs in the refresh job, never in a request. It reads the ledger rows the income-history job already
+    stored, so it adds no exchange call. None when the ledger is unreadable: the report then says so.
+    """
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+    from data_manager.services.strategy_stats_exchange import _as_utc
+
+    start, end = (
+        _as_utc((window or {}).get("start")),
+        _as_utc((window or {}).get("end")),
+    )
+    mysql = getattr(db_manager, "mysql_adapter", None)
+    if start is None or end is None or mysql is None:
+        return None
+    try:
+        days = await asyncio.wait_for(
+            asyncio.to_thread(
+                LedgerRepository(mysql, None).income_by_day, start.date(), end.date()
+            ),
+            INCOME_READ_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # the ledger check is additive: never fail the refresh
+        logger.warning(
+            "strategy_stats_refresh: income ledger read failed: %s", type(exc).__name__
+        )
+        return None
+    return days if isinstance(days, dict) else None
 
 
 class StrategyStatsRefresh:
@@ -161,6 +197,7 @@ class StrategyStatsRefresh:
         strategies = build_strategy_stats(ground_truth, window_days=WINDOW_DAYS)
         duration = time.monotonic() - started
         metadata = ground_truth.get("metadata") or {}
+        income_daily = await _read_income_daily(self.db_manager, metadata.get("window"))
         snapshot = {
             "computed_at": datetime.now(UTC),
             "window_days": WINDOW_DAYS,
@@ -170,6 +207,7 @@ class StrategyStatsRefresh:
             "reconciliation": ground_truth.get("reconciliation"),
             "unmatched_headline": ground_truth.get("unmatched_headline"),
             "episodes_compact": compact_episodes(ground_truth),
+            "income_daily": income_daily,
             "source": metadata.get("source"),
             # Additive (#962): "last_good" means the position rows are a retained copy that is this old.
             "position_rows_source": metadata.get("position_rows_source", "fresh"),

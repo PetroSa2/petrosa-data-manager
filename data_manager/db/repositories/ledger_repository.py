@@ -310,6 +310,34 @@ class LedgerRepository(BaseRepository):
         }
         return funding, present
 
+    def income_by_day(self, first: date, last: date) -> dict[str, dict[str, Any]]:
+        """Latest-revision exchange income per UTC day: realized P&L, commission, funding, finality (#967)."""
+        rows = (
+            self._run(
+                "SELECT r.day AS day, r.is_final AS is_final, "
+                "COALESCE(SUM(e.realized_pnl),0) AS realized_pnl, "
+                "COALESCE(SUM(e.commission),0) AS commission, "
+                "COALESCE(SUM(e.funding_fee),0) AS funding_fee "
+                "FROM ledger_exchange_day_revision r JOIN (SELECT day, MAX(revision) AS revision "
+                "FROM ledger_exchange_day_revision WHERE day BETWEEN :first AND :last GROUP BY day) m "
+                "ON m.day = r.day AND m.revision = r.revision "
+                "LEFT JOIN ledger_exchange_daily e ON e.day = r.day AND e.revision = r.revision "
+                "GROUP BY r.day, r.is_final ORDER BY r.day",
+                {"first": first, "last": last},
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            _as_day(row["day"]).isoformat(): {
+                "realized_pnl": float(row["realized_pnl"]),
+                "commission": float(row["commission"]),
+                "funding_fee": float(row["funding_fee"]),
+                "is_final": bool(row["is_final"]),
+            }
+            for row in rows
+        }
+
     def tieout(self, first: date, last: date) -> dict[str, Any]:
         """Build a bounded daily comparison from the latest exchange revisions."""
         days = (

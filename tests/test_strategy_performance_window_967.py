@@ -244,3 +244,108 @@ def test_shares_above_one_break_the_ledger_check():
     )
     assert report["ledger"]["within_tolerance"] is False
     assert report["ledger"]["difference_usd"] == pytest.approx(-4.0)
+
+
+# --- the exchange income ledger check (petrosa-data-manager#967, scope item 3) ---------------------------------
+DAY_FROM = datetime(2026, 12, 3, tzinfo=UTC)
+DAY_TO = datetime(
+    2026, 12, 5, tzinfo=UTC
+)  # episode 2 (net -1.0, realized -0.9, fee 0.1) closes inside
+
+
+def _income(day, realized, commission, final=True):
+    return {
+        "realized_pnl": realized,
+        "commission": commission,
+        "funding_fee": 0.25,
+        "is_final": final,
+    }
+
+
+def _with_income(days):
+    snap = _snapshot()
+    snap["income_daily"] = days
+    return snap
+
+
+def _check(snap, start=DAY_FROM, end=DAY_TO):
+    return strategy_pnl_report(snap, requested_from=start, requested_to=end)[
+        "income_ledger"
+    ]
+
+
+def test_income_ledger_ties_to_the_episode_net_for_whole_days():
+    check = _check(
+        _with_income(
+            {
+                "2026-12-03": _income("d", -0.4, -0.04),
+                "2026-12-04": _income("d", -0.5, -0.06),
+            }
+        )
+    )
+    assert check["status"] == "compared"
+    assert check["net_pnl_usd"] == pytest.approx(-1.0)  # realized + the negative fee
+    assert check["episode_net_pnl_usd"] == pytest.approx(-1.0)
+    assert check["difference_usd"] == pytest.approx(0.0)
+    assert check["within_tolerance"] is True
+    assert check["funding_usd"] == pytest.approx(0.5)
+    assert check["tolerance_usd"] == 2.0 and check["days"] == 2
+
+
+def test_income_ledger_flags_a_difference_over_the_tolerance():
+    check = _check(
+        _with_income(
+            {
+                "2026-12-03": _income("d", 4.0, -0.04),
+                "2026-12-04": _income("d", 0.0, -0.06),
+            }
+        )
+    )
+    assert check["difference_usd"] == pytest.approx(-4.9)
+    assert check["within_tolerance"] is False
+
+
+def test_income_ledger_names_a_missing_day():
+    check = _check(_with_income({"2026-12-03": _income("d", 0, 0)}))
+    assert check["status"] == "incomplete"
+    assert check["missing_days"] == ["2026-12-04"]
+
+
+def test_income_ledger_needs_whole_utc_days():
+    snap = _with_income({"2026-12-03": _income("d", 0, 0)})
+    check = _check(snap, DAY_FROM + timedelta(hours=1), DAY_TO)
+    assert check["status"] == "window_not_day_aligned"
+
+
+def test_income_ledger_unavailable_without_daily_rows():
+    assert _check(_snapshot())["status"] == "unavailable"
+    assert _check(_with_income(None))["status"] == "unavailable"
+
+
+def test_income_by_day_maps_the_latest_revision_rows():
+    from datetime import date
+    from decimal import Decimal
+    from unittest.mock import MagicMock
+
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    repo = LedgerRepository(MagicMock(), None)
+    row = {
+        "day": date(2026, 12, 4),
+        "is_final": 1,
+        "realized_pnl": Decimal("1.5"),
+        "commission": Decimal("-0.25"),
+        "funding_fee": Decimal("0.1"),
+    }
+    repo._run = lambda sql, params=None: MagicMock(
+        mappings=lambda: MagicMock(all=lambda: [row])
+    )
+    out = repo.income_by_day(date(2026, 12, 1), date(2026, 12, 5))
+    assert out == {
+        "2026-12-04": {
+            "realized_pnl": 1.5,
+            "commission": -0.25,
+            "funding_fee": 0.1,
+            "is_final": True,
+        }
+    }

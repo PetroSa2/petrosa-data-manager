@@ -177,3 +177,62 @@ async def test_snapshot_carries_the_position_rows_marker_962():
         performance_from_snapshot(old, "iceberg")["metadata"]["position_rows_source"]
         == "fresh"
     )
+
+
+async def test_snapshot_carries_the_income_ledger_days_967(monkeypatch):
+    gt = {
+        **GROUND_TRUTH,
+        "metadata": {
+            "window": {
+                "start": "2026-11-05T22:00:00+00:00",
+                "end": "2026-12-05T22:00:00+00:00",
+            }
+        },
+    }
+    job, store, _ = _refresh(compute=AsyncMock(return_value=gt))
+    seen = {}
+
+    def fake(self, first, last):
+        seen["range"] = (first.isoformat(), last.isoformat())
+        return {
+            "2026-12-04": {
+                "realized_pnl": 1.0,
+                "commission": -0.1,
+                "funding_fee": 0.0,
+                "is_final": True,
+            }
+        }
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository.income_by_day",
+        fake,
+    )
+    job.db_manager.mysql_adapter = object()
+    await job.run_once()
+    saved = store.save.await_args.args[0]
+    assert saved["income_daily"]["2026-12-04"]["realized_pnl"] == 1.0
+    assert seen["range"] == ("2026-11-05", "2026-12-05")
+
+
+async def test_a_failed_income_read_does_not_fail_the_refresh_967(monkeypatch):
+    gt = {
+        **GROUND_TRUTH,
+        "metadata": {
+            "window": {
+                "start": "2026-11-05T22:00:00+00:00",
+                "end": "2026-12-05T22:00:00+00:00",
+            }
+        },
+    }
+    job, store, _ = _refresh(compute=AsyncMock(return_value=gt))
+
+    def boom(self, first, last):
+        raise RuntimeError("mysql down")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository.income_by_day",
+        boom,
+    )
+    job.db_manager.mysql_adapter = object()
+    await job.run_once()
+    assert store.save.await_args.args[0]["income_daily"] is None
