@@ -121,7 +121,6 @@ jobs:
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
-          BUILD_DATE=${{ steps.meta.outputs.date }}
 
   build-and-push-dashboard:
     name: Build & Push Dashboard
@@ -174,7 +173,6 @@ jobs:
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
-          BUILD_DATE=${{ steps.meta.outputs.date }}
 
   gitops-update:
     name: GitOps Update
