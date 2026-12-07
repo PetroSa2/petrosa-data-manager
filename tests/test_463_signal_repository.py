@@ -188,3 +188,23 @@ def test_coverage_reports_missing_kline_and_legacy_count():
     assert result["klines_present"] == 1
     assert len(result["missing_kline_bars"]) == 1
     assert result["legacy_rows"] == 0
+
+
+def test_replay_returns_metadata_atr_or_null():
+    adapter = _adapter()
+    repository = SignalRepository(adapter)
+    repository.upsert(_signal("with-atr", metadata={"atr": 1.5, "other": "x"}))
+    repository.upsert(_signal("no-atr", bar_open_time=datetime(2026, 1, 2, tzinfo=UTC)))
+    rows, _ = repository.replay(
+        strategy=None,
+        symbol=None,
+        timeframe="5m",
+        from_ts=None,
+        to_ts=None,
+        limit=10,
+        offset=0,
+        include_legacy=False,
+    )
+    by_key = {row["signal_key"]: row for row in rows}
+    assert by_key["with-atr"]["metadata"] == {"atr": 1.5}
+    assert by_key["no-atr"]["metadata"] == {"atr": None}

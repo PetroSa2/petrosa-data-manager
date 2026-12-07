@@ -26,6 +26,16 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
+def _stored_atr(raw: Any) -> Any:
+    """Return metadata.atr from a stored JSON value (dict or JSON text), else None."""
+    if isinstance(raw, str | bytes):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    return raw.get("atr") if isinstance(raw, dict) else None
+
+
 class SignalRepository:
     """Keep signal writes and replay reads behind the typed MySQL boundary."""
 
@@ -142,6 +152,7 @@ class SignalRepository:
                 "stop_loss",
                 "take_profit",
                 "decision_id",
+                "metadata",
             )
             if name in table.c
         ]
@@ -175,6 +186,7 @@ class SignalRepository:
             total = int(conn.execute(count_query).scalar() or 0)
             rows = [dict(row) for row in conn.execute(query).mappings()]
         for row in rows:
+            row["metadata"] = {"atr": _stored_atr(row.get("metadata"))}
             row["fill_outcome"] = _fill_outcome(row)
         return rows, total
 

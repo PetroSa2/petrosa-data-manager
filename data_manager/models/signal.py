@@ -74,6 +74,7 @@ class SignalReplayRow(BaseModel):
     stop_loss: float | None = None
     take_profit: float | None = None
     decision_id: str | None = None
+    metadata: dict[str, Any] | None = None
     execution_id: str | None = None
     fill_outcome: dict[str, Any] | None = None
 
