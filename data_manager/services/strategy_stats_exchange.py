@@ -377,6 +377,9 @@ def income_check(
         "source": "exchange_income_ledger",
         "tolerance_usd_per_day": INCOME_TOLERANCE_USD_PER_DAY,
     }
+    served_from, served_to = _as_utc(served_from), _as_utc(served_to)
+    # whole-day math is in UTC: a +02:00 midnight is not a UTC day boundary
+    served_from, served_to = served_from.astimezone(UTC), served_to.astimezone(UTC)
     daily = snapshot.get("income_daily")
     if daily is None:
         return {**check, "status": "unavailable"}

@@ -349,3 +349,40 @@ def test_income_by_day_maps_the_latest_revision_rows():
             "is_final": True,
         }
     }
+
+
+def test_income_ledger_converts_the_window_to_utc_before_the_day_check():
+    from datetime import timezone
+
+    snap = _with_income(
+        {
+            "2026-12-02": _income("d", 0, 0),
+            "2026-12-03": _income("d", 0, 0),
+            "2026-12-04": _income("d", 0, 0),
+        }
+    )
+    plus2 = timezone(timedelta(hours=2))
+    # 2026-12-03T00:00+02:00 is 2026-12-02T22:00Z: not a UTC day boundary
+    check = _check(
+        snap,
+        datetime(2026, 12, 3, tzinfo=plus2),
+        datetime(2026, 12, 5, tzinfo=plus2),
+    )
+    assert check["status"] == "window_not_day_aligned"
+    # a +02:00 window that IS whole UTC days (02:00+02:00 = 00:00Z) is compared on the UTC days
+    ok = _check(
+        snap,
+        datetime(2026, 12, 3, 2, tzinfo=plus2),
+        datetime(2026, 12, 5, 2, tzinfo=plus2),
+    )
+    assert ok["status"] == "compared" and ok["days"] == 2
+
+
+def test_income_ledger_treats_a_naive_window_as_utc():
+    snap = _with_income(
+        {"2026-12-03": _income("d", 0, 0), "2026-12-04": _income("d", 0, 0)}
+    )
+    check = _check(snap, datetime(2026, 12, 3), datetime(2026, 12, 5))
+    assert check["status"] == "compared" and check["days"] == 2
+    off = _check(snap, datetime(2026, 12, 3, 1), datetime(2026, 12, 5))
+    assert off["status"] == "window_not_day_aligned"
