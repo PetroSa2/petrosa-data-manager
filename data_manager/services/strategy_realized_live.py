@@ -42,6 +42,45 @@ def _key(strategy: str) -> str:
     return strategy.replace(".", "_").replace("$", "_")
 
 
+def _trade_ids(row: dict[str, Any]) -> set[str]:
+    payload = row.get("payload") or {}
+    ids = list(payload.get("trade_ids") or [])
+    if payload.get("trade_id") is not None:
+        ids.append(payload["trade_id"])
+    return {str(i) for i in ids}
+
+
+def _sum_fills(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Sum fill P&L, counting each exchange trade once (petrosa-data-manager#1009).
+
+    A ``partial_fill`` sums every trade of its order at fetch time, and the later ``filled`` event can carry the
+    last of those trades again. Per order, an event whose trade ids are covered by another event of the same order
+    is dropped (the larger set wins; equal sets keep the first). Events without trade ids are always counted.
+
+    shortcut: a covered event is dropped whole (its pnl is not split per trade), and tradeengine does not publish
+    trade ids on fill events yet, so id-less events still add up; upgrade when it sends ``payload.trade_ids``.
+    """
+    ids = [_trade_ids(r) for r in rows]
+    by_order: dict[Any, list[int]] = {}
+    for i, r in enumerate(rows):
+        if ids[i] and r.get("order_id") is not None:
+            by_order.setdefault(r["order_id"], []).append(i)
+    covered: set[int] = set()
+    for group in by_order.values():  # compare only inside one order (1 to 3 events)
+        for i in group:
+            if any(
+                j != i and ids[i] <= ids[j] and (ids[i] < ids[j] or j < i)
+                for j in group
+            ):
+                covered.add(i)
+    keep = [r for i, r in enumerate(rows) if i not in covered]
+    return {
+        "delta": sum(float(r.get("pnl") or 0) for r in keep),
+        "events": len(keep),
+        "with_pnl": sum(1 for r in keep if "pnl" in r),
+    }
+
+
 def _strategy_of(event: Any) -> str:
     payload = getattr(event, "payload", None) or {}
     return str(payload.get("closed_by_strategy_id") or event.strategy_id or "")
@@ -112,42 +151,28 @@ class RealizedLiveRefresh:
                 return False
             rows = (
                 await db["execution_events"]
-                .aggregate(
-                    [
-                        {
-                            "$match": {
-                                "event_type": {"$in": list(FILL_EVENT_TYPES)},
-                                "timestamp": {"$gte": since},
-                                "$or": [
-                                    {"payload.closed_by_strategy_id": strategy},
-                                    {
-                                        "payload.closed_by_strategy_id": None,
-                                        "strategy_id": strategy,
-                                    },
-                                ],
-                            }
-                        },
-                        {
-                            "$group": {
-                                "_id": None,
-                                "delta": {"$sum": {"$ifNull": ["$pnl", 0]}},
-                                "events": {"$sum": 1},
-                                "with_pnl": {
-                                    "$sum": {
-                                        "$cond": [
-                                            {"$ne": [{"$type": "$pnl"}, "missing"]},
-                                            1,
-                                            0,
-                                        ]
-                                    }
-                                },
-                            }
-                        },
-                    ]
+                .find(
+                    {
+                        "event_type": {"$in": list(FILL_EVENT_TYPES)},
+                        "timestamp": {"$gte": since},
+                        "$or": [
+                            {"payload.closed_by_strategy_id": strategy},
+                            {
+                                "payload.closed_by_strategy_id": None,
+                                "strategy_id": strategy,
+                            },
+                        ],
+                    },
+                    {
+                        "order_id": 1,
+                        "pnl": 1,
+                        "payload.trade_ids": 1,
+                        "payload.trade_id": 1,
+                    },
                 )
-                .to_list(1)
+                .to_list(None)  # no row cap: a cap would silently undercount
             )
-            row = rows[0] if rows else {"delta": 0.0, "events": 0, "with_pnl": 0}
+            row = _sum_fills(rows)
             await db[COLLECTION].update_one(
                 {"_id": snapshot["_id"]},
                 {

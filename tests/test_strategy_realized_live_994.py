@@ -37,16 +37,17 @@ class Clock:
 
 
 def _db(delta=5.0, events=2, with_pnl=1):
+    rows = [{"pnl": delta}] + [{} for _ in range(events - 1)]
+    rows = rows[:events]
+    assert with_pnl == 1
     snapshots, events_coll = MagicMock(), MagicMock()
     snapshots.find_one = AsyncMock(
         return_value={"_id": "snap", "window": {"end": END.isoformat()}}
     )
     snapshots.update_one = AsyncMock()
     cursor = MagicMock()
-    cursor.to_list = AsyncMock(
-        return_value=[{"delta": delta, "events": events, "with_pnl": with_pnl}]
-    )
-    events_coll.aggregate = MagicMock(return_value=cursor)
+    cursor.to_list = AsyncMock(return_value=rows)
+    events_coll.find = MagicMock(return_value=cursor)
     adapter = SimpleNamespace(
         db={COLLECTION: snapshots, "execution_events": events_coll}
     )
@@ -77,6 +78,7 @@ async def test_fill_updates_that_strategys_realized_within_60s_simulated():
     assert refresh.flushes == 1
     update = snapshots.update_one.await_args.args[1]["$set"]["realized_live.alpha"]
     assert update["delta_usd"] == 5.0 and update["events_without_pnl"] == 1
+    assert update["events"] == 2
     snapshot = {
         "window": {"end": END.isoformat()},
         "realized_live": {"alpha": update},
@@ -103,7 +105,7 @@ async def test_debounce_one_refresh_per_strategy_per_window():
         await refresh.on_persisted(_fill("alpha"))
     await _drain(refresh)
     assert refresh.flushes == 2  # the burst collapses into one more refresh
-    assert events_coll.aggregate.call_count == 2
+    assert events_coll.find.call_count == 2
     assert clock.now - first_flush_at >= 10  # and it waited out the window
 
 
@@ -175,34 +177,10 @@ async def test_flush_runs_the_real_pipeline_over_fake_rows():
             ev(after, closed_by="beta", pnl=100.0),  # closed by another: excluded
         ]
     )
-    real_events = db["execution_events"]
-
-    class Events:
-        """mongomock runs the real $match; it lacks $type, so the $group is checked by document and summed here."""
-
-        def aggregate(self, pipeline):
-            assert pipeline[1]["$group"]["with_pnl"] == {
-                "$sum": {"$cond": [{"$ne": [{"$type": "$pnl"}, "missing"]}, 1, 0]}
-            }
-            assert pipeline[1]["$group"]["delta"] == {"$sum": {"$ifNull": ["$pnl", 0]}}
-
-            async def to_list(_n):
-                docs = await real_events.find(pipeline[0]["$match"]).to_list(None)
-                if not docs:
-                    return []
-                return [
-                    {
-                        "delta": sum(d.get("pnl", 0) for d in docs),
-                        "events": len(docs),
-                        "with_pnl": sum(1 for d in docs if "pnl" in d),
-                    }
-                ]
-
-            return SimpleNamespace(to_list=to_list)
 
     class Db:
         def __getitem__(self, name):
-            return Events() if name == "execution_events" else db[name]
+            return db[name]
 
     refresh = RealizedLiveRefresh(
         SimpleNamespace(mongodb_adapter=SimpleNamespace(db=Db()))
@@ -212,3 +190,95 @@ async def test_flush_runs_the_real_pipeline_over_fake_rows():
     assert stored["delta_usd"] == 15.0
     assert stored["events"] == 4
     assert stored["events_without_pnl"] == 1
+
+
+async def _flush_rows(rows, strategy="alpha"):
+    from mongomock_motor import AsyncMongoMockClient
+
+    db = AsyncMongoMockClient()["t"]
+    await db[COLLECTION].insert_one(
+        {"_id": "snap", "computed_at": END, "window": {"end": END}}
+    )
+    await db["execution_events"].insert_many(rows)
+    refresh = RealizedLiveRefresh(
+        SimpleNamespace(mongodb_adapter=SimpleNamespace(db=db))
+    )
+    assert await refresh.flush(strategy) is True
+    return (await db[COLLECTION].find_one({"_id": "snap"}))["realized_live"][strategy]
+
+
+def _fill_row(order, etype, pnl, trade_ids=None, trade_id=None):
+    payload = {"closed_by_strategy_id": None}
+    if trade_ids is not None:
+        payload["trade_ids"] = trade_ids
+    if trade_id is not None:
+        payload["trade_id"] = trade_id
+    return {
+        "order_id": order,
+        "event_type": etype,
+        "timestamp": END + timedelta(minutes=1),
+        "strategy_id": "alpha",
+        "payload": payload,
+        "pnl": pnl,
+    }
+
+
+async def test_partial_fill_then_filled_sharing_a_trade_counts_it_once_1009():
+    stored = await _flush_rows(
+        [
+            _fill_row("o1", "partial_fill", 5.0, ["t1", "t2"]),  # t2 already seen
+            _fill_row("o1", "filled", 2.0, ["t2"]),  # the same last trade
+            _fill_row("o2", "partial_fill", 1.0, ["t3"]),
+            _fill_row("o2", "filled", 4.0, ["t4"]),  # a different trade: both count
+            _fill_row("o3", "filled", 7.0),  # no trade ids: counted
+        ]
+    )
+    assert stored["delta_usd"] == 5.0 + 1.0 + 4.0 + 7.0
+    assert stored["events"] == 4
+
+
+async def test_equal_trade_sets_keep_one_event_1009():
+    stored = await _flush_rows(
+        [
+            _fill_row("o1", "partial_fill", 2.0, ["t1"]),
+            _fill_row("o1", "filled", 2.0, ["t1"]),
+        ]
+    )
+    assert stored["delta_usd"] == 2.0 and stored["events"] == 1
+
+
+async def test_filled_with_single_trade_id_covered_by_partial_fill_1009():
+    """tradeengine sends ``trade_id`` (singular) on ``filled``; it must be read."""
+    stored = await _flush_rows(
+        [
+            _fill_row("o1", "partial_fill", 5.0, ["t1", "t2"]),
+            _fill_row("o1", "filled", 2.0, trade_id="t2"),
+        ]
+    )
+    assert stored["delta_usd"] == 5.0 and stored["events"] == 1
+
+
+async def test_no_row_cap_and_dedupe_is_fast_1009():
+    """6000 fills (over the old 5000 cap) are all summed; the dedupe is linear, not O(n^2)."""
+    import time
+
+    from data_manager.services.strategy_realized_live import _sum_fills
+
+    n = 6000
+    rows = [
+        {
+            "order_id": f"o{i}",
+            "pnl": 1.0,
+            "payload": {"trade_ids": [f"t{i}"]},
+        }
+        for i in range(n)
+    ]
+    start = time.perf_counter()
+    out = _sum_fills(rows)
+    assert time.perf_counter() - start < 0.5  # was 5.5 s for 5000 rows
+    assert out["delta"] == n and out["events"] == n
+
+    stored = await _flush_rows(
+        [_fill_row(f"o{i}", "filled", 1.0, [f"t{i}"]) for i in range(n)]
+    )
+    assert stored["delta_usd"] == n and stored["events"] == n
