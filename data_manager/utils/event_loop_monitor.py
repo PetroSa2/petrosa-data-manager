@@ -23,7 +23,21 @@ import threading
 import time
 import traceback
 
+from opentelemetry import metrics as _otel_metrics
+
+try:
+    from petrosa_otel import get_meter
+except ImportError:  # pragma: no cover
+    get_meter = _otel_metrics.get_meter
+
 logger = logging.getLogger(__name__)
+
+# Lateness of every monitor wake-up (#1006): the p99 acceptance of a lag fix is read from this, not from the log lines.
+EVENT_LOOP_LAG_MS = get_meter(__name__).create_histogram(
+    "data_manager_event_loop_lag_ms",
+    description="How late the event loop woke the lag monitor",
+    unit="ms",
+)
 
 _last_lag_ms: float | None = None
 _last_lag_at: float | None = None
@@ -96,10 +110,18 @@ class LoopWatchdog:
             return False
         self._last_report = now
         stack = "".join(traceback.format_stack(frame, limit=_STACK_LIMIT))
+        # A loop thread idle in the selector means the stall is elsewhere (CPU wait, or another thread holding the
+        # GIL): list what the other threads run, innermost frame only.
+        others = "".join(
+            f"  thread {tid}: {traceback.format_stack(f, limit=1)[-1].strip()}\n"
+            for tid, f in sys._current_frames().items()
+            if tid not in (self._loop_thread_id, threading.get_ident())
+        )
         logger.warning(
-            "EVENT_LOOP_LAG stack (loop blocked %.0f ms):\n%s",
+            "EVENT_LOOP_LAG stack (loop blocked %.0f ms):\n%s%s",
             stalled_s * 1000,
             stack,
+            f"other threads:\n{others}" if others else "",
         )
         return True
 
@@ -142,6 +164,7 @@ async def monitor_event_loop_lag(
             global _last_lag_at, _last_lag_ms
             _last_lag_at = now
             _last_lag_ms = lag_ms
+            EVENT_LOOP_LAG_MS.record(lag_ms)
             if lag_ms >= warning_threshold_ms:
                 logger.warning("EVENT_LOOP_LAG ms=%.1f", lag_ms)
     finally:

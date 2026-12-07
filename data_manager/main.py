@@ -92,13 +92,16 @@ def _resolve_auditor_nats_client(consumer) -> Any:
 
 
 def _warm_analytics_imports() -> None:
-    """Import pandas and numpy before the first request (#968).
+    """Import pandas, numpy and scipy before the first request (#968, #1006).
 
-    Their cold import took 3.8 to 9.4 s on the first rounds refresh and held the event loop. Run in a worker thread at
-    startup, so no request pays for it.
+    Their cold import took 3.8 to 9.4 s on the first rounds refresh and held the event loop; scipy, imported by the
+    analytics modules on the loop, held it for about 1 s. Run in a worker thread at startup, so no request pays for it.
     """
     import numpy  # noqa: F401
     import pandas  # noqa: F401
+    import scipy.fft  # noqa: F401
+    import scipy.signal  # noqa: F401
+    import scipy.stats  # noqa: F401
 
 
 class DataManagerApp:
