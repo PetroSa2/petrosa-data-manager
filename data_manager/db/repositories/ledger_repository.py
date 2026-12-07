@@ -692,6 +692,48 @@ class LedgerRepository(BaseRepository):
             ],
         }
 
+    def latest_positions(self) -> dict[str, Any]:
+        """The latest stored exchange position rows with mark price and unrealized P&L (#994). Read only."""
+        snapshot = (
+            self._run(
+                "SELECT as_of_ms FROM ledger_exchange_positions_snapshot "
+                "ORDER BY as_of_ms DESC LIMIT 1"
+            )
+            .mappings()
+            .first()
+        )
+        if not snapshot or snapshot.get("as_of_ms") is None:
+            return {"as_of_ms": None, "rows": []}
+        as_of_ms = int(snapshot["as_of_ms"])
+        rows = (
+            self._run(
+                "SELECT symbol, position_side, quantity, entry_price, mark_price, unrealized_pnl "
+                "FROM ledger_exchange_positions WHERE as_of_ms=:as_of_ms",
+                {"as_of_ms": as_of_ms},
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            "as_of_ms": as_of_ms,
+            "rows": [
+                {
+                    "symbol": row["symbol"],
+                    "position_side": row["position_side"],
+                    **{
+                        k: float(row[k])
+                        for k in (
+                            "quantity",
+                            "entry_price",
+                            "mark_price",
+                            "unrealized_pnl",
+                        )
+                    },
+                }
+                for row in rows
+            ],
+        }
+
     def round_overlay_snapshot(self) -> dict[str, Any] | None:
         """Read the latest full exchange position snapshot without changing ledger state."""
         snapshot = (

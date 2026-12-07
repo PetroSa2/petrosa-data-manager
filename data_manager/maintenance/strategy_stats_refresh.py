@@ -115,6 +115,56 @@ async def _read_income_daily(
     return days if isinstance(days, dict) else None
 
 
+async def _read_values(
+    db_manager: Any, window: Any, episodes: list[dict[str, Any]]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Per-strategy funding and unrealized P&L allocations from the stored ledger (#994).
+
+    Runs in the refresh job, never in a request, and reads only rows the ledger jobs already stored, so it adds
+    no exchange call. Each part is None when its ledger read fails: the report then says so per row.
+    """
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+    from data_manager.services.strategy_pnl_values import (
+        allocate_strategy_funding,
+        allocate_strategy_unrealized,
+    )
+    from data_manager.services.strategy_stats_exchange import _as_utc
+
+    mysql = getattr(db_manager, "mysql_adapter", None)
+    if mysql is None:
+        return None, None
+    repo = LedgerRepository(mysql, None)
+    start, end = (
+        _as_utc((window or {}).get("start")),
+        _as_utc((window or {}).get("end")),
+    )
+    funding_allocation = None
+    if start is not None and end is not None:
+        try:
+            funding, present = await asyncio.wait_for(
+                asyncio.to_thread(repo.funding_by_symbol_day, start.date(), end.date()),
+                INCOME_READ_TIMEOUT_SECONDS,
+            )
+            funding_allocation = allocate_strategy_funding(episodes, funding)
+            funding_allocation["days_present"] = sorted(d.isoformat() for d in present)
+        except Exception as exc:  # additive: never fail the refresh
+            logger.warning(
+                "strategy_stats_refresh: funding read failed: %s", type(exc).__name__
+            )
+    unrealized_allocation = None
+    try:
+        positions = await asyncio.wait_for(
+            asyncio.to_thread(repo.latest_positions), INCOME_READ_TIMEOUT_SECONDS
+        )
+        if positions.get("as_of_ms") is not None:
+            unrealized_allocation = allocate_strategy_unrealized(episodes, positions)
+    except Exception as exc:
+        logger.warning(
+            "strategy_stats_refresh: positions read failed: %s", type(exc).__name__
+        )
+    return funding_allocation, unrealized_allocation
+
+
 class StrategyStatsRefresh:
     def __init__(
         self,
@@ -194,9 +244,17 @@ class StrategyStatsRefresh:
         started = time.monotonic()
         async with asyncio.timeout(RUN_BUDGET_SECONDS):
             ground_truth = await compute(self.db_manager, WINDOW_DAYS)
-        strategies = build_strategy_stats(ground_truth, window_days=WINDOW_DAYS)
-        duration = time.monotonic() - started
         metadata = ground_truth.get("metadata") or {}
+        funding_allocation, unrealized_allocation = await _read_values(
+            self.db_manager, metadata.get("window"), ground_truth.get("episodes") or []
+        )
+        strategies = build_strategy_stats(
+            ground_truth,
+            window_days=WINDOW_DAYS,
+            funding=funding_allocation,
+            unrealized=unrealized_allocation,
+        )
+        duration = time.monotonic() - started
         income_daily = await _read_income_daily(self.db_manager, metadata.get("window"))
         snapshot = {
             "computed_at": datetime.now(UTC),
@@ -208,6 +266,8 @@ class StrategyStatsRefresh:
             "unmatched_headline": ground_truth.get("unmatched_headline"),
             "episodes_compact": compact_episodes(ground_truth),
             "income_daily": income_daily,
+            "funding_allocation": funding_allocation,
+            "unrealized_allocation": unrealized_allocation,
             "source": metadata.get("source"),
             # Additive (#962): "last_good" means the position rows are a retained copy that is this old.
             "position_rows_source": metadata.get("position_rows_source", "fresh"),

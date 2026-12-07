@@ -87,7 +87,11 @@ def _risk_at_entry(episode: dict[str, Any], strategy: str) -> float | None:
 
 
 def build_strategy_stats(
-    ground_truth: dict[str, Any], *, window_days: float
+    ground_truth: dict[str, Any],
+    *,
+    window_days: float,
+    funding: dict[str, Any] | None = None,
+    unrealized: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per strategy: ``performance`` and ``rounds`` in CIO's contracts, plus the P&L shares behind them."""
     from data_manager.api.routes.analysis import outcome_stats
@@ -124,7 +128,11 @@ def build_strategy_stats(
             )
 
     stats: dict[str, dict[str, Any]] = {}
-    for strategy in sorted(set(closed) | set(unknown) | set(open_rounds)):
+    funding_by = (funding or {}).get("strategies") or {}
+    unrealized_by = (unrealized or {}).get("strategies") or {}
+    names = set(closed) | set(unknown) | set(open_rounds)
+    names |= set(funding_by) | set(unrealized_by)
+    for strategy in sorted(names):
         rows = sorted(closed.get(strategy, []), key=lambda r: r[0])
         outcome = outcome_stats([won for _, won, _, _, _ in rows])
         realized = sum(
@@ -157,10 +165,14 @@ def build_strategy_stats(
                     "positive" if net > 0 else "negative" if net < 0 else "neutral"
                 ),
                 "realized_pnl": realized if rows else None,
-                "unrealized_pnl": None,
+                "unrealized_pnl": unrealized_by.get(strategy, 0.0)
+                if unrealized is not None
+                else None,
                 "net_pnl": net if rows else None,
                 "commission": commission if rows else None,
-                "funding_pnl": None,
+                "funding_pnl": sum((funding_by.get(strategy) or {}).values())
+                if funding is not None
+                else None,
                 "payoff": (
                     abs(sum(share * value for _, won, share, value, _ in rows if won))
                     / abs(
@@ -442,9 +454,9 @@ def strategy_pnl_report(
     With a requested window and a snapshot that carries ``episodes_compact`` the rows, the ``unattributed`` row
     and the ``ledger`` check are computed for the served window (``window_served``); ``window`` stays the
     snapshot's own window. A snapshot from before #967 has no episodes: the snapshot rows are served and
-    ``window_mode`` says ``snapshot``. ``unrealized_pnl_usd`` and ``funding_usd`` stay null: the ground truth
-    holds closed episodes only (no mark price, no funding income read). Each row now says so in
-    ``unrealized_pnl_usd_status`` and ``funding_usd_status`` (``available`` or the reason, #994).
+    ``window_mode`` says ``snapshot``. ``unrealized_pnl_usd`` and ``funding_usd`` come from the snapshot's stored
+    allocations (#994, see ``strategy_pnl_values``); a snapshot without them leaves both null, and each row says
+    which in ``unrealized_pnl_usd_status`` and ``funding_usd_status`` (``available`` or the reason).
     """
     windowed = None
     if (
@@ -462,6 +474,7 @@ def strategy_pnl_report(
     )
     if windowed is None:
         report["window_mode"] = "snapshot"
+        _apply_values(report, snapshot, None, None)
         return report
     report.update(windowed)
     report["income_ledger"] = income_check(
@@ -472,7 +485,99 @@ def strategy_pnl_report(
         "from": served_from.isoformat(),
         "to": served_to.isoformat(),
     }
+    _apply_values(report, snapshot, served_from, served_to)
     return report
+
+
+def _blank_row(strategy: str) -> dict[str, Any]:
+    return {
+        "strategy_id": strategy,
+        "realized_pnl_usd": None,
+        "unrealized_pnl_usd": None,
+        "unrealized_pnl_usd_status": UNREALIZED_UNAVAILABLE,
+        "fees_usd": None,
+        "funding_usd": None,
+        "funding_usd_status": FUNDING_UNAVAILABLE,
+        "net_pnl_usd": None,
+        "trade_count": 0,
+        "win_rate": None,
+        "payoff": None,
+        "expectancy_usd": None,
+        "open_rounds": 0,
+        "net_unknown": 0,
+    }
+
+
+def _apply_values(
+    report: dict[str, Any],
+    snapshot: dict[str, Any],
+    served_from: datetime | None,
+    served_to: datetime | None,
+) -> None:
+    """Fill ``unrealized_pnl_usd`` and ``funding_usd`` per strategy from the snapshot's stored allocations (#994).
+
+    Funding is per UTC day, so a requested window must be whole UTC days (as the income check does); any other
+    window, or a day the ledger has no funding for, leaves the value null and says why in ``funding_usd_status``.
+    Unrealized P&L is the open positions at the snapshot's ``as_of_ms`` and does not depend on the window.
+    """
+    from data_manager.services.strategy_pnl_values import (
+        days_of_window,
+        funding_for_days,
+        unrealized_check,
+    )
+
+    rows: list[dict[str, Any]] = report["strategies"]
+    known = {r["strategy_id"] for r in rows}
+
+    unreal = snapshot.get("unrealized_allocation")
+    if isinstance(unreal, dict):
+        by = unreal.get("strategies") or {}
+        for strategy in sorted(set(by) - known):
+            rows.append(_blank_row(strategy))
+            known.add(strategy)
+        for row in rows:
+            row["unrealized_pnl_usd"] = by.get(row["strategy_id"], 0.0)
+            row["unrealized_pnl_usd_status"] = AVAILABLE
+        report["unrealized_check"] = unrealized_check(unreal)
+
+    alloc = snapshot.get("funding_allocation")
+    if not isinstance(alloc, dict):
+        return
+    present = set(alloc.get("days_present") or [])
+    if served_from is None or served_to is None:
+        days = sorted(present)
+        status = "compared"
+    else:
+        midnight = {"hour": 0, "minute": 0, "second": 0, "microsecond": 0}
+        f, t = served_from.astimezone(UTC), served_to.astimezone(UTC)
+        if f != f.replace(**midnight) or t != t.replace(**midnight):
+            days, status = [], "window_not_day_aligned"
+        else:
+            days = days_of_window(f, t)
+            status = (
+                "incomplete" if [d for d in days if d not in present] else "compared"
+            )
+    if status != "compared":
+        reason = (
+            "window_not_day_aligned"
+            if status == "window_not_day_aligned"
+            else "funding_missing_for_some_days"
+        )
+        check: dict[str, Any] = {"status": status}
+        if status == "incomplete":
+            check["missing_days"] = [d for d in days if d not in present]
+        report["funding_check"] = check
+        for row in rows:
+            row["funding_usd"] = None
+            row["funding_usd_status"] = reason
+        return
+    view = funding_for_days(alloc, days)
+    for strategy in sorted(set(view["by_strategy"]) - known):
+        rows.append(_blank_row(strategy))
+    for row in rows:
+        row["funding_usd"] = view["by_strategy"].get(row["strategy_id"], 0.0)
+        row["funding_usd_status"] = AVAILABLE
+    report["funding_check"] = view["check"]
 
 
 def _snapshot_report(

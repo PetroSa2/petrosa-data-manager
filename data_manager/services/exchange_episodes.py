@@ -304,6 +304,8 @@ def _episode_record(
         if episode.closed
         else None,
         "opening_qty": float(open_qty),
+        # sum of qty x price over the opening fills: the weight of this round in the funding split (#994)
+        "entry_notional": float(sum((leg.qty * leg.price for leg in opening), ZERO)),
         "realized_pnl": float(realized),
         "commission": float(commission),
         "commission_assets": sorted(assets),
