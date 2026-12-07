@@ -721,6 +721,29 @@ class LedgerRepository(BaseRepository):
             "rows": [dict(row) for row in rows],
         }
 
+    def latest_positions_unrealized(self) -> dict[str, Any]:
+        """The latest stored exchange positions snapshot with the exchange's unrealized P&L per position (#994)."""
+        snapshot = (
+            self._run(
+                "SELECT as_of_ms FROM ledger_exchange_positions_snapshot "
+                "ORDER BY as_of_ms DESC LIMIT 1"
+            )
+            .mappings()
+            .first()
+        )
+        if not snapshot or snapshot.get("as_of_ms") is None:
+            return {"as_of_ms": None, "rows": []}
+        rows = (
+            self._run(
+                "SELECT symbol, position_side, unrealized_pnl FROM ledger_exchange_positions "
+                "WHERE as_of_ms=:as_of_ms",
+                {"as_of_ms": snapshot["as_of_ms"]},
+            )
+            .mappings()
+            .all()
+        )
+        return {"as_of_ms": int(snapshot["as_of_ms"]), "rows": [dict(r) for r in rows]}
+
     def round_exchange_history(self) -> dict[str, Any]:
         """Read the exchange position snapshot series after the cut-over.
 
