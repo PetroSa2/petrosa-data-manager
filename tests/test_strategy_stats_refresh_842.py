@@ -98,9 +98,18 @@ async def test_run_once_is_bounded_by_the_run_budget(monkeypatch):
     store.save.assert_not_awaited()  # nothing partial is stored
 
 
-async def _run_briefly(job, seconds=0.2):
+async def _run_briefly(job, seconds=0.2, until=None):
+    """Run the job, then stop it. With `until`, wait (up to 10 s) for that condition."""
     task = asyncio.create_task(job.start())
-    await asyncio.sleep(seconds)
+    if until is None:
+        await asyncio.sleep(seconds)  # only for negative assertions
+    else:
+
+        async def _wait():
+            while not until():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(_wait(), timeout=10)
     await job.stop()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -118,7 +127,7 @@ async def test_only_the_leader_refreshes_and_a_follower_waits(monkeypatch):
     }  # reported 0, never active
 
     leader, leader_store, leader_active = _refresh(leader=True)
-    await _run_briefly(leader)
+    await _run_briefly(leader, until=lambda: leader_store.save.await_count >= 1)
     assert leader_store.save.await_count >= 1
     assert True in leader_active and leader_active[-1] is False  # active, then stopped
 
