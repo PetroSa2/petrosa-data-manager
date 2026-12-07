@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -480,17 +481,16 @@ async def test_default_live_budget_waits_for_a_normal_read(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failed_historic_read_cancels_the_live_task(monkeypatch):
-    started = asyncio.Event()
+async def test_failed_historic_read_leaves_the_shared_live_read_running(monkeypatch):
     cancelled = []
 
     async def live(self):
-        started.set()
         try:
-            await asyncio.sleep(30)
+            await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             cancelled.append(True)
             raise
+        return {"o1"}
 
     Repo = _repo_with_live(live)
 
@@ -506,10 +506,12 @@ async def test_failed_historic_read_cancels_the_live_task(monkeypatch):
     report = await analysis.compute_closed_rounds(
         _manager(FakeCollection(), mysql), None, 30
     )
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.15)
 
+    # #999: other requests may wait on the shared read, so it is never cancelled; it refreshes the last-good copy.
     assert report["orphan_overlay"] == "missing"
-    assert cancelled == [True]
+    assert cancelled == []
+    assert analysis._live_closed_last_good[1] == {"o1"}
 
 
 @pytest.mark.asyncio
@@ -1003,3 +1005,68 @@ async def test_concurrent_requests_share_one_live_closed_read_999(monkeypatch):
     )
     assert len(reads) == 1
     assert all(r["orphan_overlay"] == "enabled" for r in reports)
+
+
+def _slow_snapshot():
+    time.sleep(0.2)
+    return _fresh_snapshot()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_owner_does_not_cancel_the_shared_live_read_999(monkeypatch):
+    """#999: the request that started the shared live read is cancelled while its historic reads run; a request
+    waiting on that read still gets the data, not CancelledError."""
+
+    async def live(self):
+        await asyncio.sleep(0.1)
+        return {"o1"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_reads(snapshot=_slow_snapshot, live=live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+
+    def request():
+        return asyncio.create_task(
+            analysis.compute_closed_rounds(_manager(FakeCollection(), mysql), None, 30)
+        )
+
+    owner = request()
+    await asyncio.sleep(0.02)
+    waiter = request()
+    await asyncio.sleep(0.02)
+    owner.cancel()
+    report = await waiter
+
+    assert owner.cancelled()
+    assert report["orphan_overlay"] == "enabled"
+    assert "overlay_source" not in report
+
+
+@pytest.mark.asyncio
+async def test_waiter_on_a_cancelled_shared_read_serves_the_last_good_copy_999(
+    monkeypatch,
+):
+    """#999: a shared read that ends cancelled is a failed read for a waiter: last-good copy, stale flag."""
+
+    async def live(self):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _repo_reads(snapshot=_slow_snapshot, live=live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    analysis._live_closed_last_good = (analysis.monotonic(), {"o1"})
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+
+    waiter = asyncio.create_task(
+        analysis.compute_closed_rounds(_manager(FakeCollection(), mysql), None, 30)
+    )
+    await asyncio.sleep(0.05)
+    analysis._live_closed_in_flight.cancel()
+    report = await waiter
+
+    assert report["overlay_source"] == "last_good"

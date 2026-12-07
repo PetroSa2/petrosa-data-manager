@@ -2259,7 +2259,6 @@ async def compute_closed_rounds(
                     read_seconds[name] = monotonic() - started
 
             global _live_closed_in_flight
-            live_task_owned = False
             cached_live = _live_closed_last_good
             if (
                 cached_live is not None
@@ -2278,7 +2277,6 @@ async def compute_closed_rounds(
                     live_task = _live_closed_in_flight = asyncio.create_task(
                         _timed("live_closed_entry_order_ids", live_read)
                     )
-                    live_task_owned = True
                     live_task.add_done_callback(
                         partial(_remember_live_closed, started=live_started)
                     )
@@ -2313,6 +2311,13 @@ async def compute_closed_rounds(
                     except TimeoutError:
                         failed_reads.append("live_closed_entry_order_ids")
                         raise
+                    except asyncio.CancelledError:
+                        # The shared task ended cancelled but this request was not: a failed read, not a cancel.
+                        me = asyncio.current_task()
+                        if not live_task.cancelled() or (me and me.cancelling()):
+                            raise
+                        failed_reads.append("live_closed_entry_order_ids")
+                        raise RuntimeError("shared live closed ids read was cancelled")
                 closed_entry_orders = (
                     historic_closed_entry_orders | live_closed_entry_orders
                 )
@@ -2359,12 +2364,9 @@ async def compute_closed_rounds(
                     overlay_inputs_missing = not historic_read
             finally:
                 if live_task is not None:
-                    if not live_task.done():
-                        # A live read that only ran past its budget keeps running to refresh the last-good copy;
-                        # one whose sibling reads failed is of no use.
-                        if not historic_read and live_task_owned:
-                            live_task.cancel()
-                    elif not live_task.cancelled():
+                    # Never cancelled here (#999): other requests may wait on this shared read, and a cancelled
+                    # owner must not cancel them. It is bounded by the store read and refreshes the last-good copy.
+                    if live_task.done() and not live_task.cancelled():
                         live_task.exception()  # mark a failure retrieved when the gather raised first
                 record_report_stage(
                     "rounds",
