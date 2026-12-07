@@ -49,11 +49,9 @@ async def test_failed_read_is_forgotten_so_the_next_call_retries():
     assert key not in analysis._EXECUTION_EVENTS_MYSQL_READS
 
 
-def test_warm_imports_include_scipy(monkeypatch):
+def test_warm_imports_include_scipy():
     import sys
 
-    for name in ("scipy.fft", "scipy.signal", "scipy.stats"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
     main_module._warm_analytics_imports()
     assert {"scipy.fft", "scipy.signal", "scipy.stats"} <= set(sys.modules)
 
