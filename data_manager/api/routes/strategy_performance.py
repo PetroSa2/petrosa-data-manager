@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,9 +26,14 @@ from data_manager.services.strategy_stats_snapshot_store import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-_SNAPSHOT_READ_TIMEOUT_SECONDS = 1.0
-# Last snapshot read OK, served when a read times out (live: ~4% of reads, 503). shortcut: per-process, one entry.
+# The snapshot document carries episodes_compact (#967), so its read is slower than 1 s while the event loop lags
+# (EVENT_LOOP_LAG 0.5-10 s in the pod logs): ~35 timeouts per 2 h on both pods (#993).
+_SNAPSHOT_READ_TIMEOUT_SECONDS = 3.0
+# The snapshot is rewritten every 15 min, so a read at most this often per pod is enough.
+_SNAPSHOT_CACHE_SECONDS = 30.0
+# Last snapshot read OK, served when a read fails. shortcut: per-process, one entry.
 _last_snapshot: dict[str, Any] | None = None
+_last_snapshot_read_at: float | None = None
 
 
 @router.get("/strategy/performance")
@@ -44,25 +50,49 @@ async def get_strategy_performance(
         == strategy_stats_source.GROUND_TRUTH
     ):
         adapter = getattr(api_module.db_manager, "mongodb_adapter", None)
-        global _last_snapshot
+        global _last_snapshot, _last_snapshot_read_at
         snapshot = None
-        if adapter is not None:
+        snapshot_read = "ok"
+        now = time.monotonic()
+        if (
+            _last_snapshot is not None
+            and _last_snapshot_read_at is not None
+            and now - _last_snapshot_read_at < _SNAPSHOT_CACHE_SECONDS
+            and not is_stale(_last_snapshot)
+        ):
+            snapshot, snapshot_read = _last_snapshot, "cached"
+        elif adapter is not None:
             try:
                 async with asyncio.timeout(_SNAPSHOT_READ_TIMEOUT_SECONDS):
                     snapshot = await StrategyStatsSnapshotStore(adapter).latest()
-                _last_snapshot = snapshot or _last_snapshot
+                if snapshot:
+                    _last_snapshot, _last_snapshot_read_at = snapshot, now
             except Exception as exc:
                 logger.warning(
-                    "strategy pnl snapshot read failed: %s", type(exc).__name__
+                    "strategy pnl snapshot read failed: %s (timeout=%.1fs, took=%.2fs)",
+                    type(exc).__name__,
+                    _SNAPSHOT_READ_TIMEOUT_SECONDS,
+                    time.monotonic() - now,
                 )
                 if _last_snapshot is not None and not is_stale(_last_snapshot):
-                    snapshot = _last_snapshot
+                    snapshot, snapshot_read = (
+                        _last_snapshot,
+                        "last_good_after_read_failure",
+                    )
         if snapshot is None:
             raise HTTPException(
                 status_code=503, detail="exchange-truth strategy snapshot unavailable"
             )
         try:
-            return strategy_pnl_report(snapshot, requested_from=from_, requested_to=to)
+            report = strategy_pnl_report(
+                snapshot, requested_from=from_, requested_to=to
+            )
+            # No silent fallback: the caller sees when the read failed and an older snapshot was served.
+            report["snapshot_read"] = snapshot_read
+            report["snapshot_read_failed"] = (
+                snapshot_read == "last_good_after_read_failure"
+            )
+            return report
         except WindowNotServed as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not api_module.db_manager:
