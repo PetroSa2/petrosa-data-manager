@@ -356,6 +356,67 @@ def windowed_report(
     }
 
 
+#: Net P&L in USD per whole UTC day under which the episode net and the exchange income net count as equal.
+#: Episodes are cut by close time and income by fill time, so an entry fee can sit a day apart (the ledger
+#: tie-out's daily fallback, ledger_tolerance.FALLBACK_DAILY).
+INCOME_TOLERANCE_USD_PER_DAY = 1.0
+
+
+def income_check(
+    snapshot: dict[str, Any],
+    served_from: datetime,
+    served_to: datetime,
+    episode_net: float,
+) -> dict[str, Any]:
+    """Compare the episode net with the exchange income (realized + commission) of the stored daily ledger.
+
+    The ledger has one row set per UTC day, so only a window of whole UTC days can be compared; any other
+    window answers ``window_not_day_aligned``. A missing day answers ``incomplete`` and names the days.
+    """
+    check: dict[str, Any] = {
+        "source": "exchange_income_ledger",
+        "tolerance_usd_per_day": INCOME_TOLERANCE_USD_PER_DAY,
+    }
+    served_from, served_to = _as_utc(served_from), _as_utc(served_to)
+    # whole-day math is in UTC: a +02:00 midnight is not a UTC day boundary
+    served_from, served_to = served_from.astimezone(UTC), served_to.astimezone(UTC)
+    daily = snapshot.get("income_daily")
+    if daily is None:
+        return {**check, "status": "unavailable"}
+    midnight = {"hour": 0, "minute": 0, "second": 0, "microsecond": 0}
+    if served_from != served_from.replace(**midnight) or served_to != served_to.replace(
+        **midnight
+    ):
+        return {**check, "status": "window_not_day_aligned"}
+    days = [
+        (served_from + timedelta(days=i)).date().isoformat()
+        for i in range((served_to - served_from).days)
+    ]
+    missing = [d for d in days if d not in daily]
+    if missing:
+        return {**check, "status": "incomplete", "missing_days": missing}
+    rows = [daily[d] for d in days]
+    realized = sum(r["realized_pnl"] for r in rows)
+    commission = sum(r["commission"] for r in rows)  # the exchange books it negative
+    funding = sum(r["funding_fee"] for r in rows)
+    difference = episode_net - (realized + commission)
+    tolerance = INCOME_TOLERANCE_USD_PER_DAY * len(days)
+    return {
+        **check,
+        "status": "compared",
+        "days": len(days),
+        "all_days_final": all(r["is_final"] for r in rows),
+        "realized_pnl_usd": realized,
+        "commission_usd": commission,
+        "net_pnl_usd": realized + commission,
+        "funding_usd": funding,
+        "episode_net_pnl_usd": episode_net,
+        "difference_usd": difference,
+        "tolerance_usd": tolerance,
+        "within_tolerance": abs(difference) <= tolerance,
+    }
+
+
 def strategy_pnl_report(
     snapshot: dict[str, Any],
     *,
@@ -389,6 +450,9 @@ def strategy_pnl_report(
         report["window_mode"] = "snapshot"
         return report
     report.update(windowed)
+    report["income_ledger"] = income_check(
+        snapshot, served_from, served_to, windowed["ledger"]["net_pnl_usd"]
+    )
     report["window_mode"] = "requested"
     report["window_served"] = {
         "from": served_from.isoformat(),
