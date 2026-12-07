@@ -126,6 +126,13 @@ _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
 # pods multiply.
 _LIVE_CLOSED_IDS_MAX_AGE_SECONDS = 600.0
 _live_closed_last_good: tuple[float, set[str]] | None = None
+# A copy younger than this is served without a new read (#999): the 3201-id read ran on every request and lost its 3 s
+# budget to event-loop lag about 3 times an hour per pod. Older copies are refreshed on the request as before.
+_LIVE_CLOSED_IDS_CACHE_TTL_SECONDS = float(
+    os.getenv("DATA_MANAGER_LIVE_CLOSED_IDS_CACHE_TTL_SECONDS", "30")
+)
+# One read at a time per pod: requests that arrive while it runs wait on it instead of starting another.
+_live_closed_in_flight: "asyncio.Task[set[str]] | None" = None
 
 
 def _remember_live_closed(task: "asyncio.Task[set[str]]", started: float) -> None:
@@ -2251,16 +2258,30 @@ async def compute_closed_rounds(
                 finally:
                     read_seconds[name] = monotonic() - started
 
-            live_read = repo.live_closed_entry_order_ids()
-            if not asyncio.iscoroutine(live_read):
-                live_task = None
+            global _live_closed_in_flight
+            live_task_owned = False
+            cached_live = _live_closed_last_good
+            if (
+                cached_live is not None
+                and monotonic() - cached_live[0] <= _LIVE_CLOSED_IDS_CACHE_TTL_SECONDS
+            ):
+                live_read, live_task = cached_live[1], None
+            elif (
+                _live_closed_in_flight is not None and not _live_closed_in_flight.done()
+            ):
+                live_read, live_task = None, _live_closed_in_flight
             else:
-                live_task = asyncio.create_task(
-                    _timed("live_closed_entry_order_ids", live_read)
-                )
-                live_task.add_done_callback(
-                    partial(_remember_live_closed, started=live_started)
-                )
+                live_read = repo.live_closed_entry_order_ids()
+                if not asyncio.iscoroutine(live_read):
+                    live_task = None
+                else:
+                    live_task = _live_closed_in_flight = asyncio.create_task(
+                        _timed("live_closed_entry_order_ids", live_read)
+                    )
+                    live_task_owned = True
+                    live_task.add_done_callback(
+                        partial(_remember_live_closed, started=live_started)
+                    )
             historic_read = False
             historic_closed_entry_orders: set[str] = set()
             try:
@@ -2341,7 +2362,7 @@ async def compute_closed_rounds(
                     if not live_task.done():
                         # A live read that only ran past its budget keeps running to refresh the last-good copy;
                         # one whose sibling reads failed is of no use.
-                        if not historic_read:
+                        if not historic_read and live_task_owned:
                             live_task.cancel()
                     elif not live_task.cancelled():
                         live_task.exception()  # mark a failure retrieved when the gather raised first
