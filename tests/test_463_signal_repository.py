@@ -208,3 +208,12 @@ def test_replay_returns_metadata_atr_or_null():
     by_key = {row["signal_key"]: row for row in rows}
     assert by_key["with-atr"]["metadata"] == {"atr": 1.5}
     assert by_key["no-atr"]["metadata"] == {"atr": None}
+
+
+def test_stored_atr_reads_json_text_and_ignores_bad_values():
+    from data_manager.db.repositories.signal_repository import _stored_atr
+
+    assert _stored_atr('{"atr": 2.5}') == 2.5
+    assert _stored_atr("not json") is None
+    assert _stored_atr(None) is None
+    assert _stored_atr("[1]") is None
