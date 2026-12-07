@@ -35,8 +35,6 @@ FILL_EVENT_TYPES = ("filled", "partial_fill")
 DEBOUNCE_SECONDS = 10.0
 #: Labelled fallback: one aggregation over at most ~17 min of one strategy's fills.
 FLUSH_TIMEOUT_SECONDS = 5.0
-#: Labelled fallback: rows read per refresh (about 17 min of one strategy's fills).
-MAX_FILL_ROWS = 5000
 
 
 def _key(strategy: str) -> str:
@@ -63,18 +61,19 @@ def _sum_fills(rows: list[dict[str, Any]]) -> dict[str, float]:
     trade ids on fill events yet, so id-less events still add up; upgrade when it sends ``payload.trade_ids``.
     """
     ids = [_trade_ids(r) for r in rows]
-    keep = []
+    by_order: dict[Any, list[int]] = {}
     for i, r in enumerate(rows):
-        covered = bool(ids[i]) and any(
-            j != i
-            and rows[j].get("order_id") == r.get("order_id")
-            and r.get("order_id") is not None
-            and ids[i] <= ids[j]
-            and (ids[i] < ids[j] or j < i)
-            for j in range(len(rows))
-        )
-        if not covered:
-            keep.append(r)
+        if ids[i] and r.get("order_id") is not None:
+            by_order.setdefault(r["order_id"], []).append(i)
+    covered: set[int] = set()
+    for group in by_order.values():  # compare only inside one order (1 to 3 events)
+        for i in group:
+            if any(
+                j != i and ids[i] <= ids[j] and (ids[i] < ids[j] or j < i)
+                for j in group
+            ):
+                covered.add(i)
+    keep = [r for i, r in enumerate(rows) if i not in covered]
     return {
         "delta": sum(float(r.get("pnl") or 0) for r in keep),
         "events": len(keep),
@@ -171,7 +170,7 @@ class RealizedLiveRefresh:
                         "payload.trade_id": 1,
                     },
                 )
-                .to_list(MAX_FILL_ROWS)
+                .to_list(None)  # no row cap: a cap would silently undercount
             )
             row = _sum_fills(rows)
             await db[COLLECTION].update_one(

@@ -207,10 +207,12 @@ async def _flush_rows(rows, strategy="alpha"):
     return (await db[COLLECTION].find_one({"_id": "snap"}))["realized_live"][strategy]
 
 
-def _fill_row(order, etype, pnl, trade_ids=None):
+def _fill_row(order, etype, pnl, trade_ids=None, trade_id=None):
     payload = {"closed_by_strategy_id": None}
     if trade_ids is not None:
         payload["trade_ids"] = trade_ids
+    if trade_id is not None:
+        payload["trade_id"] = trade_id
     return {
         "order_id": order,
         "event_type": etype,
@@ -243,3 +245,40 @@ async def test_equal_trade_sets_keep_one_event_1009():
         ]
     )
     assert stored["delta_usd"] == 2.0 and stored["events"] == 1
+
+
+async def test_filled_with_single_trade_id_covered_by_partial_fill_1009():
+    """tradeengine sends ``trade_id`` (singular) on ``filled``; it must be read."""
+    stored = await _flush_rows(
+        [
+            _fill_row("o1", "partial_fill", 5.0, ["t1", "t2"]),
+            _fill_row("o1", "filled", 2.0, trade_id="t2"),
+        ]
+    )
+    assert stored["delta_usd"] == 5.0 and stored["events"] == 1
+
+
+async def test_no_row_cap_and_dedupe_is_fast_1009():
+    """6000 fills (over the old 5000 cap) are all summed; the dedupe is linear, not O(n^2)."""
+    import time
+
+    from data_manager.services.strategy_realized_live import _sum_fills
+
+    n = 6000
+    rows = [
+        {
+            "order_id": f"o{i}",
+            "pnl": 1.0,
+            "payload": {"trade_ids": [f"t{i}"]},
+        }
+        for i in range(n)
+    ]
+    start = time.perf_counter()
+    out = _sum_fills(rows)
+    assert time.perf_counter() - start < 0.5  # was 5.5 s for 5000 rows
+    assert out["delta"] == n and out["events"] == n
+
+    stored = await _flush_rows(
+        [_fill_row(f"o{i}", "filled", 1.0, [f"t{i}"]) for i in range(n)]
+    )
+    assert stored["delta_usd"] == n and stored["events"] == n
