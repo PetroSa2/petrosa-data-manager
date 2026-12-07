@@ -185,10 +185,14 @@ def mock_db_manager(mock_mongodb_client, mock_mysql_connection):
 
 
 @pytest.fixture(autouse=True)
-def reset_live_closed_last_good():
+def reset_live_closed_last_good(monkeypatch):
     """The rounds overlay keeps the last live closed ids in process (#955); no test may see another's."""
     from data_manager.api.routes import analysis
 
+    # TTL 0 keeps every test on the read path; the #999 tests set their own TTL.
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_CACHE_TTL_SECONDS", 0.0)
     analysis._live_closed_last_good = None
+    analysis._live_closed_in_flight = None
     yield
     analysis._live_closed_last_good = None
+    analysis._live_closed_in_flight = None
