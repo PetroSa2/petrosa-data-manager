@@ -30,6 +30,8 @@ import constants
 from data_manager.observability_metrics import STRATEGY_PNL
 from data_manager.services.strategy_stats_exchange import (
     RULE,
+    allocate_strategy_funding,
+    allocate_unrealized,
     build_strategy_stats,
     compact_episodes,
 )
@@ -115,6 +117,66 @@ async def _read_income_daily(
     return days if isinstance(days, dict) else None
 
 
+async def _read_ledger(db_manager: Any, method: str, *args: Any) -> Any | None:
+    """One bounded read of an already stored ledger table (#994); None when unreadable, never fails the run."""
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    mysql = getattr(db_manager, "mysql_adapter", None)
+    if mysql is None:
+        return None
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(getattr(LedgerRepository(mysql, None), method), *args),
+            INCOME_READ_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.warning(
+            "strategy_stats_refresh: ledger read %s failed: %s",
+            method,
+            type(exc).__name__,
+        )
+        return None
+
+
+async def _funding_and_unrealized(
+    db_manager: Any, ground_truth: dict[str, Any], window: Any
+) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
+    """Per-strategy funding by UTC day, the days the ledger has, and the per-strategy unrealized P&L (#994)."""
+    from data_manager.services.strategy_stats_exchange import _as_utc
+
+    start, end = (
+        _as_utc((window or {}).get("start")),
+        _as_utc((window or {}).get("end")),
+    )
+    funding_daily = None
+    days: list[str] = []
+    if start is not None and end is not None:
+        read = await _read_ledger(
+            db_manager, "funding_by_symbol_day", start.date(), end.date()
+        )
+        if read is not None:
+            try:
+                funding_daily = allocate_strategy_funding(ground_truth, read[0])
+                days = sorted(d.isoformat() for d in read[1])
+            except Exception as exc:  # additive values: never fail the refresh
+                logger.warning(
+                    "strategy_stats_refresh: funding allocation failed: %s",
+                    type(exc).__name__,
+                )
+    positions = await _read_ledger(db_manager, "latest_positions_unrealized")
+    try:
+        unrealized = allocate_unrealized(
+            ground_truth, positions, now_ms=time.time() * 1000.0
+        )
+    except Exception as exc:
+        unrealized = None
+        logger.warning(
+            "strategy_stats_refresh: unrealized allocation failed: %s",
+            type(exc).__name__,
+        )
+    return funding_daily, days, unrealized
+
+
 class StrategyStatsRefresh:
     def __init__(
         self,
@@ -194,9 +256,17 @@ class StrategyStatsRefresh:
         started = time.monotonic()
         async with asyncio.timeout(RUN_BUDGET_SECONDS):
             ground_truth = await compute(self.db_manager, WINDOW_DAYS)
-        strategies = build_strategy_stats(ground_truth, window_days=WINDOW_DAYS)
-        duration = time.monotonic() - started
         metadata = ground_truth.get("metadata") or {}
+        funding_daily, funding_days, unrealized = await _funding_and_unrealized(
+            self.db_manager, ground_truth, metadata.get("window")
+        )
+        strategies = build_strategy_stats(
+            ground_truth,
+            window_days=WINDOW_DAYS,
+            funding_daily=funding_daily,
+            unrealized=unrealized,
+        )
+        duration = time.monotonic() - started
         income_daily = await _read_income_daily(self.db_manager, metadata.get("window"))
         snapshot = {
             "computed_at": datetime.now(UTC),
@@ -208,6 +278,9 @@ class StrategyStatsRefresh:
             "unmatched_headline": ground_truth.get("unmatched_headline"),
             "episodes_compact": compact_episodes(ground_truth),
             "income_daily": income_daily,
+            "funding_daily": funding_daily,
+            "funding_days": funding_days,
+            "unrealized": unrealized,
             "source": metadata.get("source"),
             # Additive (#962): "last_good" means the position rows are a retained copy that is this old.
             "position_rows_source": metadata.get("position_rows_source", "fresh"),

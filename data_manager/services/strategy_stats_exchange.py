@@ -24,8 +24,11 @@ Pure: no I/O.
 from __future__ import annotations
 
 import statistics
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
+
+from data_manager.services.scorecard_funding import Exposure, allocate_funding
 
 RULE = "A: quantity-share P&L, shared outcome counts for every participant"
 STATS_SOURCE = "exchange_ground_truth"
@@ -36,6 +39,14 @@ _EXCLUDED = ("open_at_window_end", "started_before_window")
 UNREALIZED_UNAVAILABLE = "no_mark_price_in_ground_truth"
 FUNDING_UNAVAILABLE = "no_per_strategy_funding_in_ground_truth"
 AVAILABLE = "available"
+#: Step 2 of #994: the refresh job fills both values from stored data. These say why one could not be filled.
+POSITIONS_UNAVAILABLE = "no_fresh_exchange_positions_snapshot"
+FUNDING_LEDGER_UNAVAILABLE = "funding_ledger_unreadable"
+FUNDING_NO_WHOLE_DAY = "window_has_no_whole_utc_day_with_funding_ledger"
+#: Key of the funding / unrealized that no strategy holds (no open round, unmapped share). Never a strategy id.
+UNATTRIBUTED = "__unattributed__"
+#: An exchange positions snapshot older than this (at compute time) is not used for unrealized P&L.
+POSITIONS_MAX_AGE_SECONDS = 600.0
 
 
 def value_status(value: Any, reason: str) -> str:
@@ -86,8 +97,99 @@ def _risk_at_entry(episode: dict[str, Any], strategy: str) -> float | None:
     return risk if risk > 0 else None
 
 
+def allocate_strategy_funding(
+    ground_truth: dict[str, Any], funding: dict[tuple[str, date], Decimal]
+) -> dict[str, dict[str, float]]:
+    """Funding income (negative = paid) per UTC day and strategy, from the stored per-symbol-day totals (#994).
+
+    Each episode, closed or open, is an exposure of the existing funding allocator (entry notional x marks held).
+    An episode's funding is split by its strategy shares (rule A); the part no strategy holds (unmapped share, an
+    episode with no known strategy, a symbol-day no episode was open on) goes to ``UNATTRIBUTED``. So for each day
+    the strategies plus ``UNATTRIBUTED`` add up to that day's account funding. Hedged same-symbol legs are only
+    approximated, as in the scorecard allocation.
+    """
+    exposures, shares = [], {}
+    for episode in ground_truth.get("episodes") or []:
+        key = int(episode["episode"])
+        opened = episode.get("open_time_ms")
+        if opened is None:
+            continue
+        closed = episode.get("close_time_ms")
+        exposures.append(
+            Exposure(
+                key=key,
+                symbol=str(episode.get("symbol")),
+                opened_at=datetime.fromtimestamp(opened / 1000.0, tz=UTC),
+                closed_at=None
+                if closed is None
+                else datetime.fromtimestamp(closed / 1000.0, tz=UTC),
+                entry_notional=Decimal(str(episode.get("entry_notional") or 0)),
+                position_side=str(episode.get("position_side") or "NET"),
+            )
+        )
+        shares[key] = _participants(episode)
+    allocation = allocate_funding(exposures, funding)
+    out: dict[str, dict[str, Decimal]] = {}
+    for (key, day), value in allocation.by_round_day.items():
+        bucket = out.setdefault(day.isoformat(), {})
+        held = Decimal("0")
+        for strategy, share in shares.get(key, {}).items():
+            part = value * Decimal(str(share))
+            held += part
+            bucket[strategy] = bucket.get(strategy, Decimal("0")) + part
+        bucket[UNATTRIBUTED] = bucket.get(UNATTRIBUTED, Decimal("0")) + (value - held)
+    for (_symbol, day), value in allocation.unallocated.items():
+        bucket = out.setdefault(day.isoformat(), {})
+        bucket[UNATTRIBUTED] = bucket.get(UNATTRIBUTED, Decimal("0")) + value
+    return {d: {k: float(v) for k, v in b.items()} for d, b in sorted(out.items())}
+
+
+def allocate_unrealized(
+    ground_truth: dict[str, Any], positions: dict[str, Any] | None, *, now_ms: float
+) -> dict[str, Any] | None:
+    """The exchange's unrealized P&L per open position, split over the strategies that opened it (#994).
+
+    ``positions`` is the latest stored exchange positions snapshot (``as_of_ms`` and rows with ``symbol``,
+    ``position_side``, ``unrealized_pnl``, which the exchange computes at its own mark price): no Binance call.
+    A position is matched to the open episode of the same symbol and side and split by the episode's strategy
+    shares (rule A); the rest, and a position no open episode explains, is ``UNATTRIBUTED``. None when there is
+    no snapshot or it is older than ``POSITIONS_MAX_AGE_SECONDS``: unknown is never zero.
+    """
+    as_of = (positions or {}).get("as_of_ms")
+    if as_of is None or now_ms - float(as_of) > POSITIONS_MAX_AGE_SECONDS * 1000.0:
+        return None
+    open_shares = {
+        (str(ep.get("symbol")), str(ep.get("position_side"))): _participants(ep)
+        for ep in ground_truth.get("episodes") or []
+        if ep.get("close_time_ms") is None
+    }
+    by_strategy: dict[str, Decimal] = {}
+    unattributed = total = Decimal("0")
+    for row in positions.get("rows") or []:
+        value = Decimal(str(row.get("unrealized_pnl") or 0))
+        total += value
+        held = Decimal("0")
+        for strategy, share in open_shares.get(
+            (str(row.get("symbol")), str(row.get("position_side"))), {}
+        ).items():
+            part = value * Decimal(str(share))
+            held += part
+            by_strategy[strategy] = by_strategy.get(strategy, Decimal("0")) + part
+        unattributed += value - held
+    return {
+        "as_of_ms": int(as_of),
+        "by_strategy": {s: float(v) for s, v in sorted(by_strategy.items())},
+        "unattributed_usd": float(unattributed),
+        "exchange_total_usd": float(total),
+    }
+
+
 def build_strategy_stats(
-    ground_truth: dict[str, Any], *, window_days: float
+    ground_truth: dict[str, Any],
+    *,
+    window_days: float,
+    funding_daily: dict[str, dict[str, float]] | None = None,
+    unrealized: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per strategy: ``performance`` and ``rounds`` in CIO's contracts, plus the P&L shares behind them."""
     from data_manager.api.routes.analysis import outcome_stats
@@ -124,7 +226,11 @@ def build_strategy_stats(
             )
 
     stats: dict[str, dict[str, Any]] = {}
-    for strategy in sorted(set(closed) | set(unknown) | set(open_rounds)):
+    funded = {s for day in (funding_daily or {}).values() for s in day} - {UNATTRIBUTED}
+    marked = set((unrealized or {}).get("by_strategy") or ())
+    for strategy in sorted(
+        set(closed) | set(unknown) | set(open_rounds) | funded | marked
+    ):
         rows = sorted(closed.get(strategy, []), key=lambda r: r[0])
         outcome = outcome_stats([won for _, won, _, _, _ in rows])
         realized = sum(
@@ -157,10 +263,14 @@ def build_strategy_stats(
                     "positive" if net > 0 else "negative" if net < 0 else "neutral"
                 ),
                 "realized_pnl": realized if rows else None,
-                "unrealized_pnl": None,
+                "unrealized_pnl": None
+                if unrealized is None
+                else unrealized["by_strategy"].get(strategy, 0.0),
                 "net_pnl": net if rows else None,
                 "commission": commission if rows else None,
-                "funding_pnl": None,
+                "funding_pnl": None
+                if funding_daily is None
+                else sum(day.get(strategy, 0.0) for day in funding_daily.values()),
                 "payoff": (
                     abs(sum(share * value for _, won, share, value, _ in rows if won))
                     / abs(
@@ -264,6 +374,54 @@ def serve_window(
     return served_from, served_to
 
 
+def window_funding(
+    snapshot: dict[str, Any], served_from: datetime, served_to: datetime
+) -> dict[str, Any]:
+    """Funding per strategy over the whole UTC days inside the window that the stored ledger has (#994).
+
+    The ledger books funding per UTC day, so a day cut by the window edge is left out; ``days`` names the days
+    counted and ``missing_days`` the whole days the ledger has not stored yet. ``ledger_funding_usd`` is the
+    account funding of the same days from the income ledger, so ``difference_usd`` is the sum check.
+    """
+    if "funding_daily" not in snapshot:
+        return {"status": FUNDING_UNAVAILABLE}  # a snapshot from before #994 step 2
+    daily = snapshot["funding_daily"]
+    if daily is None:
+        return {"status": FUNDING_LEDGER_UNAVAILABLE}
+    first = (
+        _as_utc(served_from) + timedelta(days=1) - timedelta(microseconds=1)
+    ).date()
+    last = _as_utc(served_to).date()  # exclusive: the day cut by the end is not whole
+    whole = [
+        (first + timedelta(days=i)).isoformat() for i in range((last - first).days)
+    ]
+    present = set(snapshot.get("funding_days") or ())
+    days = [d for d in whole if d in present]
+    if not days:
+        return {"status": FUNDING_NO_WHOLE_DAY, "missing_days": whole}
+    by_strategy: dict[str, float] = {}
+    for day in days:
+        for strategy, value in (daily.get(day) or {}).items():
+            by_strategy[strategy] = by_strategy.get(strategy, 0.0) + value
+    unattributed = by_strategy.pop(UNATTRIBUTED, 0.0)
+    ledger = sum(
+        (snapshot.get("income_daily") or {}).get(d, {}).get("funding_fee", 0.0)
+        for d in days
+    )
+    difference = ledger - (sum(by_strategy.values()) + unattributed)
+    return {
+        "status": AVAILABLE,
+        "days": days,
+        "missing_days": [d for d in whole if d not in present],
+        "by_strategy": by_strategy,
+        "unattributed_usd": unattributed,
+        "ledger_funding_usd": ledger,
+        "difference_usd": difference,
+        "tolerance_usd": LEDGER_TOLERANCE_USD,
+        "within_tolerance": abs(difference) <= LEDGER_TOLERANCE_USD,
+    }
+
+
 def windowed_report(
     snapshot: dict[str, Any], served_from: datetime, served_to: datetime
 ) -> dict[str, Any]:
@@ -313,8 +471,23 @@ def windowed_report(
         elif rest > 1e-9:
             add_unattributed("unmapped_share", rest * net)
 
+    funding = window_funding(snapshot, served_from, served_to)
+    unrealized = snapshot.get("unrealized")
     rows = []
-    for strategy in sorted(set(per) | set(unknown)):
+    for strategy in sorted(
+        set(per)
+        | set(unknown)
+        | set(funding.get("by_strategy") or ())
+        | set((unrealized or {}).get("by_strategy") or ())
+    ):
+        funding_value = (
+            funding["by_strategy"].get(strategy, 0.0)
+            if funding["status"] == AVAILABLE
+            else None
+        )
+        unrealized_value = (
+            None if unrealized is None else unrealized["by_strategy"].get(strategy, 0.0)
+        )
         items = sorted(per.get(strategy, []), key=lambda r: r[4])
         wins = [v for won, v, *_ in items if won]
         losses = [v for won, v, *_ in items if not won]
@@ -325,11 +498,16 @@ def windowed_report(
                 "realized_pnl_usd": sum(r for _, _, r, _, _ in items)
                 if items
                 else None,
-                "unrealized_pnl_usd": None,
-                "unrealized_pnl_usd_status": UNREALIZED_UNAVAILABLE,
+                "unrealized_pnl_usd": unrealized_value,
+                "unrealized_pnl_usd_status": value_status(
+                    unrealized_value,
+                    UNREALIZED_UNAVAILABLE
+                    if "unrealized" not in snapshot
+                    else POSITIONS_UNAVAILABLE,
+                ),
                 "fees_usd": sum(f for _, _, _, f, _ in items) if items else None,
-                "funding_usd": None,
-                "funding_usd_status": FUNDING_UNAVAILABLE,
+                "funding_usd": funding_value,
+                "funding_usd_status": value_status(funding_value, funding["status"]),
                 "net_pnl_usd": total if items else None,
                 "trade_count": len(items),
                 "win_rate": outcome_stats([w for w, *_ in items])["win_rate"],
@@ -353,6 +531,17 @@ def windowed_report(
             "count": sum(int(b["count"]) for b in unattributed.values()),
             "net_pnl_usd": unattributed_net,
             "by_reason": dict(sorted(unattributed.items())),
+        },
+        "funding": {k: v for k, v in funding.items() if k != "by_strategy"},
+        "unrealized": None
+        if unrealized is None
+        else {
+            "as_of_ms": unrealized["as_of_ms"],
+            "unattributed_usd": unrealized["unattributed_usd"],
+            "exchange_total_usd": unrealized["exchange_total_usd"],
+            "difference_usd": unrealized["exchange_total_usd"]
+            - sum(unrealized["by_strategy"].values())
+            - unrealized["unattributed_usd"],
         },
         "ledger": {
             "source": "exchange_fill_episodes",
@@ -442,9 +631,11 @@ def strategy_pnl_report(
     With a requested window and a snapshot that carries ``episodes_compact`` the rows, the ``unattributed`` row
     and the ``ledger`` check are computed for the served window (``window_served``); ``window`` stays the
     snapshot's own window. A snapshot from before #967 has no episodes: the snapshot rows are served and
-    ``window_mode`` says ``snapshot``. ``unrealized_pnl_usd`` and ``funding_usd`` stay null: the ground truth
-    holds closed episodes only (no mark price, no funding income read). Each row now says so in
-    ``unrealized_pnl_usd_status`` and ``funding_usd_status`` (``available`` or the reason, #994).
+    ``window_mode`` says ``snapshot``. ``unrealized_pnl_usd`` (open positions, the exchange's own unrealized
+    P&L split by strategy share) and ``funding_usd`` (the stored funding ledger allocated to the rounds open at
+    the funding marks) are filled by the refresh job when it could read them (#994 step 2); each row says so in
+    ``unrealized_pnl_usd_status`` and ``funding_usd_status`` (``available`` or the reason). Neither is in
+    ``net_pnl_usd``: that stays realized minus fees, so the income-ledger cross-check (#967) is unchanged.
     """
     windowed = None
     if (
@@ -500,11 +691,19 @@ def _snapshot_report(
                 "realized_pnl_usd": realized,
                 "unrealized_pnl_usd": unrealized,
                 "unrealized_pnl_usd_status": value_status(
-                    unrealized, UNREALIZED_UNAVAILABLE
+                    unrealized,
+                    UNREALIZED_UNAVAILABLE
+                    if "unrealized" not in snapshot
+                    else POSITIONS_UNAVAILABLE,
                 ),
                 "fees_usd": fees,
                 "funding_usd": funding,
-                "funding_usd_status": value_status(funding, FUNDING_UNAVAILABLE),
+                "funding_usd_status": value_status(
+                    funding,
+                    FUNDING_UNAVAILABLE
+                    if "funding_daily" not in snapshot
+                    else FUNDING_LEDGER_UNAVAILABLE,
+                ),
                 "net_pnl_usd": net,
                 "trade_count": rounds.get("closed_rounds", 0),
                 "win_rate": performance.get("win_rate"),
