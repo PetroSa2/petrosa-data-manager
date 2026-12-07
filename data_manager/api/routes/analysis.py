@@ -196,6 +196,30 @@ _EXECUTION_EVENTS_CACHE_AT = 0.0
 _EXECUTION_EVENTS_IN_FLIGHT: dict[
     tuple[int, str | None], asyncio.Task[tuple[list[dict[str, Any]], str | None]]
 ] = {}
+# The 50k-row MySQL read thread of _load_execution_events_once, one per (source, strategy). A timed-out wait cannot stop the
+# thread, so without this map each timeout started another 50k-row read while the first still held the GIL (#1006).
+_EXECUTION_EVENTS_MYSQL_READS: dict[tuple[int, str | None], asyncio.Future[Any]] = {}
+
+
+def _mysql_read_once(
+    key: tuple[int, str | None], make_read: Any
+) -> "asyncio.Future[Any]":
+    """The running MySQL read for ``key``, started with ``make_read()`` only when none is running."""
+    read = _EXECUTION_EVENTS_MYSQL_READS.get(key)
+    if read is None:
+        read = asyncio.ensure_future(make_read())
+        _EXECUTION_EVENTS_MYSQL_READS[key] = read
+
+        def _done(finished: "asyncio.Future[Any]") -> None:
+            if _EXECUTION_EVENTS_MYSQL_READS.get(key) is finished:
+                del _EXECUTION_EVENTS_MYSQL_READS[key]
+            if not finished.cancelled():
+                finished.exception()  # mark retrieved: a read nobody waits for any more must not log
+
+        read.add_done_callback(_done)
+    return read
+
+
 _EXCHANGE_HISTORY_CACHE: (
     tuple[int, tuple[int | None, int | None, int], dict[str, Any]] | None
 ) = None
@@ -796,11 +820,16 @@ async def _load_execution_events_once(
 
         try:
             rows, latest_fill_id = await asyncio.wait_for(
-                asyncio.to_thread(
-                    read_execution_events,
-                    mysql,
-                    strategy_id=cache_strategy_id,
-                    limit=_ROUND_MAX_FILLS,
+                asyncio.shield(
+                    _mysql_read_once(
+                        (id(mysql), cache_strategy_id),
+                        lambda: asyncio.to_thread(
+                            read_execution_events,
+                            mysql,
+                            strategy_id=cache_strategy_id,
+                            limit=_ROUND_MAX_FILLS,
+                        ),
+                    )
                 ),
                 min(
                     constants.ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS,
