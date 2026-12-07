@@ -21,6 +21,12 @@ GATEWAY_REQUESTS = Counter(
     ["service", "database", "collection", "op", "decision"],
 )
 
+GATEWAY_AUTH_REQUESTS = Counter(
+    "data_manager_gateway_auth_requests_total",
+    "Gateway auth checks by caller and result",
+    ["service", "result"],
+)
+
 _EXEMPT_PREFIXES = ("/health/",)
 _EXEMPT_PATHS = frozenset({"/metrics", "/docs", "/openapi.json"})
 _AUDIT_LOGGED: OrderedDict[tuple[str, str], float] = OrderedDict()
@@ -45,6 +51,16 @@ def _is_exempt(path: str) -> bool:
     return path in _EXEMPT_PATHS or any(
         path.startswith(prefix) for prefix in _EXEMPT_PREFIXES
     )
+
+
+def _metric_service(service: str, tokens: dict[str, str]) -> str:
+    """Bound the metric label to configured names, `none` or `unknown`."""
+    if service == "none":
+        return "none"
+    for name in (service, service.removeprefix("petrosa-")):
+        if name in tokens:
+            return name
+    return "unknown"
 
 
 def _audit_unverified(service: str, path: str) -> None:
@@ -78,6 +94,9 @@ async def require_service(request: Request) -> str:
         request.state.gateway_service = service
         request.state.gateway_auth_verified = True
         return service
+    GATEWAY_AUTH_REQUESTS.labels(
+        _metric_service(service, tokens), "verified" if valid else "unverified"
+    ).inc()
     if valid:
         request.state.gateway_service = service
         request.state.gateway_auth_verified = True
@@ -108,6 +127,7 @@ def auth_mode() -> str:
 
 
 __all__ = [
+    "GATEWAY_AUTH_REQUESTS",
     "GATEWAY_REQUESTS",
     "auth_mode",
     "record_gateway_request",
