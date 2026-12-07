@@ -656,9 +656,22 @@ class DataManagerApp:
                 await self._seed_pnl_calculator(self.pnl_publisher)
                 on_persisted_hook = self.pnl_publisher.on_persisted
 
+            # #994 step 3: a persisted fill refreshes that strategy's live realized P&L (debounced).
+            from data_manager.services.strategy_realized_live import (
+                RealizedLiveRefresh,
+            )
+
+            realized_live = RealizedLiveRefresh(self.db_manager)
+            pnl_hook = on_persisted_hook
+
+            async def chained_hook(event):
+                await realized_live.on_persisted(event)
+                if pnl_hook is not None:
+                    await pnl_hook(event)
+
             self.execution_events_consumer = ExecutionEventsConsumer(
                 db_manager=self.db_manager,
-                on_persisted=on_persisted_hook,
+                on_persisted=chained_hook,
             )
             if await self.execution_events_consumer.start():
                 logger.info("Execution events consumer started successfully")

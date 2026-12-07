@@ -619,6 +619,12 @@ def income_check(
     }
 
 
+def apply_live_overlay(report: dict[str, Any], snapshot: dict[str, Any]) -> None:
+    from data_manager.services.strategy_realized_live import apply_live_overlay as apply
+
+    apply(report, snapshot)
+
+
 def strategy_pnl_report(
     snapshot: dict[str, Any],
     *,
@@ -653,6 +659,7 @@ def strategy_pnl_report(
     )
     if windowed is None:
         report["window_mode"] = "snapshot"
+        apply_live_overlay(report, snapshot)
         return report
     report.update(windowed)
     report["income_ledger"] = income_check(
@@ -663,6 +670,7 @@ def strategy_pnl_report(
         "from": served_from.isoformat(),
         "to": served_to.isoformat(),
     }
+    apply_live_overlay(report, snapshot)
     return report
 
 
