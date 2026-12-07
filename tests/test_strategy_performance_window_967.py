@@ -142,6 +142,9 @@ def test_window_rows_use_quantity_share_and_shared_outcome():
     assert a["net_pnl_usd"] == pytest.approx(0.25 * 10.0 + 0.5 * -3.0)
     assert a["win_rate"] == pytest.approx(1 / 2)
     assert a["unrealized_pnl_usd"] is None
+    assert a["unrealized_pnl_usd_status"] == "no_mark_price_in_ground_truth"
+    assert a["funding_usd"] is None
+    assert a["funding_usd_status"] == "no_per_strategy_funding_in_ground_truth"
 
 
 def test_to_is_exclusive_and_clamped_to_the_snapshot():
