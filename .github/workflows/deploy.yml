@@ -16,12 +16,12 @@ jobs:
       image: ${{ steps.filter.outputs.image }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Path filter
         id: filter
-        uses: dorny/paths-filter@v4
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
           # image is true when any changed file is outside the non-image paths.
           # Keep the four negated patterns equal to NON_IMAGE_PATHS in
@@ -48,7 +48,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         fetch-depth: 0
 
@@ -82,7 +82,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         fetch-depth: 0
     - name: Determine Version
@@ -92,24 +92,24 @@ jobs:
         echo "version=${VERSION}" >> $GITHUB_OUTPUT
         echo "Using version: ${VERSION}"
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@v4
+      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
     - name: Log in to Docker Hub
-      uses: docker/login-action@v4
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
     - name: Extract Docker Metadata
       id: meta
-      uses: docker/metadata-action@v6
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
       with:
         images: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-data-manager
         tags: |
           type=raw,value=${{ steps.version.outputs.version }}
     - name: Build and Push Docker Image
       id: build
-      uses: docker/build-push-action@v5
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
       with:
         context: .
         platforms: linux/amd64
@@ -121,7 +121,6 @@ jobs:
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
-          BUILD_DATE=${{ steps.meta.outputs.date }}
 
   build-and-push-dashboard:
     name: Build & Push Dashboard
@@ -136,7 +135,7 @@ jobs:
       version: ${{ needs.create-release.outputs.version }}
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         fetch-depth: 0
     - name: Determine Version
@@ -146,23 +145,23 @@ jobs:
         echo "version=${VERSION}" >> $GITHUB_OUTPUT
         echo "Using version: ${VERSION}"
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@v4
+      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
     - name: Log in to Docker Hub
-      uses: docker/login-action@v4
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
     - name: Extract Docker Metadata
       id: meta
-      uses: docker/metadata-action@v6
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
       with:
         images: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-dashboard
         tags: |
           type=raw,value=${{ steps.version.outputs.version }}
     - name: Build and Push Dashboard Image
-      uses: docker/build-push-action@v5
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
       with:
         context: ./dashboard
         platforms: linux/amd64
@@ -174,7 +173,6 @@ jobs:
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
-          BUILD_DATE=${{ steps.meta.outputs.date }}
 
   gitops-update:
     name: GitOps Update
@@ -183,7 +181,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - name: Generate GitOps Bot Token
-        uses: tibdex/github-app-token@v2
+        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2
         id: generate-token
         with:
           app_id: ${{ secrets.GITOPS_APP_ID }}
@@ -192,7 +190,7 @@ jobs:
           installation_retrieval_payload: ${{ secrets.GITOPS_APP_INSTALLATION_ID }}
 
       - name: Checkout petrosa_k8s
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: PetroSa2/petrosa_k8s
           ref: main
@@ -201,7 +199,7 @@ jobs:
 
       - name: Mint umbrella checkout token
         id: umbrella-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.GITOPS_APP_ID }}
           private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
@@ -209,7 +207,7 @@ jobs:
           repositories: petrosa
 
       - name: Check out agent tooling from the umbrella
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: PetroSa2/petrosa
           token: ${{ steps.umbrella-token.outputs.token }}
@@ -266,7 +264,7 @@ jobs:
     if: needs.detect-changes.outputs.dashboard == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - name: Generate GitOps Bot Token
-        uses: tibdex/github-app-token@v2
+        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2
         id: generate-token
         with:
           app_id: ${{ secrets.GITOPS_APP_ID }}
@@ -275,7 +273,7 @@ jobs:
           installation_retrieval_payload: ${{ secrets.GITOPS_APP_INSTALLATION_ID }}
 
       - name: Checkout petrosa_k8s
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: PetroSa2/petrosa_k8s
           ref: main
@@ -284,7 +282,7 @@ jobs:
 
       - name: Mint umbrella checkout token
         id: umbrella-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.GITOPS_APP_ID }}
           private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
@@ -292,7 +290,7 @@ jobs:
           repositories: petrosa
 
       - name: Check out agent tooling from the umbrella
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: PetroSa2/petrosa
           token: ${{ steps.umbrella-token.outputs.token }}
