@@ -158,14 +158,86 @@ def test_strategy_performance_serves_last_snapshot_when_read_times_out(monkeypat
         strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
     )
     monkeypatch.setattr(strategy_performance, "_last_snapshot", None)
+    monkeypatch.setattr(strategy_performance, "_last_snapshot_read_at", None)
     api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
     window = (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
     try:
         first = asyncio.run(strategy_performance.get_strategy_performance(*window))
+        # Expire the short cache so the second request reads (and times out).
+        monkeypatch.setattr(strategy_performance, "_last_snapshot_read_at", 0.0)
         second = asyncio.run(strategy_performance.get_strategy_performance(*window))
     finally:
         api_module.db_manager = None
     assert second["source"] == first["source"] == "data-manager-exchange-ground-truth"
+    assert first["snapshot_read"] == "ok"
+    assert first["snapshot_read_failed"] is False
+    assert second["snapshot_read"] == "last_good_after_read_failure"
+    assert second["snapshot_read_failed"] is True
+
+
+def test_strategy_performance_second_request_uses_cache_not_mongo(monkeypatch):
+    snapshot = {
+        "computed_at": datetime.now(UTC),
+        "strategies": {},
+        "reconciliation": {"gap": 0.0},
+    }
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    monkeypatch.setattr(strategy_performance, "_last_snapshot", None)
+    monkeypatch.setattr(strategy_performance, "_last_snapshot_read_at", None)
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    window = (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
+    try:
+        asyncio.run(strategy_performance.get_strategy_performance(*window))
+        second = asyncio.run(strategy_performance.get_strategy_performance(*window))
+    finally:
+        api_module.db_manager = None
+    assert store.latest.await_count == 1
+    assert second["snapshot_read"] == "cached"
+    assert second["snapshot_read_failed"] is False
+
+
+def test_strategy_performance_read_budget_covers_a_slow_snapshot(monkeypatch):
+    snapshot = {
+        "computed_at": datetime.now(UTC),
+        "strategies": {},
+        "reconciliation": {"gap": 0.0},
+    }
+
+    async def slow_latest():
+        await asyncio.sleep(0.3)
+        return snapshot
+
+    monkeypatch.setattr(
+        strategy_stats_source, "get_source", AsyncMock(return_value="ground_truth")
+    )
+    store = MagicMock()
+    store.latest = slow_latest
+    monkeypatch.setattr(
+        strategy_performance, "StrategyStatsSnapshotStore", lambda _: store
+    )
+    monkeypatch.setattr(strategy_performance, "_SNAPSHOT_READ_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(strategy_performance, "_last_snapshot", None)
+    monkeypatch.setattr(strategy_performance, "_last_snapshot_read_at", None)
+    api_module.db_manager = MagicMock(mongodb_adapter=MagicMock())
+    window = (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
+    try:
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(strategy_performance.get_strategy_performance(*window))
+    finally:
+        api_module.db_manager = None
+    assert exc.value.status_code == 503
+    assert strategy_performance._SNAPSHOT_READ_TIMEOUT_SECONDS == 0.05
+
+
+def test_strategy_performance_default_read_budget_is_three_seconds():
+    assert strategy_performance._SNAPSHOT_READ_TIMEOUT_SECONDS == 3.0
 
 
 def test_strategy_performance_stale_last_snapshot_returns_503(monkeypatch):
