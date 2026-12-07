@@ -160,6 +160,35 @@ def test_strategy_pnl_report_uses_snapshot_contract_and_preserves_reconciliation
     assert report["reconciliation"] == {"gap": 0.01}
     assert report["unmatched"] == {"not_attributed": 2}
     assert report["strategies"][0]["funding_usd"] is None
+    # a present value is "available", a null one says why (#994)
+    assert report["strategies"][0]["unrealized_pnl_usd_status"] == "available"
+    assert (
+        report["strategies"][0]["funding_usd_status"]
+        == "no_per_strategy_funding_in_ground_truth"
+    )
+
+
+def test_snapshot_row_without_unrealized_or_funding_names_the_reason():
+    snapshot = {
+        "strategies": {
+            "s": {
+                "performance": {"realized_pnl": 3.0, "unrealized_pnl": None},
+                "rounds": {"closed_rounds": 1},
+            }
+        }
+    }
+    row = strategy_pnl_report(snapshot)["strategies"][0]
+    assert row["unrealized_pnl_usd"] is None
+    assert row["unrealized_pnl_usd_status"] == "no_mark_price_in_ground_truth"
+    assert row["funding_usd"] is None
+    assert row["funding_usd_status"] == "no_per_strategy_funding_in_ground_truth"
+
+
+def test_a_zero_value_is_available_not_missing():
+    from data_manager.services.strategy_stats_exchange import value_status
+
+    assert value_status(0.0, "x") == "available"
+    assert value_status(None, "x") == "x"
 
 
 def test_strategy_pnl_report_marks_partial_snapshot_incomplete():

@@ -31,6 +31,17 @@ RULE = "A: quantity-share P&L, shared outcome counts for every participant"
 STATS_SOURCE = "exchange_ground_truth"
 _EXCLUDED = ("open_at_window_end", "started_before_window")
 
+#: Why a per-strategy value is null on the strategy P&L route (petrosa-data-manager#994). The ground truth holds
+#: closed exchange episodes only: it has no mark price for open lots and no per-strategy funding income.
+UNREALIZED_UNAVAILABLE = "no_mark_price_in_ground_truth"
+FUNDING_UNAVAILABLE = "no_per_strategy_funding_in_ground_truth"
+AVAILABLE = "available"
+
+
+def value_status(value: Any, reason: str) -> str:
+    """``available`` when the value is present, else the reason it is not: null never has to be guessed at."""
+    return AVAILABLE if value is not None else reason
+
 
 def _iso(ms: int | float | None) -> str | None:
     if ms is None:
@@ -315,8 +326,10 @@ def windowed_report(
                 if items
                 else None,
                 "unrealized_pnl_usd": None,
+                "unrealized_pnl_usd_status": UNREALIZED_UNAVAILABLE,
                 "fees_usd": sum(f for _, _, _, f, _ in items) if items else None,
                 "funding_usd": None,
+                "funding_usd_status": FUNDING_UNAVAILABLE,
                 "net_pnl_usd": total if items else None,
                 "trade_count": len(items),
                 "win_rate": outcome_stats([w for w, *_ in items])["win_rate"],
@@ -430,7 +443,8 @@ def strategy_pnl_report(
     and the ``ledger`` check are computed for the served window (``window_served``); ``window`` stays the
     snapshot's own window. A snapshot from before #967 has no episodes: the snapshot rows are served and
     ``window_mode`` says ``snapshot``. ``unrealized_pnl_usd`` and ``funding_usd`` stay null: the ground truth
-    holds closed episodes only (no mark price, no funding income read).
+    holds closed episodes only (no mark price, no funding income read). Each row now says so in
+    ``unrealized_pnl_usd_status`` and ``funding_usd_status`` (``available`` or the reason, #994).
     """
     windowed = None
     if (
@@ -478,13 +492,19 @@ def _snapshot_report(
         realized = performance.get("realized_pnl")
         fees = performance.get("commission")
         net = performance.get("net_pnl")
+        unrealized = performance.get("unrealized_pnl")
+        funding = performance.get("funding_pnl")
         rows.append(
             {
                 "strategy_id": strategy,
                 "realized_pnl_usd": realized,
-                "unrealized_pnl_usd": performance.get("unrealized_pnl"),
+                "unrealized_pnl_usd": unrealized,
+                "unrealized_pnl_usd_status": value_status(
+                    unrealized, UNREALIZED_UNAVAILABLE
+                ),
                 "fees_usd": fees,
-                "funding_usd": performance.get("funding_pnl"),
+                "funding_usd": funding,
+                "funding_usd_status": value_status(funding, FUNDING_UNAVAILABLE),
                 "net_pnl_usd": net,
                 "trade_count": rounds.get("closed_rounds", 0),
                 "win_rate": performance.get("win_rate"),
