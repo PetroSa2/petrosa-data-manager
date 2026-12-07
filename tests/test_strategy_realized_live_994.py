@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -142,3 +142,73 @@ async def test_overlay_skips_a_window_that_ends_before_the_snapshot():
     }
     apply_live_overlay(report, snapshot)
     assert "realized_pnl_live_usd" not in report["strategies"][0]
+
+
+async def test_flush_runs_the_real_pipeline_over_fake_rows():
+    """The $match time bound, event filter and strategy filter, and the $group sums, run over real documents."""
+    from mongomock_motor import AsyncMongoMockClient
+
+    db = AsyncMongoMockClient()["t"]
+    await db[COLLECTION].insert_one(
+        {"_id": "snap", "computed_at": END, "window": {"end": END}}
+    )
+    before, after = END - timedelta(minutes=1), END + timedelta(minutes=1)
+
+    def ev(ts, strategy="alpha", etype="filled", closed_by=None, **extra):
+        return {
+            "event_type": etype,
+            "timestamp": ts,
+            "strategy_id": strategy,
+            "payload": {"closed_by_strategy_id": closed_by},
+            **extra,
+        }
+
+    await db["execution_events"].insert_many(
+        [
+            ev(after, pnl=3.0),  # counted
+            ev(after, etype="partial_fill", pnl=2.0),  # counted
+            ev(after),  # counted, no pnl
+            ev(before, pnl=100.0),  # before the window end: excluded
+            ev(after, etype="placed", pnl=100.0),  # not a fill: excluded
+            ev(after, strategy="beta", pnl=100.0),  # other strategy: excluded
+            ev(after, strategy="beta", closed_by="alpha", pnl=10.0),  # counted
+            ev(after, closed_by="beta", pnl=100.0),  # closed by another: excluded
+        ]
+    )
+    real_events = db["execution_events"]
+
+    class Events:
+        """mongomock runs the real $match; it lacks $type, so the $group is checked by document and summed here."""
+
+        def aggregate(self, pipeline):
+            assert pipeline[1]["$group"]["with_pnl"] == {
+                "$sum": {"$cond": [{"$ne": [{"$type": "$pnl"}, "missing"]}, 1, 0]}
+            }
+            assert pipeline[1]["$group"]["delta"] == {"$sum": {"$ifNull": ["$pnl", 0]}}
+
+            async def to_list(_n):
+                docs = await real_events.find(pipeline[0]["$match"]).to_list(None)
+                if not docs:
+                    return []
+                return [
+                    {
+                        "delta": sum(d.get("pnl", 0) for d in docs),
+                        "events": len(docs),
+                        "with_pnl": sum(1 for d in docs if "pnl" in d),
+                    }
+                ]
+
+            return SimpleNamespace(to_list=to_list)
+
+    class Db:
+        def __getitem__(self, name):
+            return Events() if name == "execution_events" else db[name]
+
+    refresh = RealizedLiveRefresh(
+        SimpleNamespace(mongodb_adapter=SimpleNamespace(db=Db()))
+    )
+    assert await refresh.flush("alpha") is True
+    stored = (await db[COLLECTION].find_one({"_id": "snap"}))["realized_live"]["alpha"]
+    assert stored["delta_usd"] == 15.0
+    assert stored["events"] == 4
+    assert stored["events_without_pnl"] == 1
