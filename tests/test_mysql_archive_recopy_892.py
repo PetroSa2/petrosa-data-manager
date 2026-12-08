@@ -27,6 +27,7 @@ class FakeMysql:
         self.failed_rows = 0
         self.reject: set[str] = set()
         self.fail_quietly: set[str] = set()
+        self.transient: set[str] = set()
         self.calls = 0
 
     @staticmethod
@@ -37,6 +38,8 @@ class FakeMysql:
         self.calls += 1
         if self.down:
             raise ConnectionError("mysql is down")
+        if len(models) == 1 and self._key(models[0]) in self.transient:
+            raise ConnectionError("mysql blipped on this row")
         if any(self._key(m) in self.reject for m in models):
             raise DatabaseError("Error in MySQL write: Data too long") from DataError(
                 "INSERT", {}, Exception("1406 Data too long for column 'id'")
@@ -236,6 +239,30 @@ async def test_rejected_row_is_isolated_and_skipped_others_copy():
     assert "mysql_copied_at" not in bad  # kept in Mongo, so it never expires
     assert await job.run_once(now=NOW) == 0
     assert coll.queries[-1]["_id"] == {"$nin": [bad["_id"]]}
+
+
+@pytest.mark.asyncio
+async def test_transient_row_error_after_permanent_batch_error_is_retried_not_skipped():
+    good1, bad = _pnl_doc("good1", 5000), _pnl_doc("bad", 4000)
+    flaky, good2 = _pnl_doc("flaky", 3000), _pnl_doc("good2", 2000)
+    mysql = FakeMysql()
+    mysql.reject = {
+        "bad:closed"
+    }  # batch fails permanently, so rows are retried one by one
+    mysql.transient = {"flaky:closed"}  # then this row's own write fails transiently
+    job, _ = _job("pnl_events", [good1, bad, flaky, good2], mysql)
+
+    with pytest.raises(ConnectionError):
+        await job.run_once(now=NOW)
+    assert "mysql_copied_at" in good1
+    assert "mysql_copied_at" not in flaky
+    assert job._skip == {bad["_id"]}  # the transient row is not skipped
+
+    mysql.transient = set()  # next run: the flaky row and the rest land
+    assert await job.run_once(now=NOW) == 2
+    assert "mysql_copied_at" in flaky and "mysql_copied_at" in good2
+    assert "mysql_copied_at" not in bad
+    assert job._skip == {bad["_id"]}
 
 
 @pytest.mark.asyncio
