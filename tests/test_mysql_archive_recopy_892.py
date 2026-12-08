@@ -58,7 +58,11 @@ class _Cursor:
         self.found = found
 
     def sort(self, field, direction=1):
-        self.found.sort(key=lambda d: d[field], reverse=direction < 0)
+        # BSON order: strings sort before dates.
+        self.found.sort(
+            key=lambda d: (not isinstance(d[field], str), str(d[field])),
+            reverse=direction < 0,
+        )
         return self
 
     def limit(self, n):
@@ -77,12 +81,21 @@ class FakeCollection:
     def find(self, query, **kwargs):
         self.queries.append(query)
         skipped = set(query.get("_id", {}).get("$nin", []))
+
+        def old(ts):
+            for branch in query["$or"]:
+                cond = branch["timestamp"]
+                is_str = cond.get("$type") == "string"
+                if isinstance(ts, str) == is_str and ts < cond["$lt"]:
+                    return True
+            return False
+
         return _Cursor(
             [
                 d
                 for d in self.documents
                 if "mysql_copied_at" not in d
-                and d["timestamp"] < query["timestamp"]["$lt"]
+                and old(d["timestamp"])
                 and d["_id"] not in skipped
             ]
         )
@@ -225,6 +238,24 @@ async def test_old_documents_without_the_stamp_are_copied_not_kept_forever():
     assert set(mysql.rows) == {
         f"S{i}:{d['timestamp'].isoformat()}" for i, d in enumerate(docs)
     }
+
+
+@pytest.mark.asyncio
+async def test_string_timestamps_older_than_cutoff_are_copied_with_a_real_datetime():
+    old = _funding_doc("OLD", 0, timestamp="2026-01-01T08:00:00+00:00")
+    naive = _funding_doc("NAIVE", 0, timestamp="2026-01-01T16:00:00")
+    new = _funding_doc("NEW", 0, timestamp=(NOW - timedelta(seconds=10)).isoformat())
+    date = _funding_doc("DATE", 40 * 86400)
+    mysql = FakeMysql()
+    job, _ = _job("funding_rates", [old, naive, new, date], mysql)
+
+    assert await job.run_once(now=NOW) == 3
+    assert "mysql_copied_at" in old and "mysql_copied_at" in naive
+    assert "mysql_copied_at" in date and "mysql_copied_at" not in new
+    assert isinstance(old["timestamp"], str)  # Mongo document is not rewritten
+    row = mysql.rows["OLD:2026-01-01T08:00:00+00:00"]
+    assert row.timestamp == datetime(2026, 1, 1, 8, tzinfo=UTC)
+    assert mysql.rows["NAIVE:2026-01-01T16:00:00+00:00"].timestamp.tzinfo is UTC
 
 
 @pytest.mark.asyncio

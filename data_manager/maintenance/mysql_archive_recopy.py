@@ -65,6 +65,17 @@ def _funding_row(document: dict[str, Any]) -> FundingRateMySQLRow:
     )
 
 
+def _parse_timestamp(document: dict[str, Any]) -> dict[str, Any]:
+    """Return the document with a string ``timestamp`` parsed to an aware UTC datetime (Mongo is not touched)."""
+    value = document.get("timestamp")
+    if not isinstance(value, str):
+        return document
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return {**document, "timestamp": parsed}
+
+
 #: collection -> converter from a Mongo document to the model MySQLAdapter.write takes.
 CONVERTERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "pnl_events": _pnl_model,
@@ -155,9 +166,17 @@ class MysqlArchiveRecopy:
         ):
             return 0
         cutoff = (now or datetime.now(UTC)) - timedelta(seconds=RECOPY_GRACE_SECONDS)
+        # Some documents store ``timestamp`` as an ISO string; a date ``$lt`` never matches them (BSON type
+        # bracketing), so a second branch compares strings. Both branches use the (mysql_copied_at, timestamp)
+        # index; strings sort before dates, so the oldest-first sort pages through them first.
+        # shortcut: the string branch is a lexicographic compare, exact for ISO strings, upgrade to $toDate if
+        # other formats appear.
         query: dict[str, Any] = {
             "mysql_copied_at": {"$exists": False},
-            "timestamp": {"$lt": cutoff},
+            "$or": [
+                {"timestamp": {"$lt": cutoff}},
+                {"timestamp": {"$type": "string", "$lt": cutoff.isoformat()}},
+            ],
         }
         if self._skip:
             query["_id"] = {"$nin": list(self._skip)}
@@ -173,7 +192,7 @@ class MysqlArchiveRecopy:
         items: list[tuple[Any, Any]] = []
         for document in documents:
             try:
-                items.append((document["_id"], convert(document)))
+                items.append((document["_id"], convert(_parse_timestamp(document))))
             except Exception as exc:
                 self._reject(document["_id"], "invalid_document", exc)
         return await self._copy(items) if items else 0
