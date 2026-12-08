@@ -26,6 +26,8 @@ class FakeMysql:
         self.down = False
         self.failed_rows = 0
         self.reject: set[str] = set()
+        self.fail_quietly: set[str] = set()
+        self.transient: set[str] = set()
         self.calls = 0
 
     @staticmethod
@@ -36,12 +38,16 @@ class FakeMysql:
         self.calls += 1
         if self.down:
             raise ConnectionError("mysql is down")
+        if len(models) == 1 and self._key(models[0]) in self.transient:
+            raise ConnectionError("mysql blipped on this row")
         if any(self._key(m) in self.reject for m in models):
             raise DatabaseError("Error in MySQL write: Data too long") from DataError(
                 "INSERT", {}, Exception("1406 Data too long for column 'id'")
             )
-        if self.failed_rows:
-            return SimpleNamespace(inserted=0, duplicates=0, failed=self.failed_rows)
+        if self.failed_rows or any(self._key(m) in self.fail_quietly for m in models):
+            return SimpleNamespace(
+                inserted=0, duplicates=0, failed=self.failed_rows or len(models)
+            )
         for model in models:
             self.rows[self._key(model)] = model
         return SimpleNamespace(inserted=len(models), duplicates=0, failed=0)
@@ -163,12 +169,12 @@ async def test_failed_copy_is_retried_until_it_lands_and_doc_never_expires_befor
 
     mysql.down = False
     mysql.failed_rows = 1  # MySQL answers but reports a failed row
-    with pytest.raises(RuntimeError):
-        await job.run_once(now=NOW)
+    assert await job.run_once(now=NOW) == 0  # rejected row is skipped, not stamped
     assert "mysql_copied_at" not in old
+    assert not _expires(old, policy)
 
-    mysql.down = False
     mysql.failed_rows = 0
+    job._skip.clear()  # a restart retries the skipped row
     assert await job.run_once(now=NOW) == 1
     assert len(mysql.rows) == 1
     assert "mysql_copied_at" in old
@@ -178,7 +184,7 @@ async def test_failed_copy_is_retried_until_it_lands_and_doc_never_expires_befor
     )  # inside the grace period: left to the live write
 
     assert await job.run_once(now=NOW) == 0  # stamped documents are not read again
-    assert mysql.calls == 3
+    assert mysql.calls == 4  # down, batch, row (rejected), landed
 
 
 @pytest.mark.asyncio
@@ -188,9 +194,24 @@ async def test_failed_rows_reported_by_mysql_are_not_stamped():
     mysql.failed_rows = 1
     job, _ = _job("pnl_events", [old], mysql)
 
-    with pytest.raises(RuntimeError):
-        await job.run_once(now=NOW)
+    assert await job.run_once(now=NOW) == 0
     assert "mysql_copied_at" not in old
+    assert old["_id"] in job._skip
+
+
+@pytest.mark.asyncio
+async def test_funding_batch_with_quietly_failed_row_stamps_the_good_ones():
+    docs = [_funding_doc(s, 3600) for s in ("A", "BAD", "C")]
+    bad_key = f"BAD:{docs[1]['timestamp'].isoformat()}"
+    mysql = FakeMysql()
+    mysql.fail_quietly = {bad_key}  # write returns failed=len(rows), no exception
+    job, _ = _job("funding_rates", docs, mysql)
+
+    assert await job.run_once(now=NOW) == 2
+    assert "mysql_copied_at" in docs[0] and "mysql_copied_at" in docs[2]
+    assert "mysql_copied_at" not in docs[1]
+    assert docs[1]["_id"] in job._skip
+    assert await job.run_once(now=NOW) == 0
 
 
 @pytest.mark.asyncio
@@ -218,6 +239,30 @@ async def test_rejected_row_is_isolated_and_skipped_others_copy():
     assert "mysql_copied_at" not in bad  # kept in Mongo, so it never expires
     assert await job.run_once(now=NOW) == 0
     assert coll.queries[-1]["_id"] == {"$nin": [bad["_id"]]}
+
+
+@pytest.mark.asyncio
+async def test_transient_row_error_after_permanent_batch_error_is_retried_not_skipped():
+    good1, bad = _pnl_doc("good1", 5000), _pnl_doc("bad", 4000)
+    flaky, good2 = _pnl_doc("flaky", 3000), _pnl_doc("good2", 2000)
+    mysql = FakeMysql()
+    mysql.reject = {
+        "bad:closed"
+    }  # batch fails permanently, so rows are retried one by one
+    mysql.transient = {"flaky:closed"}  # then this row's own write fails transiently
+    job, _ = _job("pnl_events", [good1, bad, flaky, good2], mysql)
+
+    with pytest.raises(ConnectionError):
+        await job.run_once(now=NOW)
+    assert "mysql_copied_at" in good1
+    assert "mysql_copied_at" not in flaky
+    assert job._skip == {bad["_id"]}  # the transient row is not skipped
+
+    mysql.transient = set()  # next run: the flaky row and the rest land
+    assert await job.run_once(now=NOW) == 2
+    assert "mysql_copied_at" in flaky and "mysql_copied_at" in good2
+    assert "mysql_copied_at" not in bad
+    assert job._skip == {bad["_id"]}
 
 
 @pytest.mark.asyncio
