@@ -20,7 +20,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from data_manager.api.middleware import metrics
-from data_manager.consumer.execution_events_consumer import is_permanent_row_error
+from data_manager.consumer.execution_events_consumer import (
+    MySqlRejectedRows,
+    is_permanent_row_error,
+)
 from data_manager.db.repositories.funding_repository import FundingRateMySQLRow
 from data_manager.models.market_data import FundingRate
 from data_manager.models.pnl_event import PnlEvent
@@ -101,7 +104,7 @@ class MysqlArchiveRecopy:
             models, self.collection, data_errors_spare_breaker=True
         )
         if getattr(result, "failed", 0):
-            raise RuntimeError(f"MySQL write failed for {result.failed} rows")
+            raise MySqlRejectedRows(f"MySQL write failed for {result.failed} rows")
 
     async def _stamp(self, ids: list[Any]) -> None:
         await self.db_manager.mongodb_adapter.db[self.collection].update_many(

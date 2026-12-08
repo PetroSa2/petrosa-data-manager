@@ -26,6 +26,7 @@ class FakeMysql:
         self.down = False
         self.failed_rows = 0
         self.reject: set[str] = set()
+        self.fail_quietly: set[str] = set()
         self.calls = 0
 
     @staticmethod
@@ -40,8 +41,10 @@ class FakeMysql:
             raise DatabaseError("Error in MySQL write: Data too long") from DataError(
                 "INSERT", {}, Exception("1406 Data too long for column 'id'")
             )
-        if self.failed_rows:
-            return SimpleNamespace(inserted=0, duplicates=0, failed=self.failed_rows)
+        if self.failed_rows or any(self._key(m) in self.fail_quietly for m in models):
+            return SimpleNamespace(
+                inserted=0, duplicates=0, failed=self.failed_rows or len(models)
+            )
         for model in models:
             self.rows[self._key(model)] = model
         return SimpleNamespace(inserted=len(models), duplicates=0, failed=0)
@@ -163,12 +166,12 @@ async def test_failed_copy_is_retried_until_it_lands_and_doc_never_expires_befor
 
     mysql.down = False
     mysql.failed_rows = 1  # MySQL answers but reports a failed row
-    with pytest.raises(RuntimeError):
-        await job.run_once(now=NOW)
+    assert await job.run_once(now=NOW) == 0  # rejected row is skipped, not stamped
     assert "mysql_copied_at" not in old
+    assert not _expires(old, policy)
 
-    mysql.down = False
     mysql.failed_rows = 0
+    job._skip.clear()  # a restart retries the skipped row
     assert await job.run_once(now=NOW) == 1
     assert len(mysql.rows) == 1
     assert "mysql_copied_at" in old
@@ -178,7 +181,7 @@ async def test_failed_copy_is_retried_until_it_lands_and_doc_never_expires_befor
     )  # inside the grace period: left to the live write
 
     assert await job.run_once(now=NOW) == 0  # stamped documents are not read again
-    assert mysql.calls == 3
+    assert mysql.calls == 4  # down, batch, row (rejected), landed
 
 
 @pytest.mark.asyncio
@@ -188,9 +191,24 @@ async def test_failed_rows_reported_by_mysql_are_not_stamped():
     mysql.failed_rows = 1
     job, _ = _job("pnl_events", [old], mysql)
 
-    with pytest.raises(RuntimeError):
-        await job.run_once(now=NOW)
+    assert await job.run_once(now=NOW) == 0
     assert "mysql_copied_at" not in old
+    assert old["_id"] in job._skip
+
+
+@pytest.mark.asyncio
+async def test_funding_batch_with_quietly_failed_row_stamps_the_good_ones():
+    docs = [_funding_doc(s, 3600) for s in ("A", "BAD", "C")]
+    bad_key = f"BAD:{docs[1]['timestamp'].isoformat()}"
+    mysql = FakeMysql()
+    mysql.fail_quietly = {bad_key}  # write returns failed=len(rows), no exception
+    job, _ = _job("funding_rates", docs, mysql)
+
+    assert await job.run_once(now=NOW) == 2
+    assert "mysql_copied_at" in docs[0] and "mysql_copied_at" in docs[2]
+    assert "mysql_copied_at" not in docs[1]
+    assert docs[1]["_id"] in job._skip
+    assert await job.run_once(now=NOW) == 0
 
 
 @pytest.mark.asyncio
