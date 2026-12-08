@@ -25,6 +25,7 @@ from data_manager.consumer.execution_events_consumer import (
     is_permanent_row_error,
 )
 from data_manager.db.repositories.funding_repository import FundingRateMySQLRow
+from data_manager.maintenance.copy_historic_trading_history import _timestamp
 from data_manager.models.market_data import FundingRate
 from data_manager.models.pnl_event import PnlEvent
 
@@ -70,10 +71,8 @@ def _parse_timestamp(document: dict[str, Any]) -> dict[str, Any]:
     value = document.get("timestamp")
     if not isinstance(value, str):
         return document
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return {**document, "timestamp": parsed}
+    # Stored strings end in '+00:00Z', which datetime.fromisoformat rejects; _timestamp handles it.
+    return {**document, "timestamp": _timestamp(value)}
 
 
 #: collection -> converter from a Mongo document to the model MySQLAdapter.write takes.
