@@ -39,6 +39,7 @@ dependencies = [
     "pydantic>=2.5.0",
     "pydantic-settings>=2.1.0",
     "pymongo>=4.6.0",
+    "psycopg[binary]>=3.2",
     "pymysql>=1.1.0",
     "python-json-logger>=2.0.7",
     "scikit-learn>=1.4.0",
