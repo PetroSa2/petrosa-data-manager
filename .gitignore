@@ -70,3 +70,4 @@ k8s/kubeconfig.yaml
 Thumbs.db
 
 .serena/
+coverage.json
