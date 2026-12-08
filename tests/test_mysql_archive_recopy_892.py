@@ -259,6 +259,48 @@ async def test_string_timestamps_older_than_cutoff_are_copied_with_a_real_dateti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        # The live funding_rates format: an offset followed by a trailing 'Z'.
+        (
+            "2026-01-01T00:05:11.002000+00:00Z",
+            datetime(2026, 1, 1, 0, 5, 11, 2000, tzinfo=UTC),
+        ),
+        ("2026-01-01T08:00:00+00:00Z", datetime(2026, 1, 1, 8, tzinfo=UTC)),
+        ("2026-01-01T08:00:00Z", datetime(2026, 1, 1, 8, tzinfo=UTC)),
+        ("2026-01-01T08:00:00.500Z", datetime(2026, 1, 1, 8, 0, 0, 500000, tzinfo=UTC)),
+        ("2026-01-01T08:00:00+00:00", datetime(2026, 1, 1, 8, tzinfo=UTC)),
+        ("2026-01-01T10:00:00+02:00", datetime(2026, 1, 1, 8, tzinfo=UTC)),
+        ("2026-01-01T08:00:00", datetime(2026, 1, 1, 8, tzinfo=UTC)),
+    ],
+)
+async def test_stored_string_formats_parse_to_utc_and_copy(stored, expected):
+    doc = _funding_doc("S", 0, timestamp=stored)
+    mysql = FakeMysql()
+    job, _ = _job("funding_rates", [doc], mysql)
+
+    assert await job.run_once(now=NOW) == 1
+    assert "mysql_copied_at" in doc and doc["timestamp"] == stored
+    (row,) = mysql.rows.values()
+    assert row.timestamp == expected and row.timestamp.utcoffset() == timedelta(0)
+    assert row.id == f"S:{expected.isoformat()}"
+
+
+@pytest.mark.asyncio
+async def test_malformed_string_timestamp_is_skipped_and_the_batch_goes_on():
+    bad = _funding_doc("BAD", 0, timestamp="2026-01-01Tnot-a-time")
+    good = _funding_doc("GOOD", 0, timestamp="2026-01-01T08:00:00+00:00Z")
+    mysql = FakeMysql()
+    job, coll = _job("funding_rates", [bad, good], mysql)
+
+    assert await job.run_once(now=NOW) == 1
+    assert "mysql_copied_at" in good and "mysql_copied_at" not in bad
+    assert await job.run_once(now=NOW) == 0
+    assert coll.queries[-1]["_id"] == {"$nin": ["oid-BAD"]}
+
+
+@pytest.mark.asyncio
 async def test_rejected_row_is_isolated_and_skipped_others_copy():
     bad, good = _pnl_doc("bad", 3600), _pnl_doc("good", 3600)
     mysql = FakeMysql()
