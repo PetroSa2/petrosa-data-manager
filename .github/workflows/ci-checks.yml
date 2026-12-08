@@ -16,7 +16,7 @@ concurrency:
 jobs:
   pipeline:
     name: CI Pipeline
-    uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@7a2c990db8bf18394ca8f104694092c16f86349a  # yamllint disable-line rule:line-length
+    uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@9ceb293b5c72b83ac43193a247c547aab535faa3  # yamllint disable-line rule:line-length
     with:
       service-name: 'data-manager'
       image-name: 'yurisa2/petrosa-data-manager'
