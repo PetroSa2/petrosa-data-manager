@@ -210,3 +210,9 @@ class ExecutionEvent(BaseModel):
             subject=subject,
             payload=payload,
         )
+
+
+class KeyedExecutionEvent(ExecutionEvent):
+    """An event carrying its Mongo `_id`, so the MySQL `event_key` equals it (#914, #1034)."""
+
+    event_key: str

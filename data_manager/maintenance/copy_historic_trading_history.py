@@ -19,7 +19,7 @@ import constants
 from data_manager.db.mongodb_adapter import MongoDBAdapter
 from data_manager.db.mysql_adapter import MySQLAdapter
 from data_manager.db.write_result import WriteResult
-from data_manager.models.execution_event import ExecutionEvent
+from data_manager.models.execution_event import ExecutionEvent, KeyedExecutionEvent
 from data_manager.models.market_data import TradeFill
 
 COLLECTIONS = ("execution_events", "trades")
@@ -158,9 +158,11 @@ def _model(collection: str, document: dict[str, Any]) -> Any:
             value["order_id"] = str(order_id)
         value["trade_time"] = _timestamp(value["trade_time"])
         value["extracted_at"] = _timestamp(value["extracted_at"])
-    return MODEL_TYPES[
-        "execution_events" if collection == "execution_events" else "trades"
-    ](**value)
+    if collection == "execution_events":
+        # The MySQL event_key is the Mongo _id, as in the live copy: the fallback order_id:event_type would
+        # fold several fills of one order (and equal order ids on two symbols) into one row (#1034).
+        return KeyedExecutionEvent(**value, event_key=str(document["_id"]))
+    return MODEL_TYPES["trades"](**value)
 
 
 async def copy_collection(

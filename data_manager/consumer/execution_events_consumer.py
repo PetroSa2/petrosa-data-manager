@@ -35,9 +35,14 @@ from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
 from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.db.base_adapter import TemporalValueError
-from data_manager.models.execution_event import ExecutionEvent
+from data_manager.models.execution_event import ExecutionEvent, KeyedExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
+)
+from data_manager.services.fill_dedupe import (
+    execution_event_id,
+    legacy_fill_id,
+    same_legacy_fill,
 )
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
@@ -232,6 +237,10 @@ def _emit_fill_business_metrics(event: "ExecutionEvent") -> None:
             execution_fill_wins_total.add(1, attrs)
         elif pnl_value < 0:
             execution_fill_losses_total.add(1, attrs)
+
+
+#: Pauses before each retry of the legacy-id lookup (#1034): about 0.75 s in all, then give up.
+LEGACY_LOOKUP_RETRY_DELAYS = (0.05, 0.2, 0.5)
 
 
 class ExecutionEventsConsumer:
@@ -497,6 +506,8 @@ class ExecutionEventsConsumer:
                 # optional `on_persisted` hook (the production wiring
                 # publishes pnl.events on fills). Hook errors must NOT
                 # poison the consumer's main path.
+                # Every pod sees every event and keeps its own live state, so the hook runs on a fresh insert
+                # and on a duplicate key alike; the P&L hook drops an event id it already booked (#1034).
                 if self._on_persisted is not None:
                     try:
                         await self._on_persisted(event)
@@ -540,24 +551,35 @@ class ExecutionEventsConsumer:
                         doc = event.model_dump(exclude_none=True)
                 except Exception:
                     logger.warning("Could not stamp regime on fill", exc_info=True)
-            event_key = event.order_id or event.payload.get("idempotency_key")
-            if not event_key:
-                event_key = ":".join(
-                    (
-                        event.strategy_id,
-                        event.event_type,
-                        event.timestamp.isoformat(),
-                        event.reason or "",
-                    )
-                )
-            doc["_id"] = f"{event_key}:{event.event_type}"
+            doc["_id"] = execution_event_id(event)
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError
             except ImportError:  # pragma: no cover - pymongo ships with motor
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
+            # An order-level fill and the per-trade fills of the same order are all stored (and copied to
+            # MySQL); readers book the order once through fill_dedupe, so no check-then-write race (#1034).
+            collection = adapter.db[EXECUTION_EVENTS_COLLECTION]
+            legacy = await self._stored_under_legacy_id(collection, doc)
+            if legacy is None:
+                # The lookup kept failing. The insert-failure path only logs and drops (core NATS, no
+                # redelivery), so store the fill under its trade key with a flag instead of losing it: the
+                # read path keeps one row per (order, trade) and the publisher seeds legacy trade ids (#1034).
+                execution_messages_failed.add(
+                    1, {**_METRIC_ATTRS, "error_type": "legacy_lookup"}
+                )
+                logger.warning(
+                    "execution_event_legacy_lookup_failed",
+                    extra={"order_id": event.order_id, "event_type": event.event_type},
+                )
+                event.payload["legacy_check_failed"] = True
+                doc.setdefault("payload", {})["legacy_check_failed"] = True
+            if legacy:
+                # A fill stored before #1034 and delivered again after the rollout: already stored (and copied).
+                self._last_persist_was_insert = False
+                return True
             try:
-                await adapter.db[EXECUTION_EVENTS_COLLECTION].insert_one(doc)
+                await collection.insert_one(doc)
                 self._last_persist_was_insert = True
                 self._schedule_mysql_persist(event, doc["_id"])
                 return True
@@ -575,6 +597,35 @@ class ExecutionEventsConsumer:
                 f"{event.order_id}:{event.event_type}: {e}"
             )
             return False
+
+    @staticmethod
+    async def _stored_under_legacy_id(
+        collection: Any, doc: dict[str, Any]
+    ) -> bool | None:
+        """True when this fill is already stored under its pre-#1034 ``order_id:event_type`` id.
+
+        None when the lookup still fails after the short bounded retries.
+
+        See ``same_legacy_fill`` for what counts as the same fill.
+        shortcut: one extra read per fill; drop this once no pre-#1034 fill can be redelivered.
+        """
+        legacy_id = legacy_fill_id(doc)
+        if legacy_id is None:
+            return False
+        legacy: Any = None
+        for attempt, delay in enumerate((0.0, *LEGACY_LOOKUP_RETRY_DELAYS)):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                legacy = await collection.find_one({"_id": legacy_id})
+                break
+            except Exception:
+                logger.warning(
+                    "legacy fill lookup failed (attempt %d)", attempt + 1, exc_info=True
+                )
+        else:
+            return None
+        return same_legacy_fill(legacy, doc)
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
         """Stamp the regime without querying Mongo for every fill."""
@@ -654,12 +705,6 @@ class ExecutionEventsConsumer:
             )
 
 
-class _KeyedExecutionEvent(ExecutionEvent):
-    """An event carrying the Mongo `_id`, so MySQL `event_key` equals it."""
-
-    event_key: str
-
-
 class MySqlRejectedRows(RuntimeError):
     """MySQL answered and rejected rows (as opposed to being unreachable)."""
 
@@ -694,7 +739,7 @@ async def copy_events_to_mysql(
     row-data errors out of the shared MySQL circuit breaker, which the live writers also use.
     """
     rows = [
-        _KeyedExecutionEvent(**event.model_dump(), event_key=key)
+        KeyedExecutionEvent(**event.model_dump(), event_key=key)
         for key, event in keyed_events
     ]
     result = await asyncio.to_thread(

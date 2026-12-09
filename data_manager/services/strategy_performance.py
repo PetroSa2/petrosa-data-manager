@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import CLOSE_EVENT_TYPES, PnlCalculator
 
 
@@ -71,7 +72,7 @@ def build_strategy_performance(
             calculator = PnlCalculator()
             trade_count = 0
             for row in sorted(
-                strategy_rows,
+                drop_order_level_fills(strategy_rows),
                 key=lambda item: item.get("timestamp")
                 or datetime.min.replace(tzinfo=UTC),
             ):

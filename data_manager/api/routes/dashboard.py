@@ -148,6 +148,7 @@ async def dashboard_portfolio_pnl(
     ),
 ) -> dict:
     """Realized + unrealized P&L over the given window."""
+    from data_manager.services.fill_dedupe import drop_order_level_fills
     from data_manager.services.pnl_calculator import PnlCalculator
 
     mongodb = _require_mongo()
@@ -176,7 +177,7 @@ async def dashboard_portfolio_pnl(
         )
 
     calc = PnlCalculator()
-    for row in rows:
+    for row in drop_order_level_fills(rows):
         calc.apply_fill(row)
 
     if strategy_id:

@@ -13,9 +13,11 @@ disrupting the other three subscribers.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -43,9 +45,10 @@ except ImportError:
 
 import constants
 from data_manager.api.middleware import metrics
+from data_manager.consumer.execution_events_consumer import LEGACY_LOOKUP_RETRY_DELAYS
 from data_manager.consumer.nats_client import NATSClient
 from data_manager.consumer.nats_metrics import record_latency, record_received
-from data_manager.models.pnl_event import PnlEvent
+from data_manager.models.pnl_event import KeyedPnlEvent, PnlEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
 logger = logging.getLogger(__name__)
@@ -73,6 +76,38 @@ pnl_processing_time = _meter.create_histogram(
     description="Pnl-event message processing time in seconds",
     unit="s",
 )
+
+
+pnl_legacy_ambiguous = _meter.create_counter(
+    "data_manager_pnl_legacy_ambiguous_total",
+    description=(
+        "Pnl events stored next to a doc of the other id form that could not be proven the same (#1034)"
+    ),
+)
+#: Docs of the other id form, for one decision, kind and instant, read for the comparison.
+_OTHER_FORM_MAX_DOCS = 50
+#: Outcomes of the other-form lookup.
+OTHER_FORM_NONE = "none"
+OTHER_FORM_DUPLICATE = "duplicate"
+OTHER_FORM_AMBIGUOUS = "ambiguous"
+OTHER_FORM_LOOKUP_FAILED = "lookup_failed"
+
+
+def other_form_verdict(candidates: list[Any], doc: dict[str, Any]) -> str:
+    """How ``doc`` relates to stored docs of the other id form (#1034).
+
+    Only an equal ``execution_event_id`` proves the same event (a duplicate). Any other doc under the shared
+    decision, kind and instant may be another fill, so the event is kept and flagged as ambiguous.
+    """
+    ours = (doc.get("payload") or {}).get("execution_event_id")
+    found = [c for c in candidates if isinstance(c, dict)]
+    if not found:
+        return OTHER_FORM_NONE
+    for stored in found:
+        theirs = (stored.get("payload") or {}).get("execution_event_id")
+        if ours and theirs and ours == theirs:
+            return OTHER_FORM_DUPLICATE
+    return OTHER_FORM_AMBIGUOUS
 
 
 class PnlConsumer:
@@ -293,13 +328,50 @@ class PnlConsumer:
             # while genuine duplicates (same kind + same instant) deduplicate.
             ts_micro = int(event.timestamp.timestamp() * 1_000_000)
             doc["_id"] = f"{event.decision_id}:{event.pnl_kind}:{ts_micro}"
+            # Two fills of one decision at one instant are two rows; the same fill published by two pods is
+            # one. Hashed so the key fits MySQL's event_key String(191) (#1034).
+            source_id = event.payload.get("execution_event_id")
+            if source_id:
+                digest = hashlib.sha256(str(source_id).encode()).hexdigest()[:16]
+                doc["_id"] = f"{doc['_id']}:{digest}"
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError
             except ImportError:  # pragma: no cover - pymongo ships with motor
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
+            collection = adapter.db[PNL_EVENTS_COLLECTION]
+            legacy_key = f"{event.decision_id}:{event.pnl_kind}:{ts_micro}"
+            verdict = await self._other_form(collection, legacy_key, doc)
+            if verdict == OTHER_FORM_DUPLICATE:
+                # The same source fill is already stored under the other id form (#1034).
+                logger.info(
+                    "pnl_event_stored_under_legacy_id",
+                    extra={
+                        "decision_id": event.decision_id,
+                        "pnl_kind": event.pnl_kind,
+                    },
+                )
+                return True
+            flagged = verdict in (OTHER_FORM_AMBIGUOUS, OTHER_FORM_LOOKUP_FAILED)
+            if flagged:
+                # A doc of the other id form shares the decision, kind and instant but cannot be proven the
+                # same fill, or the lookup itself failed. Never lose a fill: store it, flagged with the reason,
+                # and count it (#1034).
+                for target in (doc.setdefault("payload", {}), event.payload):
+                    target["legacy_ambiguous"] = True
+                    target["legacy_ambiguous_reason"] = verdict
+                logger.warning(
+                    "pnl_event_legacy_ambiguous",
+                    extra={
+                        "decision_id": event.decision_id,
+                        "pnl_kind": event.pnl_kind,
+                        "reason": verdict,
+                    },
+                )
             try:
-                await adapter.db[PNL_EVENTS_COLLECTION].insert_one(doc)
+                await collection.insert_one(doc)
+                if flagged:  # fresh inserts only
+                    pnl_legacy_ambiguous.add(1, {**_METRIC_ATTRS, "reason": verdict})
                 self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
@@ -318,6 +390,36 @@ class PnlConsumer:
             )
             return False
 
+    @staticmethod
+    async def _other_form(collection: Any, legacy_key: str, doc: dict[str, Any]) -> str:
+        """Look for this pnl event under the other `_id` form (#1034); see ``other_form_verdict``.
+
+        A source-linked event looks at the old ``decision:kind:timestamp_micros`` doc; an event without a
+        source id looks at the source-linked docs of that same decision, kind and instant. A lookup that keeps
+        failing gives ``lookup_failed``: the event is stored, flagged, so a P&L row is never lost or hidden.
+        shortcut: one extra read per pnl event; drop once no pod runs the old form.
+        """
+        linked = bool((doc.get("payload") or {}).get("execution_event_id"))
+        for attempt, delay in enumerate((0.0, *LEGACY_LOOKUP_RETRY_DELAYS)):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if linked:
+                    found = await collection.find_one({"_id": legacy_key})
+                    candidates = [found] if found else []
+                else:
+                    candidates = await collection.find(
+                        {"_id": {"$regex": f"^{re.escape(legacy_key)}:"}}
+                    ).to_list(length=_OTHER_FORM_MAX_DOCS)
+                return other_form_verdict(candidates, doc)
+            except Exception:
+                logger.warning(
+                    "pnl legacy id lookup failed (attempt %d)",
+                    attempt + 1,
+                    exc_info=True,
+                )
+        return OTHER_FORM_LOOKUP_FAILED
+
     def _schedule_mysql_persist(self, event: PnlEvent, doc_id: str) -> None:
         if (
             os.environ.get("PETROSA_PNL_EVENTS_MYSQL_PERSIST_ENABLED", "true").lower()
@@ -334,8 +436,10 @@ class PnlConsumer:
         if mysql_adapter is None:
             return
         try:
+            # Keyed by the Mongo _id: two fills of one decision at one instant are two MySQL rows (#1034).
+            keyed = KeyedPnlEvent(**event.model_dump(), event_key=doc_id)
             result = await asyncio.to_thread(
-                mysql_adapter.write, [event], PNL_EVENTS_COLLECTION
+                mysql_adapter.write, [keyed], PNL_EVENTS_COLLECTION
             )
             if getattr(result, "failed", 0):
                 raise RuntimeError(f"MySQL write failed for {result.failed} rows")

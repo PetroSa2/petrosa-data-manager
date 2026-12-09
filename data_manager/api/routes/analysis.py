@@ -31,6 +31,7 @@ from pymongo.errors import NetworkTimeout, PyMongoError
 import constants
 import data_manager.api.app as api_module
 from data_manager.services import performance_snapshots, strategy_stats_source
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.report_precompute import record_report_stage
 from data_manager.services.strategy_stats_snapshot_store import (
     StrategyStatsSnapshotStore,
@@ -363,6 +364,13 @@ SLIPPAGE_FILL_PROJECTION: dict[str, int] = {
     "payload.slippage_bp": 1,
     "payload.intended_price": 1,
     "payload.regime_at_fill": 1,
+    # fill_dedupe books each fill once (#1034).
+    "order_id": 1,
+    "reason": 1,
+    "fill_qty": 1,
+    "fill_quantity": 1,
+    "qty": 1,
+    "payload.trade_id": 1,
 }
 #: Fields ``slippage_report.regime_time`` and ``RegimeTimeline`` read from an ``analytics_<pair>_regime`` doc.
 REGIME_DOC_PROJECTION: dict[str, int] = {
@@ -1026,7 +1034,9 @@ def _leg_aware_pnl(
     if cut_over_ms is not None:
         book.set_cut_over(cut_over_ms)
     marks: dict[str, float] = {}
-    fills = [row for row in rows if row.get("event_type") in FILL_EVENT_TYPES]
+    fills = drop_order_level_fills(
+        [row for row in rows if row.get("event_type") in FILL_EVENT_TYPES]
+    )
     merged = fills + list(synthetic_rows or [])
     for row in sorted(
         merged, key=lambda r: _when(r) or datetime.min.replace(tzinfo=UTC)
@@ -1285,7 +1295,7 @@ def _calculate_strategy_performance(rows: list[dict[str, Any]]) -> dict[str, Any
 
     calculator = PnlCalculator()
     outcomes: list[bool] = []
-    for row in rows:
+    for row in drop_order_level_fills(rows):
         impact = calculator.apply_fill(row)
         if impact is not None and impact.realized_pnl != 0:
             outcomes.append(impact.realized_pnl > 0)

@@ -426,3 +426,31 @@ async def test_existing_plain_ttl_index_is_replaced_by_the_gated_one(collection)
     assert len(created) == 1
     assert created[0]["key"] == {field: 1}
     assert created[0]["partialFilterExpression"] == COPIED
+
+
+class EventKeyMysql(FakeMysql):
+    """Keys pnl rows like MySQLAdapter: ``event_key`` when set, else decision:kind:timestamp micros."""
+
+    @staticmethod
+    def _key(model):
+        record = model.model_dump()
+        if record.get("event_key"):
+            return record["event_key"]
+        micros = int(record["timestamp"].timestamp() * 1_000_000)
+        return f"{record['decision_id']}:{record['pnl_kind']}:{micros}"
+
+
+@pytest.mark.asyncio
+async def test_two_pnl_rows_of_one_decision_at_one_instant_are_two_mysql_rows():
+    """#1034: the recopy keys pnl rows by the Mongo _id, which carries the source fill digest."""
+    at = NOW - timedelta(seconds=40 * 86400)
+    docs = [
+        {**_pnl_doc("d1", 0), "_id": f"d1:closed:1:{digest}", "timestamp": at}
+        for digest in ("aaaa", "bbbb")
+    ]
+    mysql = EventKeyMysql()
+    job, _ = _job("pnl_events", docs, mysql)
+
+    assert await job.run_once(now=NOW) == 2
+    assert sorted(mysql.rows) == ["d1:closed:1:aaaa", "d1:closed:1:bbbb"]
+    assert all("mysql_copied_at" in d for d in docs)
