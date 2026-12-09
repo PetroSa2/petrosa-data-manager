@@ -78,6 +78,31 @@ pnl_processing_time = _meter.create_histogram(
 )
 
 
+#: P&L fields that identify one event when a source id is missing on one side (#1034).
+_PNL_IDENTITY_FIELDS = (
+    "strategy_id",
+    "order_id",
+    "position_id",
+    "realized_pnl_usd",
+    "unrealized_pnl_usd",
+    "currency",
+)
+#: Source-linked docs of one decision, kind and instant read for the comparison.
+_OTHER_FORM_MAX_DOCS = 50
+
+
+def same_pnl_event(stored: Any, doc: dict[str, Any]) -> bool:
+    """True when ``stored`` is the same pnl event as ``doc`` (#1034): same source id when both have one, else
+    the same value in every identity field."""
+    if not isinstance(stored, dict):
+        return False
+    ours = (doc.get("payload") or {}).get("execution_event_id")
+    theirs = (stored.get("payload") or {}).get("execution_event_id")
+    if ours and theirs:
+        return bool(ours == theirs)
+    return all(stored.get(f) == doc.get(f) for f in _PNL_IDENTITY_FIELDS)
+
+
 class PnlConsumer:
     """Subscribes to `pnl.events.>` and persists each event to MongoDB `pnl_events`.
 
@@ -309,7 +334,7 @@ class PnlConsumer:
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
             collection = adapter.db[PNL_EVENTS_COLLECTION]
             legacy_key = f"{event.decision_id}:{event.pnl_kind}:{ts_micro}"
-            if await self._stored_under_other_form(collection, legacy_key, source_id):
+            if await self._stored_under_other_form(collection, legacy_key, doc):
                 # The same pnl event is already stored under the other id form (#1034): an old pod
                 # (no source id) and a new pod (source-linked) both publish each fill while a rollout
                 # overlaps. Not stored again, so no second Mongo doc and no second MySQL row.
@@ -343,25 +368,30 @@ class PnlConsumer:
 
     @staticmethod
     async def _stored_under_other_form(
-        collection: Any, legacy_key: str, source_id: Any
+        collection: Any, legacy_key: str, doc: dict[str, Any]
     ) -> bool:
-        """True when this pnl event already has a doc under the other `_id` form (#1034).
+        """True when this pnl event is already stored under the other `_id` form (#1034).
 
-        A source-linked event matches the old ``decision:kind:timestamp_micros`` doc; an event without a
-        source id matches any source-linked doc of that same decision, kind and instant. A lookup that keeps
-        failing returns False and the event is stored: a P&L row is never lost (the readers see at most a
-        duplicate during a rollout). shortcut: one extra read per pnl event; drop once no pod runs the old form.
+        A source-linked event looks at the old ``decision:kind:timestamp_micros`` doc; an event without a
+        source id looks at the source-linked docs of that same decision, kind and instant. Sharing that key is
+        not enough: a doc is the same event only when both carry the same source id, or, when one has none,
+        every P&L field matches exactly (``same_pnl_event``). Two fills that share the key are both kept.
+        A lookup that keeps failing returns False and the event is stored: a P&L row is never lost.
+        shortcut: one extra read per pnl event; drop once no pod runs the old form.
         """
-        query: dict[str, Any] = (
-            {"_id": legacy_key}
-            if source_id
-            else {"_id": {"$regex": f"^{re.escape(legacy_key)}:"}}
-        )
+        linked = bool((doc.get("payload") or {}).get("execution_event_id"))
         for attempt, delay in enumerate((0.0, *LEGACY_LOOKUP_RETRY_DELAYS)):
             if delay:
                 await asyncio.sleep(delay)
             try:
-                return await collection.find_one(query, {"_id": 1}) is not None
+                if linked:
+                    found = await collection.find_one({"_id": legacy_key})
+                    candidates = [found] if found else []
+                else:
+                    candidates = await collection.find(
+                        {"_id": {"$regex": f"^{re.escape(legacy_key)}:"}}
+                    ).to_list(length=_OTHER_FORM_MAX_DOCS)
+                return any(same_pnl_event(c, doc) for c in candidates)
             except Exception:
                 logger.warning(
                     "pnl legacy id lookup failed (attempt %d)",

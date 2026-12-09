@@ -42,6 +42,7 @@ def mock_db_manager():
     collection = MagicMock()
     collection.insert_one = AsyncMock()
     collection.find_one = AsyncMock(return_value=None)
+    collection.find.return_value.to_list = AsyncMock(return_value=[])
     mongo.db.__getitem__.return_value = collection
     db_manager.mongodb_adapter = mongo
     db_manager.mysql_adapter = MagicMock()
@@ -313,19 +314,11 @@ async def test_start_returns_false_when_subscribe_fails(
     assert started is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stored_first", ["legacy", "source_linked"])
-async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
-    pnl_consumer, mock_db_manager, stored_first
-):
-    """#1034: during a rollout an old pod (no source id) and a new pod publish the same fill's pnl event."""
+def _other_form_store(mock_db_manager) -> dict[str, dict]:
+    import re
+
     from pymongo.errors import DuplicateKeyError
 
-    legacy = PnlEvent.from_nats_message(_pnl_payload())
-    linked = PnlEvent.from_nats_message(
-        _pnl_payload(execution_event_id="BTCUSDT:o1:1:filled")
-    )
-    assert legacy is not None and linked is not None
     stored: dict[str, dict] = {}
 
     async def insert_one(doc):
@@ -334,18 +327,35 @@ async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
         stored[doc["_id"]] = doc
 
     async def find_one(query, *_a):
-        wanted = query["_id"]
-        if isinstance(wanted, str):
-            return stored.get(wanted)
-        import re
+        return stored.get(query["_id"])
 
-        return next(
-            (d for k, d in stored.items() if re.match(wanted["$regex"], k)), None
+    def find(query, *_a):
+        pattern = re.compile(query["_id"]["$regex"])
+        cursor = MagicMock()
+        cursor.to_list = AsyncMock(
+            return_value=[d for k, d in stored.items() if pattern.match(k)]
         )
+        return cursor
 
     collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
     collection.insert_one = AsyncMock(side_effect=insert_one)
     collection.find_one = AsyncMock(side_effect=find_one)
+    collection.find = MagicMock(side_effect=find)
+    return stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_first", ["legacy", "source_linked"])
+async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
+    pnl_consumer, mock_db_manager, stored_first
+):
+    """#1034: during a rollout an old pod (no source id) and a new pod publish the same fill's pnl event."""
+    legacy = PnlEvent.from_nats_message(_pnl_payload())
+    linked = PnlEvent.from_nats_message(
+        _pnl_payload(execution_event_id="BTCUSDT:o1:1:filled")
+    )
+    assert legacy is not None and linked is not None
+    stored = _other_form_store(mock_db_manager)
     first, second = (legacy, linked) if stored_first == "legacy" else (linked, legacy)
     assert await pnl_consumer._persist(first) is True
     await _drain_mysql_tasks(pnl_consumer)
@@ -356,6 +366,42 @@ async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
     assert (
         mock_db_manager.mysql_adapter.write.call_count == writes
     )  # no second MySQL row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_first", ["legacy", "source_linked"])
+async def test_distinct_fills_sharing_the_legacy_key_are_both_kept(
+    pnl_consumer, mock_db_manager, stored_first
+):
+    """#1034: the same decision, kind and instant is not identity; a different fill is never dropped."""
+    legacy = PnlEvent.from_nats_message(_pnl_payload(realized_pnl_usd=1.0))
+    linked = PnlEvent.from_nats_message(
+        _pnl_payload(realized_pnl_usd=2.0, execution_event_id="BTCUSDT:o1:2:filled")
+    )
+    assert legacy is not None and linked is not None
+    stored = _other_form_store(mock_db_manager)
+    first, second = (legacy, linked) if stored_first == "legacy" else (linked, legacy)
+    assert await pnl_consumer._persist(first) is True
+    assert await pnl_consumer._persist(second) is True
+    assert len(stored) == 2
+
+
+@pytest.mark.asyncio
+async def test_two_source_ids_sharing_one_legacy_key_are_both_kept(
+    pnl_consumer, mock_db_manager
+):
+    stored = _other_form_store(mock_db_manager)
+    for source in ("BTCUSDT:o1:1:filled", "BTCUSDT:o1:2:filled"):
+        event = PnlEvent.from_nats_message(_pnl_payload(execution_event_id=source))
+        assert event is not None
+        assert await pnl_consumer._persist(event) is True
+    # the same source again is one row
+    again = PnlEvent.from_nats_message(
+        _pnl_payload(execution_event_id="BTCUSDT:o1:1:filled")
+    )
+    assert again is not None
+    assert await pnl_consumer._persist(again) is True
+    assert len(stored) == 2
 
 
 @pytest.mark.asyncio
