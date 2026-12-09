@@ -42,7 +42,12 @@ logger = logging.getLogger(__name__)
 
 
 def _analytics_workers() -> int:
-    return max(1, int(os.getenv("ANALYTICS_EXECUTOR_WORKERS", "1")))
+    raw = os.getenv("ANALYTICS_EXECUTOR_WORKERS", "1")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning("ANALYTICS_EXECUTOR_WORKERS=%r is not an integer, using 1", raw)
+        return 1
 
 
 _ANALYTICS_EXECUTOR_WORKERS = _analytics_workers()
@@ -2034,6 +2039,11 @@ def _read_round_fills_mysql(
         params["strategy_id"] = strategy_id
     with engine.begin() as connection:
         rows = connection.execute(statement, params).mappings().all()
+    return list(rows)
+
+
+def _shape_round_fills(rows: list[Any]) -> list[dict[str, Any]]:
+    """Convert raw MySQL rows to fill documents: CPU work, so it runs on the analytics worker."""
     return [_mysql_round_row(row) for row in rows]
 
 
@@ -2132,7 +2142,9 @@ async def compute_closed_rounds(
             # petrosa-data-manager#823: the MySQL historic copy, plus the few Mongo documents not copied yet.
             mysql_started = monotonic()
             try:
-                mysql_rows = await asyncio.to_thread(
+                # Raw fetch off the loop on the default executor (I/O); the row conversion stays on the
+                # single analytics worker so the GIL-holding part is bounded by the one-worker limit.
+                raw_rows = await asyncio.to_thread(
                     _read_round_fills_mysql,
                     mysql_history,
                     sorted(FILL_EVENT_TYPES),
@@ -2141,6 +2153,7 @@ async def compute_closed_rounds(
                     query.get("strategy_id"),
                     _ROUND_MAX_FILLS,
                 )
+                mysql_rows = await _run_heavy(_shape_round_fills, raw_rows)
             except Exception as exc:
                 logger.warning(
                     "rounds: MySQL execution_events read failed, reading Mongo: %s", exc
