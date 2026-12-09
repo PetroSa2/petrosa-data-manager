@@ -457,8 +457,15 @@ async def test_pnl_legacy_lookup_error_still_stores_the_event(
     monkeypatch.setattr(module, "LEGACY_LOOKUP_RETRY_DELAYS", (0.0,))
     collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
     collection.find_one = AsyncMock(side_effect=RuntimeError("mongo down"))
+    counter = MagicMock()
+    monkeypatch.setattr(module, "pnl_legacy_ambiguous", counter)
     event = PnlEvent.from_nats_message(_pnl_payload(execution_event_id="x"))
     assert event is not None
     assert await pnl_consumer._persist(event) is True
     assert collection.find_one.await_count == 2
     collection.insert_one.assert_awaited_once()
+    payload = collection.insert_one.await_args.args[0]["payload"]
+    assert payload["legacy_ambiguous"] is True
+    assert payload["legacy_ambiguous_reason"] == "lookup_failed"
+    counter.add.assert_called_once()
+    assert counter.add.call_args.args[1]["reason"] == "lookup_failed"

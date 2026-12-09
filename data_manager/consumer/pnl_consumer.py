@@ -90,6 +90,7 @@ _OTHER_FORM_MAX_DOCS = 50
 OTHER_FORM_NONE = "none"
 OTHER_FORM_DUPLICATE = "duplicate"
 OTHER_FORM_AMBIGUOUS = "ambiguous"
+OTHER_FORM_LOOKUP_FAILED = "lookup_failed"
 
 
 def other_form_verdict(candidates: list[Any], doc: dict[str, Any]) -> str:
@@ -351,22 +352,26 @@ class PnlConsumer:
                     },
                 )
                 return True
-            if verdict == OTHER_FORM_AMBIGUOUS:
+            flagged = verdict in (OTHER_FORM_AMBIGUOUS, OTHER_FORM_LOOKUP_FAILED)
+            if flagged:
                 # A doc of the other id form shares the decision, kind and instant but cannot be proven the
-                # same fill. Never lose a fill: store it, flagged, and count it (#1034).
-                doc.setdefault("payload", {})["legacy_ambiguous"] = True
-                event.payload["legacy_ambiguous"] = True
+                # same fill, or the lookup itself failed. Never lose a fill: store it, flagged with the reason,
+                # and count it (#1034).
+                for target in (doc.setdefault("payload", {}), event.payload):
+                    target["legacy_ambiguous"] = True
+                    target["legacy_ambiguous_reason"] = verdict
                 logger.warning(
                     "pnl_event_legacy_ambiguous",
                     extra={
                         "decision_id": event.decision_id,
                         "pnl_kind": event.pnl_kind,
+                        "reason": verdict,
                     },
                 )
             try:
                 await collection.insert_one(doc)
-                if verdict == OTHER_FORM_AMBIGUOUS:
-                    pnl_legacy_ambiguous.add(1, _METRIC_ATTRS)  # fresh inserts only
+                if flagged:  # fresh inserts only
+                    pnl_legacy_ambiguous.add(1, {**_METRIC_ATTRS, "reason": verdict})
                 self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
@@ -391,7 +396,7 @@ class PnlConsumer:
 
         A source-linked event looks at the old ``decision:kind:timestamp_micros`` doc; an event without a
         source id looks at the source-linked docs of that same decision, kind and instant. A lookup that keeps
-        failing gives ``none`` and the event is stored: a P&L row is never lost.
+        failing gives ``lookup_failed``: the event is stored, flagged, so a P&L row is never lost or hidden.
         shortcut: one extra read per pnl event; drop once no pod runs the old form.
         """
         linked = bool((doc.get("payload") or {}).get("execution_event_id"))
@@ -413,7 +418,7 @@ class PnlConsumer:
                     attempt + 1,
                     exc_info=True,
                 )
-        return OTHER_FORM_NONE
+        return OTHER_FORM_LOOKUP_FAILED
 
     def _schedule_mysql_persist(self, event: PnlEvent, doc_id: str) -> None:
         if (
