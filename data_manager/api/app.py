@@ -42,6 +42,7 @@ from data_manager.api.routes import (
     leverage_bounds,
     lifecycle,
     llm_usage,
+    pending_entries,
     pnl,
     portfolio_state,
     raw,
@@ -420,6 +421,7 @@ def create_app() -> FastAPI:
     app.include_router(ledger.router, tags=["Exchange Ledger"])
     app.include_router(llm_usage.router)
     app.include_router(trading_state.router, tags=["Trading State"])
+    app.include_router(pending_entries.router, tags=["Pending Entries"])
     app.include_router(ingest.router)
     app.include_router(signals.router, tags=["Signals"])
     app.include_router(generic.router, tags=["Generic CRUD"])
