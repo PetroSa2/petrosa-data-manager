@@ -123,13 +123,15 @@ def _same(repo):
     assert version == old_version
     assert history == old_history
     assert repo.round_exchange_history() == old_history
+    return history
 
 
 def test_cold_read_equals_the_legacy_read(db):
     engine, mysql = db
     for i in range(1, 30):
         _add(engine, i * 1000, ["BTCUSDT", "ETHUSDT"][: i % 3])
-    _same(LedgerRepository(mysql, None))
+    history = _same(LedgerRepository(mysql, None))
+    assert len(history["snapshots"]) == 29
 
 
 def test_empty_series_is_empty(db):
@@ -188,9 +190,9 @@ def test_a_backfilled_older_snapshot_forces_a_full_read(db):
     _add(engine, 3000, ["A"])
     _same(repo)
     _add(engine, 1000, ["B"])  # below the cut-over: the minimum moves
-    _same(repo)
+    assert _same(repo)["cut_over_ms"] == 1000
     _add(engine, 2500, ["B"])  # between old snapshots: the count no longer matches
-    _same(repo)
+    assert len(_same(repo)["snapshots"]) == 4
 
 
 def test_a_deleted_snapshot_forces_a_full_read(db):
@@ -204,7 +206,7 @@ def test_a_deleted_snapshot_forces_a_full_read(db):
         conn.execute(
             text("DELETE FROM ledger_exchange_positions_snapshot WHERE as_of_ms=2000")
         )
-    _same(repo)
+    assert [s["as_of_ms"] for s in _same(repo)["snapshots"]] == [1000, 3000]
 
 
 def test_the_checkpoint_is_dropped_after_the_refresh_interval(db, monkeypatch):
