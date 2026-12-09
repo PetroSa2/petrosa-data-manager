@@ -79,6 +79,9 @@ def _check_fields(fields: dict[str, Any]) -> None:
         raise HTTPException(status_code=422, detail="invalid field name")
     _check_keys(fields)
     order = fields.get("order")
+    if "order" in fields and not isinstance(order, dict):
+        # Recovery rebuilds the entry from this object to size its legs.
+        raise HTTPException(status_code=422, detail="order must be an object")
     if isinstance(order, dict):
         for name in _PRICE_FIELDS:
             value = order.get(name)

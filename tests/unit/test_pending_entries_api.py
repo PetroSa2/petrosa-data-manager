@@ -299,6 +299,9 @@ async def test_listing_pages_and_flags_truncation(repo):
         {"order": {"take_profit": -1}},
         {"order": {"stop_loss_pct": float("nan")}},
         {"order": {"take_profit": True}},
+        {"order": "BTCUSDT"},
+        {"order": [1, 2]},
+        {"order": None},
     ],
 )
 async def test_nested_payload_is_validated(repo, data):
