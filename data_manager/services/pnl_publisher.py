@@ -123,7 +123,7 @@ class PnlEventPublisher:
         """
         for row in events:
             self._track(row)
-            if row.get("_id"):
+            if row.get("_id") and row.get("event_type") in _FILL_EVENT_TYPES:
                 self._seen_events[str(row["_id"])] = None
         while len(self._seen_events) > _ORDER_FILLS_CAP:
             self._seen_events.popitem(last=False)
@@ -179,6 +179,8 @@ class PnlEventPublisher:
         ignores non-fill events. Logs (but does not raise) NATS publish
         errors so the consumer's main path stays clean.
         """
+        if event.event_type not in _FILL_EVENT_TYPES:
+            return  # only fill ids go in the seen-set, so other events cannot evict them
         event_id = execution_event_id(event)
         if event_id in self._seen_events:
             return
@@ -198,6 +200,8 @@ class PnlEventPublisher:
 
         subject = f"{self._subject_prefix}.{event.strategy_id}"
         body = pnl_event.model_dump(mode="json", exclude_none=True)
+        # The source fill's id makes the pnl row identity unique per fill, and equal across pods (#1034).
+        body["execution_event_id"] = event_id
         try:
             payload = json.dumps(body, default=_json_default).encode()
             await self._nats_client.publish(subject, payload)

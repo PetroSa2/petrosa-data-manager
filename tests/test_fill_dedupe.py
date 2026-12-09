@@ -176,3 +176,98 @@ async def test_live_publisher_books_an_order_once(order_level_first, stream_trad
     await pub.on_persisted(exit_fill)
     assert pub.calculator.strategy_pnl("S1").realized == pytest.approx(30.0)
     assert pub.calculator.position_summary()[0]["long_qty"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_pnl_rows_one_per_fill_and_one_across_pods(monkeypatch):
+    """#1034: two fills of one decision at one instant are two pnl rows; two pods publishing them still two."""
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pymongo.errors import DuplicateKeyError
+
+    from data_manager.consumer.execution_events_consumer import ExecutionEventsConsumer
+    from data_manager.consumer.pnl_consumer import PnlConsumer
+    from data_manager.services.pnl_publisher import PnlEventPublisher
+
+    def store() -> tuple[MagicMock, dict[str, dict]]:
+        docs: dict[str, dict] = {}
+
+        async def insert_one(doc):
+            if doc["_id"] in docs:
+                raise DuplicateKeyError("dup")
+            docs[doc["_id"]] = doc
+
+        collection = MagicMock(insert_one=AsyncMock(side_effect=insert_one))
+        manager = MagicMock()
+        manager.mongodb_adapter.db.__getitem__.return_value = collection
+        manager.mongodb_adapter._prepare_for_bson = lambda d: d
+        return manager, docs
+
+    monkeypatch.setenv("PETROSA_EXECUTION_EVENTS_MYSQL_PERSIST_ENABLED", "false")
+    monkeypatch.setattr(PnlConsumer, "_schedule_mysql_persist", lambda *a, **k: None)
+    events_db, _ = store()
+    published: list[bytes] = []
+
+    async def publish(_subject, data):
+        published.append(data)
+
+    pods = []
+    for _ in range(2):
+        publisher = PnlEventPublisher(
+            nats_client=MagicMock(publish=AsyncMock(side_effect=publish))
+        )
+        pods.append(
+            ExecutionEventsConsumer(
+                db_manager=events_db, on_persisted=publisher.on_persisted
+            )
+        )
+    fills = [
+        {
+            "decision_id": "D",
+            "strategy_id": "S1",
+            "order_id": "E1",
+            "event_type": "filled",
+            "timestamp": T0.isoformat(),
+            "reason": "user_data_stream_fill",
+            "symbol": "BTCUSDT",
+            "side": "buy",
+            "fill_qty": 1.0,
+            "price": 100.0,
+            "trade_id": str(i),
+        }
+        for i in (1, 2)
+    ]
+    for body in fills:
+        for consumer in pods:
+            msg = MagicMock(subject="execution.events.S1")
+            msg.data.decode.return_value = json.dumps(body)
+            await consumer._process_message(msg)
+    assert len(published) == 4  # each pod publishes each fill
+
+    pnl_db, pnl_rows = store()
+    pnl_consumer = PnlConsumer(nats_client=MagicMock(), db_manager=pnl_db)
+    for data in published:
+        msg = MagicMock(subject="pnl.events.S1")
+        msg.data.decode.return_value = data.decode()
+        await pnl_consumer._process_message(msg)
+    assert len(pnl_rows) == 2
+    assert {row["decision_id"] for row in pnl_rows.values()} == {"D"}
+
+
+@pytest.mark.asyncio
+async def test_non_fill_events_do_not_evict_booked_fill_ids(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    import data_manager.services.pnl_publisher as pnl_publisher
+
+    monkeypatch.setattr(pnl_publisher, "_ORDER_FILLS_CAP", 1)
+    pub = pnl_publisher.PnlEventPublisher(nats_client=MagicMock(publish=AsyncMock()))
+    fill = _event("user_data_stream_fill", 1.0, "1")
+    await pub.on_persisted(fill)
+    for i in range(5):
+        placed = _event("binance_accepted", 1.0)
+        placed.event_type, placed.order_id = "placed", f"P{i}"
+        await pub.on_persisted(placed)
+    await pub.on_persisted(fill)  # a redelivery after the non-fill churn
+    assert pub.calculator.position_summary()[0]["long_qty"] == pytest.approx(1.0)

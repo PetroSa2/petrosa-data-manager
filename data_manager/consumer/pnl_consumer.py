@@ -13,6 +13,7 @@ disrupting the other three subscribers.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -293,6 +294,12 @@ class PnlConsumer:
             # while genuine duplicates (same kind + same instant) deduplicate.
             ts_micro = int(event.timestamp.timestamp() * 1_000_000)
             doc["_id"] = f"{event.decision_id}:{event.pnl_kind}:{ts_micro}"
+            # Two fills of one decision at one instant are two rows; the same fill published by two pods is
+            # one. Hashed so the key fits MySQL's event_key String(191) (#1034).
+            source_id = event.payload.get("execution_event_id")
+            if source_id:
+                digest = hashlib.sha256(str(source_id).encode()).hexdigest()[:16]
+                doc["_id"] = f"{doc['_id']}:{digest}"
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError
