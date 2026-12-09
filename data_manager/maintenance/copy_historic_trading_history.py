@@ -183,6 +183,7 @@ async def copy_collection(
     inserted = 0
     duplicates = 0
     failed = 0
+    conflicts = 0
     # Once a batch has failed rows the checkpoint stops moving, so a re-run retries them.
     advance = True
     while True:
@@ -217,9 +218,19 @@ async def copy_collection(
             if result.failed:
                 advance = False
             else:
-                # Stamp only rows MySQL confirmed (inserted or duplicate), so the Mongo TTL can expire them.
+                # Stamp only rows MySQL confirmed, so the Mongo TTL can expire them. A duplicate trade_id
+                # that belongs to another symbol is not this row (the key ignores the symbol): leave it.
+                stampable = ids
+                if table == "trades":
+                    stored = mysql.existing_trade_keys([m.trade_id for m in models])
+                    stampable = [
+                        doc_id
+                        for doc_id, m in zip(ids, models, strict=True)
+                        if (m.symbol, m.trade_id) in stored
+                    ]
+                    conflicts += len(ids) - len(stampable)
                 await mongo_collection.update_many(
-                    {"_id": {"$in": ids}, "mysql_copied_at": {"$exists": False}},
+                    {"_id": {"$in": stampable}, "mysql_copied_at": {"$exists": False}},
                     {"$set": {"mysql_copied_at": datetime.now(UTC)}},
                 )
             if advance and checkpoint_path and last:
@@ -233,6 +244,7 @@ async def copy_collection(
         "inserted": inserted,
         "duplicates": duplicates,
         "failed": failed,
+        "trade_id_conflicts": conflicts,
         "days": dict(sorted(counts.items())),
     }
 

@@ -94,9 +94,13 @@ class FakeDb(dict):
 
 
 class FakeMysql:
-    def __init__(self, failed=0):
+    def __init__(self, failed=0, foreign=()):
         self.failed = failed
+        self.foreign = set(foreign)
         self.calls = []
+
+    def existing_trade_keys(self, trade_ids):
+        return {("OTHERUSDT" if i in self.foreign else "BTCUSDT", i) for i in trade_ids}
 
     def write_batch(self, models, table, size, *, insert_only, natural_key):
         self.calls.append((table, insert_only, natural_key, len(models)))
@@ -167,3 +171,40 @@ def test_only_trades_symbol_collections_are_accepted():
     with pytest.raises(ValueError) as error:
         TradesCollectionRecopy(MagicMock(), "pnl_events")
     assert "pnl_events" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_same_trade_id_on_another_symbol_stays_unstamped_and_is_not_retried():
+    job, trades = _job([_trade(1, 3600), _trade(2, 3600)], FakeMysql(foreign={2}))
+
+    await job.run_once(NOW)
+
+    assert "mysql_copied_at" in trades.documents[0]
+    assert "mysql_copied_at" not in trades.documents[1]
+    skipped = metrics.MYSQL_ARCHIVE_RECOPY_SKIPPED.labels(
+        collection="trades_BTCUSDT", reason="trade_id_conflict"
+    )
+    assert skipped._value.get() == 1
+    assert "oid-2" in job._jobs["trades_BTCUSDT"]._skip
+
+
+def test_existing_trade_keys_returns_symbol_and_trade_id_pairs():
+    from data_manager.db.mysql_adapter import MySQLAdapter
+
+    adapter = MySQLAdapter("mysql+pymysql://u:p@localhost/db", role="adhoc")
+    adapter._connected = True
+    import sqlalchemy as sa
+
+    adapter.tables["trades"] = sa.Table(
+        "trades",
+        sa.MetaData(),
+        sa.Column("symbol", sa.String(20)),
+        sa.Column("trade_id", sa.BigInteger),
+    )
+    conn = MagicMock()
+    conn.execute.return_value.all.return_value = [("ETHUSDT", 7), ("BTCUSDT", 8)]
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value = conn
+    adapter._ensure_connected = lambda: engine
+
+    assert adapter.existing_trade_keys([7, 8]) == {("ETHUSDT", 7), ("BTCUSDT", 8)}

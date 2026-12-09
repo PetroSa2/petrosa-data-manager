@@ -1044,6 +1044,24 @@ class MySQLAdapter(BaseAdapter):
                 f"Failed to {operation} from {collection}: {exc}"
             ) from exc
 
+    def existing_trade_keys(self, trade_ids: Sequence[int]) -> set[tuple[str, int]]:
+        """Return the ``(symbol, trade_id)`` pairs MySQL stores for these trade ids.
+
+        ``trades`` is unique on ``trade_id`` alone while Binance ids are per symbol, so an insert-only
+        "duplicate" can be another symbol's row; callers compare the symbol before trusting the copy.
+        """
+        if not self._connected:
+            raise DatabaseError("Not connected to database")
+        table = self._get_table("trades")
+        engine = self._ensure_connected()
+        with engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(table.c.symbol, table.c.trade_id).where(
+                    table.c.trade_id.in_(set(trade_ids))
+                )
+            ).all()
+        return {(str(row[0]), int(str(row[1]))) for row in rows}
+
     def write_batch(
         self,
         model_instances: list[BaseModel],

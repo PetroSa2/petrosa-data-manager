@@ -47,14 +47,21 @@ class Collection:
 
 
 class Mysql:
-    def __init__(self, failed=0):
+    def __init__(self, failed=0, foreign=()):
         self.batches = []
         self.natural_keys = []
         self.failed = failed
+        self.foreign = set(foreign)  # trade ids MySQL stores under another symbol
+
+    def existing_trade_keys(self, trade_ids):
+        return {(self.symbol, i) for i in trade_ids if i not in self.foreign} | {
+            ("OTHERUSDT", i) for i in trade_ids if i in self.foreign
+        }
 
     def write_batch(
         self, models, collection, batch_size, *, insert_only=False, natural_key=None
     ):
+        self.symbol = models[0].symbol
         self.batches.append((models, collection, batch_size, insert_only))
         self.natural_keys.append(natural_key)
         return WriteResult(inserted=len(models) - self.failed, failed=self.failed)
@@ -325,6 +332,7 @@ async def test_account_fill_is_written_insert_only_and_reports_day():
         "inserted": 1,
         "duplicates": 0,
         "failed": 0,
+        "trade_id_conflicts": 0,
         "days": {"2026-08-09": 1},
     }
     model = mysql.batches[0][0][0]
@@ -708,3 +716,15 @@ def test_compound_checkpoint_round_trips_an_objectid():
     query = copier._resume_query(copier._position(at, oid), None, None)
 
     assert query["$or"][1]["_id"] == {"$gt": oid}
+
+
+@pytest.mark.asyncio
+async def test_same_trade_id_on_another_symbol_stays_unstamped(tmp_path: Path):
+    # MySQL is unique on trade_id alone: it holds trade 2 for OTHERUSDT, so this row was never inserted.
+    rows = [_at(1, "a", 1), _at(2, "b", 2)]
+    collection = Collection(rows)
+
+    result = await _copy(collection, Mysql(foreign={2}), {}, tmp_path / "c.json")
+
+    assert collection.stamped == ["a"]
+    assert result["trade_id_conflicts"] == 1

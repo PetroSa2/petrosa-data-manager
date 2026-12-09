@@ -56,6 +56,34 @@ class TradesCollectionRecopy(MysqlArchiveRecopy):
         self.running = False
         self._skip: set[Any] = set()
         self._last_read = 0
+        self._models: dict[Any, Any] = {}
+
+    async def _copy(self, items: list[tuple[Any, Any]]) -> int:
+        self._models = {doc_id: model for doc_id, model in items}
+        return await super()._copy(items)
+
+    async def _stamp(self, ids: list[Any]) -> None:
+        """Stamp only rows whose ``(symbol, trade_id)`` MySQL stores; ``trades`` is unique on trade_id alone,
+        so another symbol's row can make this one a "duplicate" that was never inserted."""
+        models = [self._models[doc_id] for doc_id in ids]
+        stored = await asyncio.to_thread(
+            self.db_manager.mysql_adapter.existing_trade_keys,
+            [m.trade_id for m in models],
+        )
+        confirmed = []
+        for doc_id, model in zip(ids, models, strict=True):
+            if (model.symbol, model.trade_id) in stored:
+                confirmed.append(doc_id)
+            else:
+                self._reject(
+                    doc_id,
+                    "trade_id_conflict",
+                    RuntimeError(
+                        f"MySQL trades holds trade_id {model.trade_id} for another symbol, not {model.symbol}"
+                    ),
+                )
+        if confirmed:
+            await super()._stamp(confirmed)
 
     def _converter(self) -> Any:
         return lambda document: _model("trades", dict(document))
