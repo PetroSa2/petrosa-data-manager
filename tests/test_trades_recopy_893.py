@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -205,6 +205,7 @@ def test_existing_trade_keys_returns_symbol_and_trade_id_pairs():
     conn.execute.return_value.all.return_value = [("ETHUSDT", 7), ("BTCUSDT", 8)]
     engine = MagicMock()
     engine.connect.return_value.__enter__.return_value = conn
-    adapter._ensure_connected = lambda: engine
+    with patch.object(adapter, "_ensure_connected", return_value=engine):
+        keys = adapter.existing_trade_keys([7, 8])
 
-    assert adapter.existing_trade_keys([7, 8]) == {("ETHUSDT", 7), ("BTCUSDT", 8)}
+    assert keys == {("ETHUSDT", 7), ("BTCUSDT", 8)}
