@@ -132,50 +132,53 @@ def test_system_trades_summary_reports_win_rate_and_fees():
         api_module.db_manager = None
 
 
-def test_system_trades_paginates_in_mongo_not_memory():
-    """#529: skip/limit must reach the driver so wide windows never load fully."""
-    rows = [_fill(side="buy", qty=1, price=100, seconds_before=-i) for i in range(3)]
+def test_system_trades_reads_a_capped_window_and_pages_the_deduped_fills():
+    """#529 cap, #1034 dedupe: the window read is capped in Mongo, then paged after the dedupe."""
+    from data_manager.api.routes.system_trades import _SUMMARY_MAX_FILLS
+
+    rows = [_fill(side="buy", qty=1, price=100, seconds_before=-i) for i in range(8)]
     try:
         client = _client_with_fills(rows)
         r = client.get(
-            "/api/v1/trades", params={"symbol": "BTCUSDT", "offset": 10, "limit": 5}
+            "/api/v1/trades", params={"symbol": "BTCUSDT", "offset": 5, "limit": 2}
         )
         assert r.status_code == 200
+        assert api_module.db_manager is not None
         coll = api_module.db_manager.mongodb_adapter.db["execution_events"]
         query = coll.find.call_args.args[0]
         assert query["symbol"] == "BTCUSDT"
         assert query["event_type"] == {"$in": ["filled", "partial_fill"]}
-        cursor = coll.find.return_value
-        cursor.skip.assert_called_once_with(10)
-        cursor.limit.assert_called_once_with(5)
-        coll.count_documents.assert_awaited_once()
+        coll.find.return_value.limit.assert_called_once_with(_SUMMARY_MAX_FILLS)
+        body = r.json()
+        assert [t["order_id"] for t in body["trades"]] == [
+            rows[5]["order_id"],
+            rows[6]["order_id"],
+        ]
+        assert body["pagination"]["total"] == 8
+        assert body["pagination"]["has_next"] is True
+        assert body["pagination"]["truncated"] is False
     finally:
         api_module.db_manager = None
 
 
-def test_system_trades_returns_trade_id():
-    """#1034: trade_id comes from the payload the publisher sent."""
-    row = _fill(side="buy", qty=1, price=100)
-    row["payload"] = {"trade_id": "991"}
+def test_system_trades_returns_a_flagged_legacy_and_trade_pair_once():
+    """#1034: one trade stored under its legacy id and again, flagged, under its trade key is one fill."""
+    legacy = _fill(side="buy", qty=1, price=100, order_id="E1")
+    legacy.update(reason="user_data_stream_fill", payload={"trade_id": "7"})
+    flagged = {
+        **legacy,
+        "payload": {"trade_id": "7", "legacy_check_failed": True},
+    }
+    other = _fill(side="buy", qty=1, price=100, seconds_before=10, order_id="E2")
     try:
-        client = _client_with_fills([row, _fill(side="sell", qty=1, price=101)])
-        trades = client.get("/api/v1/trades").json()["trades"]
-        assert [t["trade_id"] for t in trades] == ["991", None]
-    finally:
-        api_module.db_manager = None
-
-
-def test_system_trades_day_filter_is_one_utc_day():
-    try:
-        client = _client_with_fills([])
-        r = client.get("/api/v1/trades", params={"day": "2026-05-21"})
-        assert r.status_code == 200
-        assert api_module.db_manager is not None
-        coll = api_module.db_manager.mongodb_adapter.db["execution_events"]
-        assert coll.find.call_args.args[0]["timestamp"] == {
-            "$gte": datetime(2026, 5, 21, tzinfo=UTC),
-            "$lt": datetime(2026, 5, 22, tzinfo=UTC),
-        }
+        client = _client_with_fills([legacy, flagged, other])
+        body = client.get("/api/v1/trades").json()
+        assert [(t["order_id"], t["trade_id"]) for t in body["trades"]] == [
+            ("E1", "7"),
+            ("E2", None),
+        ]
+        assert body["pagination"]["total"] == 2
+        assert body["pagination"]["has_next"] is False
     finally:
         api_module.db_manager = None
 

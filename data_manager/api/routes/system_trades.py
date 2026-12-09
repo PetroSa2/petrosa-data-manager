@@ -138,12 +138,17 @@ async def get_system_trades(
     )
     collection = mongodb.db["execution_events"]
     try:
-        total = await collection.count_documents(query)
-        cursor = collection.find(query).sort("timestamp", -1).skip(offset).limit(limit)
-        rows = await cursor.to_list(length=limit)
+        # Each fill once (#1034): the dedupe needs every row of an order, so the window is read whole (capped
+        # like the summary) and paged after it; total counts the deduped fills.
+        # shortcut: an order whose rows straddle the window edge is deduped on the rows inside it only.
+        cursor = collection.find(query).sort("timestamp", -1).limit(_SUMMARY_MAX_FILLS)
+        raw = await cursor.to_list(length=_SUMMARY_MAX_FILLS)
     except Exception as exc:
         logger.error("system trades: read failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail="trades read failed") from exc
+    fills = drop_order_level_fills(raw)
+    total = len(fills)
+    rows = fills[offset : offset + limit]
 
     return {
         "trades": [_serialize_trade(r) for r in rows],
@@ -153,6 +158,7 @@ async def get_system_trades(
             "offset": offset,
             "has_next": offset + len(rows) < total,
             "has_previous": offset > 0,
+            "truncated": len(raw) >= _SUMMARY_MAX_FILLS,
         },
         "filters": {
             "strategy_id": strategy_id,

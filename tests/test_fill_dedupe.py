@@ -274,3 +274,25 @@ async def test_non_fill_events_do_not_evict_booked_fill_ids(monkeypatch):
         await pub.on_persisted(placed)
     await pub.on_persisted(fill)  # a redelivery after the non-fill churn
     assert pub.calculator.position_summary()[0]["long_qty"] == pytest.approx(1.0)
+
+
+def test_slippage_report_counts_a_flagged_legacy_and_trade_pair_once():
+    from data_manager.services.slippage_report import build_report
+
+    legacy = _row(
+        "E1",
+        "buy",
+        1.0,
+        100.0,
+        0,
+        reason="user_data_stream_fill",
+        slippage_bp=4.0,
+        payload={"trade_id": "7", "regime_at_fill": "trend"},
+    )
+    flagged = {
+        **legacy,
+        "payload": {**legacy["payload"], "legacy_check_failed": True},
+    }
+    report = build_report([legacy, flagged], {})
+    assert report["fills_considered"] == 1
+    assert report["overall"]["count"] == 1

@@ -352,6 +352,13 @@ SLIPPAGE_FILL_PROJECTION: dict[str, int] = {
     "payload.slippage_bp": 1,
     "payload.intended_price": 1,
     "payload.regime_at_fill": 1,
+    # fill_dedupe books each fill once (#1034).
+    "order_id": 1,
+    "reason": 1,
+    "fill_qty": 1,
+    "fill_quantity": 1,
+    "qty": 1,
+    "payload.trade_id": 1,
 }
 #: Fields ``slippage_report.regime_time`` and ``RegimeTimeline`` read from an ``analytics_<pair>_regime`` doc.
 REGIME_DOC_PROJECTION: dict[str, int] = {
