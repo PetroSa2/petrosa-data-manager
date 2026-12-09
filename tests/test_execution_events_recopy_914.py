@@ -81,13 +81,27 @@ class FakeCollection:
 
     def find(self, query, **kwargs):
         self.queries.append(query)
-        cutoff = query["received_at"]["$lt"]
         skipped = set(query.get("_id", {}).get("$nin", []))
+        if query["received_at"] is None:  # the timestamp fallback (#893)
+            cursor = _Cursor(
+                [
+                    d
+                    for d in self.documents
+                    if "mysql_copied_at" not in d
+                    and d.get("received_at") is None
+                    and d["timestamp"] < query["timestamp"]["$lt"]
+                    and d["_id"] not in skipped
+                ]
+            )
+            self.cursors.append(cursor)
+            return cursor
+        cutoff = query["received_at"]["$lt"]
         floor = query["received_at"].get("$gte")
         found = [
             d
             for d in self.documents
             if "mysql_copied_at" not in d
+            and d.get("received_at") is not None
             and d["received_at"] < cutoff
             and d["_id"] not in skipped
             and (floor is None or d["received_at"] >= floor)
@@ -333,7 +347,8 @@ async def test_without_mysql_nothing_runs_and_the_skipped_ids_are_excluded_next_
     assert job._is_leader() is True
     assert await job.run_once(now=NOW) == 0
     assert await job.run_once(now=NOW) == 0
-    assert collection.queries[1]["_id"] == {"$nin": ["bad:filled"]}
+    scans = [q for q in collection.queries if q["received_at"] is not None]
+    assert scans[1]["_id"] == {"$nin": ["bad:filled"]}
 
     manager.mysql_adapter = None
     assert await job.run_once(now=NOW) == 0
@@ -341,7 +356,9 @@ async def test_without_mysql_nothing_runs_and_the_skipped_ids_are_excluded_next_
         strategy_id="s", order_id="o", event_type="filled", timestamp=NOW
     )
     await ExecutionEventsConsumer(db_manager=manager)._dual_write_mysql(event)
-    assert len(collection.queries) == 2
+    assert (
+        len(collection.queries) == 4
+    )  # two runs, each a scan plus the timestamp fallback
 
 
 def _recopy_counter(reason):
@@ -429,8 +446,9 @@ async def test_a_row_mysql_rejects_is_skipped_once_and_the_rest_are_copied(caplo
 
     caplog.clear()
     assert await job.run_once(now=NOW) == 0
-    assert collection.queries[-1]["received_at"]["$gte"] == docs[0]["received_at"]
-    assert collection.queries[-1]["_id"] == {"$nin": ["o0:filled"]}
+    scan = [q for q in collection.queries if q["received_at"] is not None][-1]
+    assert scan["received_at"]["$gte"] == docs[0]["received_at"]
+    assert scan["_id"] == {"$nin": ["o0:filled"]}
     assert not caplog.records
     assert docs[0] == {k: v for k, v in docs[0].items() if k != "mysql_copied_at"}
 
@@ -791,3 +809,54 @@ async def test_the_recopy_job_asks_the_adapter_to_spare_the_breaker():
     manager, _ = _manager([_document("a:filled", 5000)], mysql)
     await ExecutionEventsRecopy(manager).run_once(now=NOW)
     assert mysql.spare_flags == [True]
+
+
+@pytest.mark.asyncio
+async def test_document_without_received_at_is_copied_by_timestamp():
+    """#893: imported history has no received_at; the recopy falls back to timestamp, so the TTL can expire it."""
+    old = _document("o1:filled", 3600)
+    del old["received_at"]
+    fresh = _document("o2:filled", 10)
+    del fresh["received_at"]
+    normal = _document("o3:filled", 3600)
+    mysql = FakeMysql()
+    manager, collection = _manager([old, fresh, normal], mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    assert await job.run_once(now=NOW) == 2
+    assert sorted(mysql.rows) == ["o1:filled", "o3:filled"]
+    assert "mysql_copied_at" in old and "mysql_copied_at" in normal
+    assert "mysql_copied_at" not in fresh  # inside the grace period
+    assert collection.cursors[-1].sort_args == ("timestamp", 1)
+
+
+@pytest.mark.asyncio
+async def test_timestamp_fallback_waits_for_a_full_received_at_batch(monkeypatch):
+    monkeypatch.setattr(mod, "RECOPY_BATCH", 2)
+    docs = [_document(f"o{i}:filled", 4000 - i) for i in range(2)]
+    legacy = _document("old:filled", 9000)
+    del legacy["received_at"]
+    manager, collection = _manager([*docs, legacy], FakeMysql())
+    job = ExecutionEventsRecopy(manager)
+
+    assert await job.run_once(now=NOW) == 2
+    assert len(collection.queries) == 1  # a full batch: no fallback read
+    assert await job.run_once(now=NOW) == 1
+    assert "mysql_copied_at" in legacy
+
+
+@pytest.mark.asyncio
+async def test_rejected_document_without_received_at_is_skipped_once():
+    bad = _document("bad:filled", 3600)
+    del bad["received_at"]
+    mysql = FakeMysql()
+    mysql.reject = {"bad:filled"}
+    manager, collection = _manager([bad], mysql)
+    job = ExecutionEventsRecopy(manager)
+
+    assert await job.run_once(now=NOW) == 0
+    assert job._fallback_skip == {"bad:filled"}
+    assert job._cursor is None
+    assert await job.run_once(now=NOW) == 0
+    assert collection.queries[-1]["_id"] == {"$nin": ["bad:filled"]}
+    assert "mysql_copied_at" not in bad
