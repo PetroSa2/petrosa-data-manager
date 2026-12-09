@@ -23,7 +23,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/trading/pending-entries")
 _ID = Path(..., pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
 _FIELD = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-Status = Literal["submitting", "pending", "placing", "done", "dropped"]
+Status = Literal[
+    "submitting", "pending", "placing", "needs_protection", "done", "dropped"
+]
 
 
 class PendingEntryCreate(BaseModel):
@@ -138,7 +140,13 @@ async def patch_pending_entry(
 @router.get("")
 async def list_pending_entries(
     status: Literal[
-        "open", "submitting", "pending", "placing", "done", "dropped"
+        "open",
+        "submitting",
+        "pending",
+        "placing",
+        "needs_protection",
+        "done",
+        "dropped",
     ] = Query("open"),
     limit: int = Query(1000, ge=1, le=5000),
     after: str | None = Query(None, max_length=128),

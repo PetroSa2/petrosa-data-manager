@@ -13,7 +13,9 @@ from data_manager.db.repositories.base_repository import BaseRepository
 PENDING_ENTRIES_COLLECTION = "pending_entries"
 # done and dropped rows are only history; a native TTL index removes them 7 days after _ttl_done_at is stamped.
 PENDING_ENTRIES_DONE_TTL_SECONDS = 7 * 86400
-OPEN_STATUSES = ("submitting", "pending", "placing")
+# needs_protection: legs could not be placed (or the entry cannot be matched to the exchange); the position may be
+# unprotected, so the row stays open until the exchange confirms legs or a flat position.
+OPEN_STATUSES = ("submitting", "pending", "placing", "needs_protection")
 TERMINAL_STATUSES = ("done", "dropped")
 ALL_STATUSES = OPEN_STATUSES + TERMINAL_STATUSES
 
@@ -21,9 +23,10 @@ ALL_STATUSES = OPEN_STATUSES + TERMINAL_STATUSES
 # Lifecycle graph. Terminal states never reopen (a reopen would also leave _ttl_done_at set, so a live entry would
 # expire). placing -> placing is the stale-lease re-claim; it is only safe with the version guard.
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
-    "submitting": frozenset({"pending", "dropped"}),
+    "submitting": frozenset({"pending", "dropped", "needs_protection"}),
     "pending": frozenset({"placing", "done", "dropped"}),
-    "placing": frozenset({"placing", "pending", "done", "dropped"}),
+    "placing": frozenset({"placing", "pending", "done", "dropped", "needs_protection"}),
+    "needs_protection": frozenset({"placing", "done", "dropped"}),
     "done": frozenset(),
     "dropped": frozenset(),
 }

@@ -318,3 +318,22 @@ async def test_valid_nested_order_is_accepted(repo):
         ),
     )
     assert out["created"] is True
+
+
+@pytest.mark.asyncio
+async def test_needs_protection_stays_open_and_can_be_reclaimed_or_closed(repo):
+    await _put("cid-1")
+    await routes.patch_pending_entry("cid-1", _patch("pending", "placing", 1))
+    held = await routes.patch_pending_entry(
+        "cid-1", _patch("placing", "needs_protection", 2, reason="legs_failed")
+    )
+    listed = await routes.list_pending_entries(status="open", limit=10, after=None)
+    assert [e["client_order_id"] for e in listed["entries"]] == ["cid-1"]
+    assert "_ttl_done_at" not in held["entry"]
+    again = await routes.patch_pending_entry(
+        "cid-1", _patch("needs_protection", "placing", held["entry"]["version"])
+    )
+    closed = await routes.patch_pending_entry(
+        "cid-1", _patch("placing", "done", again["entry"]["version"])
+    )
+    assert closed["entry"]["status"] == "done"
