@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from statistics import mean, median
 from typing import Any
 
+from data_manager.services.fill_dedupe import drop_order_level_fills
+
 FILL_EVENT_TYPES = frozenset({"filled", "partial_fill"})
 NO_REGIME = "no_regime"
 ROLES = ("entry", "exit")
@@ -143,7 +145,7 @@ def build_report(
     without_time = 0
     without_regime = 0
     considered = 0
-    for row in fills:
+    for row in drop_order_level_fills(list(fills)):  # each fill once (#1034)
         if row.get("event_type") not in FILL_EVENT_TYPES:
             continue
         if role and fill_role(row) != role:

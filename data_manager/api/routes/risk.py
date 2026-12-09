@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Query
 import constants
 import data_manager.api.app as api_module
 from data_manager.services import risk_inputs as ri
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.report_precompute import record_report_stage
 from data_manager.services.round_book import FILL_EVENT_TYPES, RoundBook, _when
 
@@ -133,7 +134,8 @@ def strategy_holding_times(
     closed round in the window: no number is made up."""
     book = RoundBook()
     for row in sorted(
-        fills, key=lambda r: _when(r) or datetime.min.replace(tzinfo=UTC)
+        drop_order_level_fills(fills),
+        key=lambda r: _when(r) or datetime.min.replace(tzinfo=UTC),
     ):
         book.apply(row)
     report = book.report(now=now, window_days=window_days)

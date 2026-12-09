@@ -10,12 +10,17 @@ These read the system execution audit trail produced by tradeengine → NATS
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
 import data_manager.api.app as api_module
+from data_manager.services.fill_dedupe import (
+    drop_order_level_fills,
+    is_order_level_fill,
+    is_per_trade_fill,
+)
 from data_manager.services.pnl_calculator import PnlCalculator
 
 logger = logging.getLogger(__name__)
@@ -27,6 +32,32 @@ _FILL_TYPES = ("filled", "partial_fill")
 # PnL replay needs the whole ordered fill stream, so the summary cannot paginate.
 # Cap the scan instead of letting a wide window pull the collection into memory.
 _SUMMARY_MAX_FILLS = 50_000
+
+
+# Fill rows of one page's orders read for the dedupe; a page holds at most 1000 orders of a few rows each.
+_SIBLING_MAX_FILLS = 10_000
+
+
+def _dedupe_page(
+    page: list[dict[str, Any]], siblings: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The page rows that book a fill, deduped against all fill rows of their orders (#1034).
+
+    ``total`` and paging stay on the stored rows, so a page can hold fewer rows than ``limit``: a row whose
+    fill is booked by another row (an order-level row covered by its trades, or the second copy of one trade,
+    kept on whichever page the first copy sorts) is left out. Every page decides with the same sibling set and
+    order, so a fill shows on exactly one page.
+    """
+    kept = {r.get("_id", id(r)): r for r in drop_order_level_fills(siblings)}
+    sibling_keys = {r.get("_id", id(r)) for r in siblings}
+    out: list[dict[str, Any]] = []
+    for row in page:
+        key = row.get("_id", id(row))
+        if key not in sibling_keys:
+            out.append(row)  # no order id: nothing to dedupe against
+        elif key in kept:
+            out.append(kept[key])
+    return out
 
 
 def _serialize_trade(row: dict[str, Any]) -> dict[str, Any]:
@@ -45,10 +76,23 @@ def _serialize_trade(row: dict[str, Any]) -> dict[str, Any]:
     timestamp = row.get("timestamp")
     if isinstance(timestamp, datetime):
         timestamp = timestamp.isoformat()
+    trade_id = row.get("trade_id")
+    if trade_id is None:
+        trade_id = (row.get("payload") or {}).get("trade_id")
     return {
         "decision_id": row.get("decision_id"),
         "strategy_id": row.get("strategy_id"),
         "order_id": row.get("order_id"),
+        "trade_id": trade_id,
+        # "trade": one exchange trade; "order": the whole order, also covered by its "trade" rows when both
+        # exist (#1034). Book an order from its trade rows and only the rest of its order row.
+        "fill_kind": (
+            "trade"
+            if is_per_trade_fill(row)
+            else "order"
+            if is_order_level_fill(row)
+            else None
+        ),
         "event_type": row.get("event_type"),
         "symbol": row.get("symbol"),
         "side": row.get("side"),
@@ -96,6 +140,9 @@ async def get_system_trades(
     end_date: datetime | None = Query(
         None, description="Exclusive end of the trade window (UTC)"
     ),
+    day: date | None = Query(
+        None, description="One UTC day (YYYY-MM-DD); overrides start_date/end_date"
+    ),
     limit: int = Query(100, ge=1, le=1000, description="Max trades to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
 ) -> dict[str, Any]:
@@ -106,6 +153,9 @@ async def get_system_trades(
     if mongodb is None:
         raise HTTPException(status_code=503, detail="MongoDB not available")
 
+    if day is not None:
+        start_date = datetime.combine(day, time.min, tzinfo=UTC)
+        end_date = start_date + timedelta(days=1)
     query = _build_fill_query(
         strategy_id=strategy_id,
         symbol=symbol,
@@ -115,11 +165,32 @@ async def get_system_trades(
     collection = mongodb.db["execution_events"]
     try:
         total = await collection.count_documents(query)
-        cursor = collection.find(query).sort("timestamp", -1).skip(offset).limit(limit)
-        rows = await cursor.to_list(length=limit)
+        cursor = (
+            collection.find(query)
+            .sort([("timestamp", -1), ("_id", 1)])
+            .skip(offset)
+            .limit(limit)
+        )
+        page = await cursor.to_list(length=limit)
+        # Each fill once (#1034): dedupe the page against every fill row of its orders, wherever they are.
+        order_ids = sorted({str(r["order_id"]) for r in page if r.get("order_id")})
+        siblings: list[dict[str, Any]] = []
+        if order_ids:
+            sibling_cursor = (
+                collection.find(
+                    {
+                        "event_type": {"$in": list(_FILL_TYPES)},
+                        "order_id": {"$in": order_ids},
+                    }
+                )
+                .sort([("timestamp", -1), ("_id", 1)])
+                .limit(_SIBLING_MAX_FILLS)
+            )
+            siblings = await sibling_cursor.to_list(length=_SIBLING_MAX_FILLS)
     except Exception as exc:
         logger.error("system trades: read failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail="trades read failed") from exc
+    rows = _dedupe_page(page, siblings)
 
     return {
         "trades": [_serialize_trade(r) for r in rows],
@@ -127,8 +198,10 @@ async def get_system_trades(
             "total": total,
             "limit": limit,
             "offset": offset,
-            "has_next": offset + len(rows) < total,
+            "has_next": offset + len(page) < total,
             "has_previous": offset > 0,
+            # The sibling read hit its cap, so the page may still hold a row booked elsewhere.
+            "truncated": len(siblings) >= _SIBLING_MAX_FILLS,
         },
         "filters": {
             "strategy_id": strategy_id,
@@ -171,7 +244,7 @@ async def get_system_trades_summary(
             .sort("timestamp", 1)
             .limit(_SUMMARY_MAX_FILLS)
         )
-        rows = await cursor.to_list(length=_SUMMARY_MAX_FILLS)
+        rows = drop_order_level_fills(await cursor.to_list(length=_SUMMARY_MAX_FILLS))
     except Exception as exc:
         logger.error("system trades summary: read failed: %s", exc, exc_info=True)
         raise HTTPException(

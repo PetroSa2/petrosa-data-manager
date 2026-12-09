@@ -16,6 +16,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException, Query
 
 import data_manager.api.app as api_module
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import PnlCalculator
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ async def get_pnl(
         raise HTTPException(status_code=500, detail="pnl read failed") from exc
 
     calc = PnlCalculator()
-    for row in rows:
+    for row in drop_order_level_fills(rows):
         calc.apply_fill(row)
 
     if scope == SCOPE_STRATEGY:

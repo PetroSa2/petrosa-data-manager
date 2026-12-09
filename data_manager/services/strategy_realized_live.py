@@ -25,6 +25,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.strategy_stats_exchange import _as_utc
 from data_manager.services.strategy_stats_snapshot_store import COLLECTION
 
@@ -60,6 +61,7 @@ def _sum_fills(rows: list[dict[str, Any]]) -> dict[str, float]:
     shortcut: a covered event is dropped whole (its pnl is not split per trade), and tradeengine does not publish
     trade ids on fill events yet, so id-less events still add up; upgrade when it sends ``payload.trade_ids``.
     """
+    rows = drop_order_level_fills(rows)
     ids = [_trade_ids(r) for r in rows]
     by_order: dict[Any, list[int]] = {}
     for i, r in enumerate(rows):
@@ -168,6 +170,13 @@ class RealizedLiveRefresh:
                         "pnl": 1,
                         "payload.trade_ids": 1,
                         "payload.trade_id": 1,
+                        # fill_dedupe needs these to book an order once (#1034).
+                        "event_type": 1,
+                        "reason": 1,
+                        "fill_qty": 1,
+                        "fill_quantity": 1,
+                        "qty": 1,
+                        "payload.reduce_only": 1,
                     },
                 )
                 .to_list(None)  # no row cap: a cap would silently undercount

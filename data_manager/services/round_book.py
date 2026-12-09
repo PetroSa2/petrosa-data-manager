@@ -25,6 +25,7 @@ from decimal import Decimal, InvalidOperation
 from statistics import median
 from typing import Any
 
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.fill_side import legacy_exit_side, order_side
 
 FILL_EVENT_TYPES = frozenset({"filled", "partial_fill"})
@@ -1206,7 +1207,9 @@ def replay_book(
     book = RoundBook()
     if exchange_history:
         book.set_cut_over(exchange_history.get("cut_over_ms"))
-    fills = [row for row in rows if row.get("event_type") in REPLAY_EVENT_TYPES]
+    fills = drop_order_level_fills(
+        [row for row in rows if row.get("event_type") in REPLAY_EVENT_TYPES]
+    )
     merged = fills + build_synthetic_exits(fills, exchange_history)
     for row in sorted(
         merged, key=lambda row: _when(row) or datetime.min.replace(tzinfo=UTC)

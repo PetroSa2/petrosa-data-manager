@@ -728,3 +728,56 @@ async def test_same_trade_id_on_another_symbol_stays_unstamped(tmp_path: Path):
 
     assert collection.stamped == ["a"]
     assert result["trade_id_conflicts"] == 1
+
+
+class KeyedMysql:
+    """Insert-only on event_key as MySQLAdapter does, with its order_id:event_type fallback (#1034)."""
+
+    def __init__(self):
+        self.rows: dict[str, object] = {}
+
+    def write_batch(
+        self, models, collection, batch_size, *, insert_only=False, natural_key=None
+    ):
+        inserted = duplicates = 0
+        for model in models:
+            record = model.model_dump()
+            key = record.get("event_key") or (
+                f"{record['order_id']}:{record['event_type']}"
+            )
+            if key in self.rows:
+                duplicates += 1
+            else:
+                self.rows[key] = model
+                inserted += 1
+        return WriteResult(inserted=inserted, duplicates=duplicates)
+
+
+@pytest.mark.asyncio
+async def test_per_trade_fills_of_one_order_all_reach_mysql_before_the_stamp():
+    """#1034: the MySQL event_key is the Mongo _id, so trade-keyed fills of one order are separate rows."""
+    ids = [
+        "BTCUSDT:order-1:1:filled",
+        "BTCUSDT:order-1:2:filled",
+        "ETHUSDT:order-1:1:filled",
+    ]
+    collection = Collection(
+        [{**event(), "_id": doc_id, "symbol": doc_id.split(":")[0]} for doc_id in ids]
+    )
+    mysql = KeyedMysql()
+
+    result = await copy_collection(
+        collection,
+        mysql,
+        "execution_events",
+        batch_size=10,
+        apply=True,
+        checkpoint={},
+        checkpoint_path=None,
+        since=None,
+        until=None,
+    )
+
+    assert sorted(mysql.rows) == sorted(ids)
+    assert result["inserted"] == 3 and result["duplicates"] == 0
+    assert sorted(collection.stamped) == sorted(ids)

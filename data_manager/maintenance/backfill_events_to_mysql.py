@@ -17,10 +17,10 @@ import constants
 from data_manager.db.mongodb_adapter import MongoDBAdapter
 from data_manager.db.mysql_adapter import MySQLAdapter
 from data_manager.models.alert import AlertEvent
-from data_manager.models.execution_event import ExecutionEvent
+from data_manager.models.execution_event import ExecutionEvent, KeyedExecutionEvent
 from data_manager.models.intent import IntentEvent
 from data_manager.models.market_data import FundingRate
-from data_manager.models.pnl_event import PnlEvent
+from data_manager.models.pnl_event import KeyedPnlEvent, PnlEvent
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,11 @@ EVENT_SPECS: tuple[tuple[str, type[Any]], ...] = (
     ("alerts", AlertEvent),
     ("funding_rates", FundingRate),
 )
+
+KEYED_MODELS: dict[str, type[Any]] = {
+    "execution_events": KeyedExecutionEvent,
+    "pnl_events": KeyedPnlEvent,
+}
 
 
 async def backfill_collection(
@@ -55,7 +60,13 @@ async def backfill_collection(
             document = dict(document)
             doc_id = document.pop("_id", None)
             try:
-                models.append(model_factory(**document))
+                if collection in KEYED_MODELS and doc_id is not None:
+                    # The MySQL event_key is the Mongo _id, as in the live copy (#1034).
+                    models.append(
+                        KEYED_MODELS[collection](**document, event_key=str(doc_id))
+                    )
+                else:
+                    models.append(model_factory(**document))
                 ids.append(doc_id)
             except Exception:
                 logger.warning(

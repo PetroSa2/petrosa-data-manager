@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -56,6 +57,17 @@ except ImportError:  # Python 3.10 compatibility
 
 from data_manager.models.execution_event import ExecutionEvent
 from data_manager.models.pnl_event import PnlEvent
+from data_manager.services.fill_dedupe import (
+    QTY_TOLERANCE,
+    drop_order_level_fills,
+    execution_event_id,
+    fill_qty,
+    is_order_level_fill,
+    is_per_trade_fill,
+    order_key,
+    order_level_remainder,
+    scoped_fill_id,
+)
 from data_manager.services.pnl_calculator import PnlCalculator
 
 logger = logging.getLogger(__name__)
@@ -69,6 +81,9 @@ class NatsClientLike(Protocol):
 
 # Mirrors `data_manager/models/execution_event.py:KNOWN_EVENT_TYPES`.
 _FILL_EVENT_TYPES = frozenset({"filled", "partial_fill"})
+
+
+_ORDER_FILLS_CAP = 10_000
 
 
 class PnlEventPublisher:
@@ -87,6 +102,12 @@ class PnlEventPublisher:
     ) -> None:
         self._nats_client = nats_client
         self._calculator = calculator if calculator is not None else PnlCalculator()
+        # Per order: [per-trade qty booked, order-level qty booked], so a live order is booked once (#1034).
+        # shortcut: in memory and capped at _ORDER_FILLS_CAP orders; an order older than that is not deduped live.
+        self._order_fills: OrderedDict[str, list[float]] = OrderedDict()
+        # Event ids already booked live: the hook also runs for a redelivery (duplicate key) (#1034).
+        # shortcut: in memory and capped at _ORDER_FILLS_CAP ids; an older redelivery would be booked again.
+        self._seen_events: OrderedDict[str, None] = OrderedDict()
         self._subject_prefix = subject_prefix.rstrip(".")
 
     @property
@@ -102,11 +123,59 @@ class PnlEventPublisher:
         the count of rows that actually moved lot state (non-`None`
         `apply_fill` impacts).
         """
-        applied = 0
         for row in events:
+            self._track(row)
+            if row.get("_id") and row.get("event_type") in _FILL_EVENT_TYPES:
+                self._seen_events[str(row["_id"])] = None
+                # A fill stored under its pre-#1034 id is redelivered under its symbol-scoped id.
+                scoped = scoped_fill_id(row)
+                if scoped is not None:
+                    self._seen_events[scoped] = None
+        while len(self._seen_events) > _ORDER_FILLS_CAP:
+            self._seen_events.popitem(last=False)
+        applied = 0
+        for row in drop_order_level_fills(events):
             if self._calculator.apply_fill(row) is not None:
                 applied += 1
         return applied
+
+    def _track(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Record one fill row against its order; return the part of it not yet booked (None: all booked)."""
+        per_trade = is_per_trade_fill(row)
+        if not per_trade and not is_order_level_fill(row):
+            return row
+        key = ":".join(order_key(row))
+        seen = self._order_fills.setdefault(key, [0.0, 0.0])
+        self._order_fills.move_to_end(key)
+        while len(self._order_fills) > _ORDER_FILLS_CAP:
+            self._order_fills.popitem(last=False)
+        qty = fill_qty(row)
+        if not per_trade:
+            out = order_level_remainder(row, seen[0])
+            seen[1] = max(seen[1], qty)
+            return out
+        covered = min(qty, max(0.0, seen[1] - seen[0]))
+        seen[0] += qty
+        if covered <= 0:
+            return row
+        remainder = qty - covered
+        if remainder <= QTY_TOLERANCE * max(1.0, qty):
+            return None
+        return {**row, "fill_qty": remainder, "fill_quantity": remainder}
+
+    def _live_fill(self, event: ExecutionEvent) -> dict[str, Any] | None:
+        """The live fill to book: an order already booked by its other kind of fill rows only adds the rest."""
+        row = _event_to_fill(event)
+        probe = {
+            **row,
+            "order_id": event.order_id,
+            "reason": event.reason,
+            "payload": event.payload,
+        }
+        out = self._track(probe)
+        if out is None:
+            return None
+        return {key: out.get(key) for key in row}
 
     async def on_persisted(self, event: ExecutionEvent) -> None:
         """The hook bound to `ExecutionEventsConsumer(on_persisted=...)`.
@@ -116,7 +185,18 @@ class PnlEventPublisher:
         ignores non-fill events. Logs (but does not raise) NATS publish
         errors so the consumer's main path stays clean.
         """
-        impact = self._calculator.apply_fill(_event_to_fill(event))
+        if event.event_type not in _FILL_EVENT_TYPES:
+            return  # only fill ids go in the seen-set, so other events cannot evict them
+        event_id = execution_event_id(event)
+        if event_id in self._seen_events:
+            return
+        self._seen_events[event_id] = None
+        while len(self._seen_events) > _ORDER_FILLS_CAP:
+            self._seen_events.popitem(last=False)
+        fill = self._live_fill(event)
+        if fill is None:
+            return
+        impact = self._calculator.apply_fill(fill)
         if impact is None:
             return
 
@@ -126,6 +206,8 @@ class PnlEventPublisher:
 
         subject = f"{self._subject_prefix}.{event.strategy_id}"
         body = pnl_event.model_dump(mode="json", exclude_none=True)
+        # The source fill's id makes the pnl row identity unique per fill, and equal across pods (#1034).
+        body["execution_event_id"] = event_id
         try:
             payload = json.dumps(body, default=_json_default).encode()
             await self._nats_client.publish(subject, payload)

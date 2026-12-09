@@ -27,7 +27,7 @@ from data_manager.consumer.execution_events_consumer import (
 from data_manager.db.repositories.funding_repository import FundingRateMySQLRow
 from data_manager.maintenance.copy_historic_trading_history import _timestamp
 from data_manager.models.market_data import FundingRate
-from data_manager.models.pnl_event import PnlEvent
+from data_manager.models.pnl_event import KeyedPnlEvent, PnlEvent
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +46,13 @@ RECOPY_INDEX_NAME = "mysql_copied_at_timestamp"
 RECOPY_INDEX_KEYS = [("mysql_copied_at", 1), ("timestamp", 1)]
 
 
-def _pnl_model(document: dict[str, Any]) -> PnlEvent:
-    return PnlEvent(**{k: v for k, v in document.items() if k in PnlEvent.model_fields})
+def _pnl_model(document: dict[str, Any]) -> KeyedPnlEvent:
+    # The MySQL event_key is the Mongo _id, as in the live copy: the decision:kind:timestamp fallback would
+    # fold two fills of one decision at one instant into one row (#1034).
+    return KeyedPnlEvent(
+        **{k: v for k, v in document.items() if k in PnlEvent.model_fields},
+        event_key=str(document["_id"]),
+    )
 
 
 def _funding_row(document: dict[str, Any]) -> FundingRateMySQLRow:

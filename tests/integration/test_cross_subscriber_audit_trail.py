@@ -153,6 +153,22 @@ class _FakeMongoCollection:
 
         return _InsertOneResult()
 
+    async def find_one(self, query: dict[str, Any], *_args: Any) -> Any:
+        # The legacy-id lookups (#1034) ask for one exact _id.
+        return next((d for d in self.docs if d.get("_id") == query.get("_id")), None)
+
+    def find(self, query: dict[str, Any], *_args: Any) -> Any:
+        import re
+
+        pattern = re.compile(query["_id"]["$regex"])
+        found = [d for d in self.docs if pattern.match(str(d.get("_id")))]
+
+        class _Cursor:
+            async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+                return found
+
+        return _Cursor()
+
 
 class _FakeMongoDB:
     def __init__(self) -> None:
@@ -443,7 +459,7 @@ async def test_three_leg_round_trip_joins_by_decision_id(
     # Per-collection identity: each subscriber writes the expected primary key.
     assert intents[0]["_id"] == INTENT_ID
     assert decisions[0]["_id"] == DECISION_ID
-    assert executions[0]["_id"] == f"{ORDER_ID}:filled"
+    assert executions[0]["_id"] == f"{SYMBOL}:{ORDER_ID}:filled"
 
     # Round-trip latency requirement from the acceptance criteria.
     assert elapsed < 5.0, f"round-trip took {elapsed:.2f}s"
