@@ -2094,6 +2094,9 @@ def test_round_exchange_history_groups_the_series_and_finds_the_cut_over():
     assert [s["as_of_ms"] for s in history["snapshots"]] == [1_000, 2_000, 3_000]
     assert history["snapshots"][1]["rows"][0]["mark_price"] == "110"
 
+    from data_manager.db.repositories import ledger_repository
+
+    ledger_repository._EXCHANGE_HISTORY_CHECKPOINTS.clear()  # a cold read loads the whole series
     version, combined_history = repo.round_exchange_history_with_version()
     assert len(calls) == 2
     assert version == (1_000, 3_000, 3)
