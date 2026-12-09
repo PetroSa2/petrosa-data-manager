@@ -30,6 +30,7 @@ jobs:
       # explicitly instead of a narrower ratchet that would need repeated
       # manual bumps as coverage naturally grows.
       coverage-threshold: '40'
+      mypy-ratchet: true
     secrets: inherit
 
   lock-drift:
