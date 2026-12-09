@@ -254,14 +254,15 @@ async def run(args: argparse.Namespace) -> list[dict[str, Any]]:
         until = _timestamp(args.until) if args.until else None
         results = []
         for name in selected:
+            collection_handle = mongo.db[name]
             if args.apply:
                 # Backs the (timestamp, _id) sort and resume filter; idempotent.
-                await mongo.db[name].create_index(
+                await collection_handle.create_index(
                     [("timestamp", 1), ("_id", 1)], name="timestamp_id", background=True
                 )
             results.append(
                 await copy_collection(
-                    mongo.db[name],
+                    collection_handle,
                     mysql,
                     name,
                     batch_size=args.batch_size,

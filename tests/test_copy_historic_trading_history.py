@@ -616,7 +616,9 @@ async def test_failed_batch_stays_unstamped_and_checkpoint_does_not_move(
 async def test_stamped_document_matches_the_ttl_partial_filter():
     from data_manager.persistence_registry import ttl_policy_for_collection
 
-    pfe = ttl_policy_for_collection("trades_BTCUSDT").partial_filter_expression
+    policy = ttl_policy_for_collection("trades_BTCUSDT")
+    assert policy is not None
+    pfe = policy.partial_filter_expression
     assert pfe == {"mysql_copied_at": {"$exists": True}}
     doc = {"_id": "t1"}
     assert (
