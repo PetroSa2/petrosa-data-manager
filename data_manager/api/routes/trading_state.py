@@ -110,6 +110,7 @@ class TradingDocument(BaseModel):
 
 class DailyPnlRequest(BaseModel):
     daily_pnl: float
+    daily_loss_base: float | None = None
 
 
 def _repo() -> TradingStateRepository:
@@ -467,10 +468,9 @@ async def replace_position(position_id: str, body: TradingDocument):
 @_database_errors_as_503
 async def patch_position(position_id: str, body: TradingDocument):
     repo = _repo()
-    if not await repo.get_position(position_id):
-        raise HTTPException(status_code=404, detail="position not found")
     data = body.model_dump(exclude_none=True)
-    await repo.update_position(position_id, data)
+    if not await repo.patch_open_position(position_id, data):
+        raise HTTPException(status_code=404, detail="open position not found")
     _schedule_mysql_copy()
     return {"position_id": position_id, **data}
 
@@ -552,6 +552,9 @@ async def put_daily_pnl(date_value: date, body: DailyPnlRequest):
         "daily_pnl": body.daily_pnl,
         "updated_at": datetime.now(UTC),
     }
+    if body.daily_loss_base is not None:
+        # Omitted or null keeps the stored base: $set only touches present keys.
+        data["daily_loss_base"] = body.daily_loss_base
     result = await _repo().put_daily_pnl(date_value.isoformat(), data)
     _schedule_mysql_copy()
     return result
