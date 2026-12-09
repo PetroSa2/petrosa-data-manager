@@ -979,3 +979,44 @@ async def test_redelivered_fill_reaches_the_live_pnl_hook_once(mock_db_manager):
         await consumer._process_message(_build_msg(body))
     summary = publisher.calculator.position_summary()
     assert [p["long_qty"] for p in summary] == [pytest.approx(1.0)]
+
+
+@pytest.mark.asyncio
+async def test_pre_rollout_fill_redelivered_after_rollout_is_a_duplicate(
+    mock_db_manager,
+):
+    """#1034: a stream fill stored as order_id:event_type before the rollout is not stored or booked again."""
+    from pymongo.errors import DuplicateKeyError
+
+    from data_manager.services.pnl_publisher import PnlEventPublisher
+
+    legacy_body = _exec_payload(
+        reason="user_data_stream_fill", trade_id="1", fill_qty=1.0, pnl=None
+    )
+    legacy = ExecutionEvent.from_nats_message(legacy_body).model_dump()
+    legacy["_id"] = "ord_abc123:filled"
+    stored: dict[str, dict] = {legacy["_id"]: legacy}
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored[doc["_id"]] = doc
+
+    async def find_one(query, *_a):
+        return stored.get(query["_id"])
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    collection.find_one = AsyncMock(side_effect=find_one)
+    publisher = PnlEventPublisher(nats_client=MagicMock(publish=AsyncMock()))
+    publisher.replay_history(list(stored.values()))
+    consumer = ExecutionEventsConsumer(
+        db_manager=mock_db_manager, on_persisted=publisher.on_persisted
+    )
+    await consumer._process_message(_build_msg(legacy_body))  # the redelivery
+    assert list(stored) == ["ord_abc123:filled"]
+    # The trade the old key dropped is stored now.
+    await consumer._process_message(_build_msg({**legacy_body, "trade_id": "2"}))
+    assert sorted(stored) == ["ord_abc123:2:filled", "ord_abc123:filled"]
+    summary = publisher.calculator.position_summary()
+    assert [p["long_qty"] for p in summary] == [pytest.approx(2.0)]

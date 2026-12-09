@@ -39,7 +39,12 @@ from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
-from data_manager.services.fill_dedupe import execution_event_id
+from data_manager.services.fill_dedupe import (
+    execution_event_id,
+    legacy_fill_id,
+    per_trade_fill_id,
+    trade_id_of,
+)
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
 
@@ -552,6 +557,10 @@ class ExecutionEventsConsumer:
             # An order-level fill and the per-trade fills of the same order are all stored (and copied to
             # MySQL); readers book the order once through fill_dedupe, so no check-then-write race (#1034).
             collection = adapter.db[EXECUTION_EVENTS_COLLECTION]
+            if await self._stored_under_legacy_id(collection, doc):
+                # A fill acked before #1034 and redelivered after the rollout: already stored (and copied).
+                self._last_persist_was_insert = False
+                return True
             try:
                 await collection.insert_one(doc)
                 self._last_persist_was_insert = True
@@ -571,6 +580,28 @@ class ExecutionEventsConsumer:
                 f"{event.order_id}:{event.event_type}: {e}"
             )
             return False
+
+    @staticmethod
+    async def _stored_under_legacy_id(collection: Any, doc: dict[str, Any]) -> bool:
+        """True when this stream fill is already stored under its pre-#1034 ``order_id:event_type`` id.
+
+        Only the same trade counts: a legacy row of another trade of the order (the one the old key kept) does
+        not, so the fill the old key dropped is stored now.
+        shortcut: one extra read per stream fill; drop this once no pre-#1034 fill can be redelivered.
+        """
+        legacy_id = legacy_fill_id(doc)
+        if legacy_id is None:
+            return False
+        try:
+            legacy = await collection.find_one({"_id": legacy_id})
+        except Exception:
+            logger.warning("legacy fill lookup failed", exc_info=True)
+            return False
+        return (
+            isinstance(legacy, dict)
+            and per_trade_fill_id(legacy) is not None
+            and str(trade_id_of(legacy)) == str(trade_id_of(doc))
+        )
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
         """Stamp the regime without querying Mongo for every fill."""

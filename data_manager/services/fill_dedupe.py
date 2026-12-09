@@ -138,3 +138,17 @@ def execution_event_id(event: Any) -> str:
     if is_per_trade_fill(row):
         return f"{event_key}:{trade_id_of(row)}:{event.event_type}"
     return f"{event_key}:{event.event_type}"
+
+
+def per_trade_fill_id(row: dict[str, Any]) -> str | None:
+    """The trade-keyed `_id` a stream entry fill row has, or would have, since #1034; None for other rows."""
+    if not is_per_trade_fill(row):
+        return None
+    return f"{row['order_id']}:{trade_id_of(row)}:{row['event_type']}"
+
+
+def legacy_fill_id(row: dict[str, Any]) -> str | None:
+    """The `_id` a stream entry fill row had before #1034 (``order_id:event_type``); None for other rows."""
+    if not is_per_trade_fill(row):
+        return None
+    return f"{row['order_id']}:{row['event_type']}"
