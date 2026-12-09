@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from fastapi import HTTPException
@@ -84,7 +85,8 @@ class FakeCollection:
 def repo(monkeypatch):
     collection = FakeCollection()
     repository = PendingEntryRepository(
-        None, SimpleNamespace(db={"pending_entries": collection})
+        None,
+        cast(Any, SimpleNamespace(db={"pending_entries": collection})),
     )
     monkeypatch.setattr(routes, "_repo", lambda: repository)
     return repository
