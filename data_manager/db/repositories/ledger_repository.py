@@ -30,6 +30,9 @@ _exchange_info = ExchangeInfoCache()
 
 #: A full exchange-history re-read at least this often, even when the incremental checkpoint still validates.
 _EXCHANGE_HISTORY_FULL_REFRESH_SECONDS = 6 * 3600
+#: A snapshot still short of its ``position_count`` this long after a newer snapshot is taken as a dead write: it
+#: stops pinning the incremental read to its time, and stays as stored until the next full read.
+_EXCHANGE_HISTORY_INCOMPLETE_GRACE_MS = 10 * 60 * 1000
 _EXCHANGE_HISTORY_COLUMNS = (
     "{kind} AS row_kind, as_of_ms, {count} AS position_count, {symbol} AS symbol, "
     "{side} AS position_side, {quantity} AS quantity, {mark} AS mark_price"
@@ -861,9 +864,23 @@ class LedgerRepository(BaseRepository):
             ):
                 return self._history_from_checkpoint(checkpoint)
             _EXCHANGE_HISTORY_CHECKPOINTS.pop(key, None)
-            checkpoint = self._full_history_checkpoint()
+            checkpoint, snapshot_times = self._full_history_checkpoint()
             if checkpoint is None:
                 return (None, None, 0), {"cut_over_ms": None, "snapshots": []}
+            if len(snapshot_times) != len(checkpoint.keys):
+                # Position rows at a time with no snapshot row: the version counts snapshot rows only, so keep
+                # the previous full-read behaviour and do not checkpoint (petrosa-data-manager#1006).
+                logger.warning(
+                    "exchange history: %d position times have no snapshot row; full read, no checkpoint",
+                    len(checkpoint.keys) - len(snapshot_times),
+                )
+                return (
+                    (checkpoint.keys[0], max(snapshot_times), len(snapshot_times)),
+                    {
+                        "cut_over_ms": checkpoint.keys[0],
+                        "snapshots": checkpoint.snapshots,
+                    },
+                )
             _EXCHANGE_HISTORY_CHECKPOINTS[key] = checkpoint
             return self._history_from_checkpoint(checkpoint)
 
@@ -892,12 +909,12 @@ class LedgerRepository(BaseRepository):
         )
         return self._run(statement, {"start": start}).mappings().all()
 
-    def _full_history_checkpoint(self) -> _HistoryCheckpoint | None:
+    def _full_history_checkpoint(self) -> tuple[_HistoryCheckpoint | None, set[int]]:
         snapshots, expected, snapshot_times = _fold_exchange_history_rows(
             self._history_rows()
         )
         if not snapshot_times:
-            return None
+            return None, snapshot_times
         keys = sorted(snapshots)
         return _HistoryCheckpoint(
             mysql=self.mysql,
@@ -909,11 +926,26 @@ class LedgerRepository(BaseRepository):
                 for key, count in expected.items()
                 if len(snapshots[key]["rows"]) < count
             },
-        )
+        ), snapshot_times
 
     def _extend_history_checkpoint(self, checkpoint: _HistoryCheckpoint) -> bool:
         """Splice the new snapshots onto the checkpoint; False means it no longer matches MySQL."""
-        start = min([checkpoint.keys[-1], *checkpoint.incomplete])
+        newest = checkpoint.keys[-1]
+        dead = {
+            key
+            for key in checkpoint.incomplete
+            if newest - key > _EXCHANGE_HISTORY_INCOMPLETE_GRACE_MS
+        }
+        if dead:
+            logger.warning(
+                "exchange history: %d snapshots still short of their position_count after %d s "
+                "(oldest as_of_ms=%d); no longer re-read until the next full read",
+                len(dead),
+                _EXCHANGE_HISTORY_INCOMPLETE_GRACE_MS // 1000,
+                min(dead),
+            )
+            checkpoint.incomplete -= dead
+        start = min([newest, *checkpoint.incomplete])
         snapshots, expected, snapshot_times = _fold_exchange_history_rows(
             self._history_rows(start)
         )

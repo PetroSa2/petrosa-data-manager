@@ -234,3 +234,39 @@ def test_returned_history_is_not_changed_by_a_later_read(db):
     _add(engine, 2000, ["A"])
     repo.round_exchange_history()
     assert [s["as_of_ms"] for s in first["snapshots"]] == [1000]
+
+
+def test_position_times_without_a_snapshot_row_keep_the_legacy_version(db, caplog):
+    engine, mysql = db
+    repo = LedgerRepository(mysql, None)
+    _add(engine, 1000, ["A"])
+    _add(engine, 3000, ["A"])
+    _add_positions(engine, 2000, ["B"])  # no snapshot row at 2000
+    _same(repo)
+    assert repo.round_exchange_history_with_version()[0] == (1000, 3000, 2)
+    assert ledger_repository._EXCHANGE_HISTORY_CHECKPOINTS == {}
+    assert "have no snapshot row" in caplog.text
+
+
+def test_a_dead_incomplete_snapshot_stops_pinning_the_incremental_read(
+    db, monkeypatch, caplog
+):
+    engine, mysql = db
+    repo = LedgerRepository(mysql, None)
+    grace = ledger_repository._EXCHANGE_HISTORY_INCOMPLETE_GRACE_MS
+    _add(engine, 1000, ["A", "B", "C"], stored=1)  # the write died after 1 of 3
+    _add(engine, 1000 + grace + 1, ["A"])
+    _same(repo)
+    starts = []
+    original = repo._run
+
+    def spy(statement, params=None):
+        if params and "start" in params:
+            starts.append(params["start"])
+        return original(statement, params)
+
+    monkeypatch.setattr(repo, "_run", spy)
+    _add(engine, 2000 + grace, ["A"])
+    _same(repo)
+    assert starts and min(starts) > 1000
+    assert "short of their position_count" in caplog.text
