@@ -42,8 +42,9 @@ def drop_rollout_duplicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     Among rows sharing (decision_id, pnl_kind, timestamp), a row without ``execution_event_id`` is dropped when
     an unpaired row with one matches it on every ``MATCH_FIELDS`` value (one legacy row per linked row). Rows
-    whose fields differ are different fills and are all kept. A row flagged ``legacy_ambiguous_reason:
-    lookup_failed`` never pairs: its store-time check did not run, so it is kept as written.
+    whose fields differ are different fills and are all kept. A linked row flagged ``legacy_ambiguous_reason:
+    lookup_failed`` never pairs: its store-time check did not run. An unlinked row flagged ``legacy_ambiguous``
+    (any reason) is never dropped: it was stored on purpose next to a possible twin, so it is kept as written.
     """
     linked: dict[tuple[Any, ...], int] = {}
     for row in rows:
@@ -57,7 +58,10 @@ def drop_rollout_duplicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return rows
     out: list[dict[str, Any]] = []
     for row in rows:
-        if not _payload(row).get("execution_event_id"):
+        payload = _payload(row)
+        if not payload.get("execution_event_id") and not payload.get(
+            "legacy_ambiguous"
+        ):
             key = (*_group_key(row), *_match(row))
             if linked.get(key, 0) > 0:
                 linked[key] -= 1

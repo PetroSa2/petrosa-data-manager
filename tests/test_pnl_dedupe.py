@@ -95,3 +95,11 @@ def test_lifecycle_summary_counts_a_doubled_fill_once():
     rows = [_row(-40.0), _row(-40.0, source="BTCUSDT:O1:1:filled")]
     summary = _lifecycle_summary({"action": "close"}, [], rows)
     assert summary["realized_pnl_usd"] == pytest.approx(-40.0)
+
+
+@pytest.mark.parametrize("reason", ["lookup_failed", "ambiguous"])
+def test_flagged_unlinked_row_is_never_dropped(reason):
+    """#1034: an unlinked row stored flagged next to a possible twin is a real fill until proven otherwise."""
+    flagged = _row(-40.0, legacy_ambiguous=True, legacy_ambiguous_reason=reason)
+    linked = _row(-40.0, source="BTCUSDT:O1:1:filled")
+    assert drop_rollout_duplicates([flagged, linked]) == [flagged, linked]
