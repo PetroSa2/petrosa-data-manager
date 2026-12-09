@@ -193,7 +193,15 @@ async def add_pnl_event(
     digest = hashlib.sha256(source.encode()).hexdigest()[:16]
     pnl_id = f"{decision_id}:closed:{ts_micro}:{digest}"
     legacy_id = f"{decision_id}:closed:{ts_micro}"
-    if await db["pnl_events"].find_one({"_id": {"$in": [pnl_id, legacy_id]}}):
+    for found in (
+        await db["pnl_events"]
+        .find({"_id": {"$in": [pnl_id, legacy_id]}})
+        .to_list(length=None)
+    ):
+        # Same instant does not mean same fill: only this fill's own source id and order prove it.
+        same = (found.get("payload") or {}).get("execution_event_id") == source
+        if not (same and found.get("order_id") == EXIT_ORDER_ID):
+            raise Conflict(f"pnl_events {found['_id']} exists for another fill")
         return {"action": "skip_exists", "written": 0, **report}
     doc = {
         "_id": pnl_id,
@@ -260,9 +268,13 @@ async def repair(db: Any, *, apply: bool, pnl_usd: float | None) -> dict[str, An
     except Conflict as exc:
         result["error"] = str(exc)
         return result
-    result["pnl_event"] = await add_pnl_event(
-        db, position, decision_id, apply=apply, pnl_usd=pnl_usd
-    )
+    try:
+        result["pnl_event"] = await add_pnl_event(
+            db, position, decision_id, apply=apply, pnl_usd=pnl_usd
+        )
+    except Conflict as exc:
+        result["error"] = str(exc)
+        return result
     done = ("insert", "skip_exists")
     if result["exit_event"]["action"] in done and result["pnl_event"]["action"] in done:
         result["contribution"] = await close_contribution(db, apply=apply)

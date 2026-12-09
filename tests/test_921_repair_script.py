@@ -225,3 +225,36 @@ async def test_inserted_exit_matches_a_real_protective_leg_fill():
     assert event["payload"]["position_side"] == "LONG"
     assert event["payload"]["reduce_only"] is True
     assert event["payload"]["close_reason"] == "protective_leg_triggered"
+
+
+@pytest.mark.asyncio
+async def test_other_fill_under_the_legacy_pnl_id_aborts_without_closing_contribution():
+    db = await seeded([entry()])
+    ts = int(m.EXIT_TIME.timestamp() * 1_000_000)
+    await db.pnl_events.insert_one(
+        {
+            "_id": f"dec1:closed:{ts}",
+            "order_id": "999",
+            "payload": {"execution_event_id": "ETHUSDT:999:filled"},
+        }
+    )
+    out = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert "another fill" in out["error"]
+    assert await db.pnl_events.count_documents({}) == 1
+    assert (await db.position_contributions.find_one({}))["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_legacy_pnl_id_of_this_fill_is_a_skip():
+    db = await seeded([entry()])
+    ts = int(m.EXIT_TIME.timestamp() * 1_000_000)
+    await db.pnl_events.insert_one(
+        {
+            "_id": f"dec1:closed:{ts}",
+            "order_id": m.EXIT_ORDER_ID,
+            "payload": {"execution_event_id": m._exit_event_id()},
+        }
+    )
+    out = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert out["pnl_event"]["action"] == "skip_exists"
+    assert await db.pnl_events.count_documents({}) == 1
