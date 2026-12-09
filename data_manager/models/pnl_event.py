@@ -147,3 +147,9 @@ class PnlEvent(BaseModel):
             subject=subject,
             payload=payload,
         )
+
+
+class KeyedPnlEvent(PnlEvent):
+    """A pnl event carrying its Mongo `_id`, so the MySQL `event_key` equals it (#1034)."""
+
+    event_key: str

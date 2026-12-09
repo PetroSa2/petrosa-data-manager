@@ -46,7 +46,7 @@ import constants
 from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
 from data_manager.consumer.nats_metrics import record_latency, record_received
-from data_manager.models.pnl_event import PnlEvent
+from data_manager.models.pnl_event import KeyedPnlEvent, PnlEvent
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 
 logger = logging.getLogger(__name__)
@@ -341,8 +341,10 @@ class PnlConsumer:
         if mysql_adapter is None:
             return
         try:
+            # Keyed by the Mongo _id: two fills of one decision at one instant are two MySQL rows (#1034).
+            keyed = KeyedPnlEvent(**event.model_dump(), event_key=doc_id)
             result = await asyncio.to_thread(
-                mysql_adapter.write, [event], PNL_EVENTS_COLLECTION
+                mysql_adapter.write, [keyed], PNL_EVENTS_COLLECTION
             )
             if getattr(result, "failed", 0):
                 raise RuntimeError(f"MySQL write failed for {result.failed} rows")

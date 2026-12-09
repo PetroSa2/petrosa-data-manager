@@ -237,9 +237,30 @@ async def test_persist_dual_writes_to_mysql(pnl_consumer, mock_db_manager):
     assert event is not None
     assert await pnl_consumer._persist(event) is True
     await _drain_mysql_tasks(pnl_consumer)
-    mock_db_manager.mysql_adapter.write.assert_called_once_with(
-        [event], PNL_EVENTS_COLLECTION
-    )
+    mock_db_manager.mysql_adapter.write.assert_called_once()
+    (rows, table), _ = mock_db_manager.mysql_adapter.write.call_args
+    assert table == PNL_EVENTS_COLLECTION
+    inserted = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    doc_id = inserted.insert_one.await_args.args[0]["_id"]
+    assert [r.model_dump(exclude={"event_key"}) for r in rows] == [event.model_dump()]
+    assert rows[0].event_key == doc_id
+
+
+@pytest.mark.asyncio
+async def test_two_fills_at_one_instant_are_two_mysql_rows(
+    pnl_consumer, mock_db_manager
+):
+    """#1034: the MySQL event_key is the Mongo _id, which carries the source fill id."""
+    for source in ("BTCUSDT:o1:1:filled", "BTCUSDT:o1:2:filled"):
+        event = PnlEvent.from_nats_message(_pnl_payload(execution_event_id=source))
+        assert event is not None
+        assert await pnl_consumer._persist(event) is True
+    await _drain_mysql_tasks(pnl_consumer)
+    keys = [
+        c.args[0][0].event_key
+        for c in mock_db_manager.mysql_adapter.write.call_args_list
+    ]
+    assert len(set(keys)) == 2
 
 
 @pytest.mark.asyncio

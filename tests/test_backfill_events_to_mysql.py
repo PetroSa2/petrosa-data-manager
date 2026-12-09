@@ -142,3 +142,41 @@ async def test_backfill_stamps_only_after_a_confirmed_write():
             assert collection.update_many.call_args.args[0]["_id"] == {
                 "$in": ["d1", "d2"]
             }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [0, 1])
+async def test_backfill_keys_rows_by_mongo_id_and_stamps_only_after_the_write(failed):
+    """#1034: per-trade fills of one order are separate MySQL rows, keyed like the live copy."""
+    ids = ["BTCUSDT:order-1:1:filled", "BTCUSDT:order-1:2:filled"]
+    documents = [
+        {
+            "_id": doc_id,
+            "decision_id": "decision-1",
+            "strategy_id": "strategy-1",
+            "order_id": "order-1",
+            "event_type": "filled",
+            "symbol": "BTCUSDT",
+            "timestamp": datetime(2026, 9, 25, 12, tzinfo=UTC),
+        }
+        for doc_id in ids
+    ]
+    collection = MagicMock()
+    collection.find.return_value = FakeCursor(documents)
+    stamped: list[str] = []
+
+    async def update_many(query, update):
+        stamped.extend(query["_id"]["$in"])
+
+    collection.update_many = update_many
+    mysql = MagicMock()
+    mysql.write.return_value = SimpleNamespace(failed=failed)
+
+    await backfill_collection(
+        collection, mysql, "execution_events", MagicMock(), dry_run=False
+    )
+
+    models, table = mysql.write.call_args.args
+    assert table == "execution_events"
+    assert [m.model_dump()["event_key"] for m in models] == ids
+    assert stamped == ([] if failed else ids)

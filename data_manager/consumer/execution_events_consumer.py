@@ -35,7 +35,7 @@ from data_manager.api.middleware import metrics
 from data_manager.consumer.nats_client import NATSClient
 from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.db.base_adapter import TemporalValueError
-from data_manager.models.execution_event import ExecutionEvent
+from data_manager.models.execution_event import ExecutionEvent, KeyedExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
@@ -705,12 +705,6 @@ class ExecutionEventsConsumer:
             )
 
 
-class _KeyedExecutionEvent(ExecutionEvent):
-    """An event carrying the Mongo `_id`, so MySQL `event_key` equals it."""
-
-    event_key: str
-
-
 class MySqlRejectedRows(RuntimeError):
     """MySQL answered and rejected rows (as opposed to being unreachable)."""
 
@@ -745,7 +739,7 @@ async def copy_events_to_mysql(
     row-data errors out of the shared MySQL circuit breaker, which the live writers also use.
     """
     rows = [
-        _KeyedExecutionEvent(**event.model_dump(), event_key=key)
+        KeyedExecutionEvent(**event.model_dump(), event_key=key)
         for key, event in keyed_events
     ]
     result = await asyncio.to_thread(
