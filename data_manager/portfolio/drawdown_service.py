@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from data_manager.db.repositories.characterization_repository import (
     CharacterizationRepository,
 )
+from data_manager.services.pnl_dedupe import drop_rollout_duplicates
 
 try:
     from datetime import UTC
@@ -259,7 +260,8 @@ class DrawdownService:
             docs = await cursor.to_list(length=None)
             for d in docs:
                 d.pop("_id", None)
-            return docs
+            # A fill stored in both id forms during a rollout counts once (#1034).
+            return drop_rollout_duplicates(docs)
         except Exception as e:  # noqa: BLE001 — surface failures as empty + log
             logger.error(
                 "drawdown_pnl_fetch_failed strategy_id=%s error_type=%s error=%s",

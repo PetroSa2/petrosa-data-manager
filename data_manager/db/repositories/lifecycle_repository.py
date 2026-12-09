@@ -26,6 +26,7 @@ from datetime import datetime
 from typing import Any
 
 from data_manager.db.repositories.base_repository import BaseRepository
+from data_manager.services.pnl_dedupe import drop_rollout_duplicates
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +213,8 @@ def _lifecycle_summary(
     )
     realized = [
         float(p.get("realized_pnl_usd"))
-        for p in pnl_events
+        # A fill stored in both id forms during a rollout counts once (#1034).
+        for p in drop_rollout_duplicates(pnl_events)
         if (p.get("pnl_kind") or "").lower() == "closed"
         and p.get("realized_pnl_usd") is not None
     ]

@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 from data_manager.db.repositories.characterization_repository import (
     CharacterizationRepository,
 )
+from data_manager.services.pnl_dedupe import drop_rollout_duplicates
 
 try:
     from datetime import UTC
@@ -268,7 +269,8 @@ class FidelityService:
             )
             return []
         out: list[float] = []
-        for d in docs:
+        # A fill stored in both id forms during a rollout counts once (#1034).
+        for d in drop_rollout_duplicates(docs):
             val = d.get("realized_pnl_usd")
             if val is None:
                 continue

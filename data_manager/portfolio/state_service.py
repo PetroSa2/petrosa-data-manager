@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from data_manager.services.pnl_dedupe import drop_rollout_duplicates
+
 try:
     from datetime import UTC
 except ImportError:  # pragma: no cover — py310 compatibility
@@ -128,6 +130,8 @@ class PortfolioStateService:
             limit=5000,
             sort_order=1,  # oldest first
         )
+        # A fill stored in both id forms during a rollout counts once (#1034).
+        pnl_events = drop_rollout_duplicates(pnl_events)
 
         (
             cumulative_realized,
