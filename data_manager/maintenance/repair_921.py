@@ -99,9 +99,10 @@ async def backfill_decision_ids(db: Any, *, apply: bool) -> dict[str, Any]:
 
 
 async def _position(db: Any) -> dict[str, Any] | None:
-    return await db["strategy_positions"].find_one(
+    row: dict[str, Any] | None = await db["strategy_positions"].find_one(
         {"strategy_position_id": POSITION_ID}
     )
+    return row
 
 
 async def add_exit_event(
