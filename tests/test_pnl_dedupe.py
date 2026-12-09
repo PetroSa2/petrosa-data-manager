@@ -34,7 +34,7 @@ def _row(realized: float, *, source: str | None = None, **payload: Any) -> dict:
 @pytest.mark.parametrize("legacy_first", [True, False])
 def test_legacy_and_linked_rows_of_one_fill_count_once(legacy_first):
     legacy = _row(-40.0)
-    linked = _row(-40.0, source="BTCUSDT:O1:1:filled", legacy_ambiguous=True)
+    linked = _row(-40.0, source="BTCUSDT:O1:1:filled")
     rows = [legacy, linked] if legacy_first else [linked, legacy]
     assert drop_rollout_duplicates(rows) == [linked]
 
@@ -74,7 +74,7 @@ async def test_drawdown_counts_a_doubled_loss_once():
     rows = [
         {**_row(100.0), "decision_id": "D0", "timestamp": NOW - timedelta(seconds=5)},
         _row(-40.0),
-        _row(-40.0, source="BTCUSDT:O1:1:filled", legacy_ambiguous=True),
+        _row(-40.0, source="BTCUSDT:O1:1:filled"),
     ]
     cursor = MagicMock()
     cursor.sort.return_value = cursor
@@ -103,3 +103,14 @@ def test_flagged_unlinked_row_is_never_dropped(reason):
     flagged = _row(-40.0, legacy_ambiguous=True, legacy_ambiguous_reason=reason)
     linked = _row(-40.0, source="BTCUSDT:O1:1:filled")
     assert drop_rollout_duplicates([flagged, linked]) == [flagged, linked]
+
+
+@pytest.mark.parametrize("reason", ["ambiguous", "lookup_failed", None])
+def test_flagged_linked_row_never_pairs(reason):
+    """#1034: a linked row stored flagged next to an old row keeps both; only unflagged pairs dedupe."""
+    legacy = _row(-40.0)
+    flags = {"legacy_ambiguous": True}
+    if reason:
+        flags["legacy_ambiguous_reason"] = reason
+    linked = _row(-40.0, source="BTCUSDT:O1:1:filled", **flags)
+    assert drop_rollout_duplicates([legacy, linked]) == [legacy, linked]
