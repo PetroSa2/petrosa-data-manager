@@ -39,7 +39,19 @@ from data_manager.services.strategy_stats_snapshot_store import (
 
 logger = logging.getLogger(__name__)
 
-_ANALYTICS_EXECUTOR_WORKERS = 4
+# One worker by default: CPU-bound jobs hold the GIL, so more threads starve the event loop (#1006).
+
+
+def _analytics_workers() -> int:
+    raw = os.getenv("ANALYTICS_EXECUTOR_WORKERS", "1")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning("ANALYTICS_EXECUTOR_WORKERS=%r is not an integer, using 1", raw)
+        return 1
+
+
+_ANALYTICS_EXECUTOR_WORKERS = _analytics_workers()
 _ANALYTICS_EXECUTOR = ThreadPoolExecutor(
     max_workers=_ANALYTICS_EXECUTOR_WORKERS, thread_name_prefix="data-manager-analytics"
 )
@@ -2037,6 +2049,11 @@ def _read_round_fills_mysql(
         params["strategy_id"] = strategy_id
     with engine.begin() as connection:
         rows = connection.execute(statement, params).mappings().all()
+    return list(rows)
+
+
+def _shape_round_fills(rows: list[Any]) -> list[dict[str, Any]]:
+    """Convert raw MySQL rows to fill documents: CPU work, so it runs on the analytics worker."""
     return [_mysql_round_row(row) for row in rows]
 
 
@@ -2135,7 +2152,9 @@ async def compute_closed_rounds(
             # petrosa-data-manager#823: the MySQL historic copy, plus the few Mongo documents not copied yet.
             mysql_started = monotonic()
             try:
-                mysql_rows = await _run_heavy(
+                # Raw fetch off the loop on the default executor (I/O); the row conversion stays on the
+                # single analytics worker so the GIL-holding part is bounded by the one-worker limit.
+                raw_rows = await asyncio.to_thread(
                     _read_round_fills_mysql,
                     mysql_history,
                     sorted(FILL_EVENT_TYPES),
@@ -2144,6 +2163,7 @@ async def compute_closed_rounds(
                     query.get("strategy_id"),
                     _ROUND_MAX_FILLS,
                 )
+                mysql_rows = await _run_heavy(_shape_round_fills, raw_rows)
             except Exception as exc:
                 logger.warning(
                     "rounds: MySQL execution_events read failed, reading Mongo: %s", exc
@@ -2269,7 +2289,7 @@ async def compute_closed_rounds(
             history_started = monotonic()
             try:
                 # Synthetic exits: the exchange snapshot series after the cut-over (petrosa-data-manager#603).
-                exchange_history = await _run_heavy(repo.round_exchange_history)
+                exchange_history = await asyncio.to_thread(repo.round_exchange_history)
             except Exception as exc:
                 logger.warning("rounds: exchange history unavailable: %s", exc)
                 exchange_history = None
@@ -2325,11 +2345,11 @@ async def compute_closed_rounds(
                 exchange, historic_closed_entry_orders = await asyncio.gather(
                     _timed(
                         "round_overlay_snapshot",
-                        _run_heavy(repo.round_overlay_snapshot),
+                        asyncio.to_thread(repo.round_overlay_snapshot),
                     ),
                     _timed(
                         "closed_entry_order_ids",
-                        _run_heavy(repo.closed_entry_order_ids),
+                        asyncio.to_thread(repo.closed_entry_order_ids),
                     ),
                 )
                 historic_read = True
