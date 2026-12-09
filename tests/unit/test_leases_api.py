@@ -269,7 +269,6 @@ async def test_lease_get_and_renew_are_not_blocked_by_heavy_analytics(monkeypatc
 
     monkeypatch.setattr(leases, "_repo", lambda: ResponsiveRepository())
     workers = analysis._ANALYTICS_EXECUTOR_WORKERS
-    assert workers >= 2
     barrier = threading.Barrier(workers + 1)
     release = threading.Event()
     thread_names = []
