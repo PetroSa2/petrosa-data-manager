@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 from mongomock_motor import AsyncMongoMockClient
 
@@ -24,7 +26,7 @@ def entry(**kw):
 
 
 async def seeded(events):
-    db = AsyncMongoMockClient().t
+    db: Any = AsyncMongoMockClient().t
     await db.strategy_positions.insert_one({**POS, "status": "closed"})
     if events:
         await db.execution_events.insert_many(events)
@@ -144,7 +146,7 @@ async def test_contribution_stays_active_when_exit_or_pnl_is_skipped():
 
 @pytest.mark.asyncio
 async def test_missing_position_and_incomplete_row_are_reported():
-    db = AsyncMongoMockClient().t
+    db: Any = AsyncMongoMockClient().t
     await db.strategy_positions.insert_one({"status": "open"})
     out = await m.repair(db, apply=True, pnl_usd=None)
     assert (
