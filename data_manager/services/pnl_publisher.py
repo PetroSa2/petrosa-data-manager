@@ -60,6 +60,7 @@ from data_manager.models.pnl_event import PnlEvent
 from data_manager.services.fill_dedupe import (
     QTY_TOLERANCE,
     drop_order_level_fills,
+    execution_event_id,
     fill_qty,
     is_order_level_fill,
     is_per_trade_fill,
@@ -102,6 +103,9 @@ class PnlEventPublisher:
         # Per order: [per-trade qty booked, order-level qty booked], so a live order is booked once (#1034).
         # shortcut: in memory and capped at _ORDER_FILLS_CAP orders; an order older than that is not deduped live.
         self._order_fills: OrderedDict[str, list[float]] = OrderedDict()
+        # Event ids already booked live: the hook also runs for a redelivery (duplicate key) (#1034).
+        # shortcut: in memory and capped at _ORDER_FILLS_CAP ids; an older redelivery would be booked again.
+        self._seen_events: OrderedDict[str, None] = OrderedDict()
         self._subject_prefix = subject_prefix.rstrip(".")
 
     @property
@@ -119,6 +123,10 @@ class PnlEventPublisher:
         """
         for row in events:
             self._track(row)
+            if row.get("_id"):
+                self._seen_events[str(row["_id"])] = None
+        while len(self._seen_events) > _ORDER_FILLS_CAP:
+            self._seen_events.popitem(last=False)
         applied = 0
         for row in drop_order_level_fills(events):
             if self._calculator.apply_fill(row) is not None:
@@ -171,6 +179,12 @@ class PnlEventPublisher:
         ignores non-fill events. Logs (but does not raise) NATS publish
         errors so the consumer's main path stays clean.
         """
+        event_id = execution_event_id(event)
+        if event_id in self._seen_events:
+            return
+        self._seen_events[event_id] = None
+        while len(self._seen_events) > _ORDER_FILLS_CAP:
+            self._seen_events.popitem(last=False)
         fill = self._live_fill(event)
         if fill is None:
             return

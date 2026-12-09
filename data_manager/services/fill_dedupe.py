@@ -111,3 +111,30 @@ def drop_order_level_fills(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             out.append(r)
     return out
+
+
+def execution_event_id(event: Any) -> str:
+    """The `execution_events` _id of an event: one per exchange trade for stream entry fills (#1034).
+
+    Order-level and protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key
+    so the two publishers collapse to one doc. A replay of the same event gives the same id.
+    """
+    event_key = event.order_id or event.payload.get("idempotency_key")
+    if not event_key:
+        event_key = ":".join(
+            (
+                event.strategy_id,
+                event.event_type,
+                event.timestamp.isoformat(),
+                event.reason or "",
+            )
+        )
+    row = {
+        "event_type": event.event_type,
+        "order_id": event.order_id,
+        "reason": event.reason,
+        "payload": event.payload,
+    }
+    if is_per_trade_fill(row):
+        return f"{event_key}:{trade_id_of(row)}:{event.event_type}"
+    return f"{event_key}:{event.event_type}"

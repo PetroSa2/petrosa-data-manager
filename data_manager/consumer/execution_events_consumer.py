@@ -39,7 +39,7 @@ from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
-from data_manager.services.fill_dedupe import is_per_trade_fill, trade_id_of
+from data_manager.services.fill_dedupe import execution_event_id
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
 
@@ -498,9 +498,9 @@ class ExecutionEventsConsumer:
                 # optional `on_persisted` hook (the production wiring
                 # publishes pnl.events on fills). Hook errors must NOT
                 # poison the consumer's main path.
-                # Only a fresh insert: a redelivered event (duplicate key) was already handed over, and the
-                # live P&L hook would book it twice (#1034).
-                if self._on_persisted is not None and self._last_persist_was_insert:
+                # Every pod sees every event and keeps its own live state, so the hook runs on a fresh insert
+                # and on a duplicate key alike; the P&L hook drops an event id it already booked (#1034).
+                if self._on_persisted is not None:
                     try:
                         await self._on_persisted(event)
                     except Exception as hook_exc:
@@ -543,25 +543,7 @@ class ExecutionEventsConsumer:
                         doc = event.model_dump(exclude_none=True)
                 except Exception:
                     logger.warning("Could not stamp regime on fill", exc_info=True)
-            event_key = event.order_id or event.payload.get("idempotency_key")
-            if not event_key:
-                event_key = ":".join(
-                    (
-                        event.strategy_id,
-                        event.event_type,
-                        event.timestamp.isoformat(),
-                        event.reason or "",
-                    )
-                )
-            # Only user-data-stream entry fills are per-trade (one event per exchange trade). Order-level and
-            # protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key so
-            # the two publishers collapse to one doc and readers that sum per order do not double count (#1034).
-            per_trade = is_per_trade_fill(doc)
-            trade_id = trade_id_of(doc) if per_trade else None
-            if trade_id not in (None, ""):
-                doc["_id"] = f"{event_key}:{trade_id}:{event.event_type}"
-            else:
-                doc["_id"] = f"{event_key}:{event.event_type}"
+            doc["_id"] = execution_event_id(event)
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError

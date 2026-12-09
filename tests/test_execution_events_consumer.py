@@ -913,6 +913,45 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
 
 
 @pytest.mark.asyncio
+async def test_two_pods_sharing_one_store_each_book_every_fill_once(mock_db_manager):
+    """#1034: every pod sees every event; the pod that loses the insert race still books it, once."""
+    from pymongo.errors import DuplicateKeyError
+
+    from data_manager.services.pnl_publisher import PnlEventPublisher
+
+    stored: set[str] = set()
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored.add(doc["_id"])
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    pods = []
+    for _ in range(2):
+        publisher = PnlEventPublisher(nats_client=MagicMock(publish=AsyncMock()))
+        consumer = ExecutionEventsConsumer(
+            db_manager=mock_db_manager, on_persisted=publisher.on_persisted
+        )
+        pods.append((consumer, publisher))
+    fills = [
+        _exec_payload(
+            reason="user_data_stream_fill", trade_id=str(i), fill_qty=1.0, pnl=None
+        )
+        for i in (1, 2)
+    ]
+    for body in fills:
+        for consumer, _ in pods:
+            await consumer._process_message(_build_msg(body))
+    await pods[1][0]._process_message(_build_msg(fills[0]))  # a redelivery
+    assert len(stored) == 2
+    for _, publisher in pods:
+        summary = publisher.calculator.position_summary()
+        assert [p["long_qty"] for p in summary] == [pytest.approx(2.0)]
+
+
+@pytest.mark.asyncio
 async def test_redelivered_fill_reaches_the_live_pnl_hook_once(mock_db_manager):
     """#1034: a duplicate-key redelivery is persisted=True but must not be booked again live."""
     from pymongo.errors import DuplicateKeyError
