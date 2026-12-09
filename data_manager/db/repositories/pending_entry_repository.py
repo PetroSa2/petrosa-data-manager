@@ -24,7 +24,7 @@ ALL_STATUSES = OPEN_STATUSES + TERMINAL_STATUSES
 # expire). placing -> placing is the stale-lease re-claim; it is only safe with the version guard.
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "submitting": frozenset({"pending", "dropped", "needs_protection"}),
-    "pending": frozenset({"placing", "done", "dropped"}),
+    "pending": frozenset({"placing", "done", "dropped", "needs_protection"}),
     "placing": frozenset({"placing", "pending", "done", "dropped", "needs_protection"}),
     "needs_protection": frozenset({"placing", "done", "dropped"}),
     "done": frozenset(),

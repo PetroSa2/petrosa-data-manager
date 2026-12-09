@@ -340,3 +340,14 @@ async def test_needs_protection_stays_open_and_can_be_reclaimed_or_closed(repo):
         "cid-1", _patch("placing", "done", again["entry"]["version"])
     )
     assert closed["entry"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_filled_entry_with_unknown_quantity_can_be_parked_from_pending(repo):
+    await _put("cid-1")
+    held = await routes.patch_pending_entry(
+        "cid-1",
+        _patch("pending", "needs_protection", 1, reason="fill_quantity_unknown"),
+    )
+    assert held["entry"]["status"] == "needs_protection"
+    assert held["entry"]["data"]["reason"] == "fill_quantity_unknown"
