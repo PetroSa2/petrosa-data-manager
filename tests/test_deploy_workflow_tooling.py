@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 WORKFLOW_FILES = (
     Path(__file__).parents[1] / ".github" / "workflows" / "deploy.yml",
     Path(__file__).parents[1] / ".github" / "workflows" / "manual-deploy.yml",
@@ -139,3 +141,49 @@ def test_image_inputs_copied_by_dockerfile_are_not_non_image():
     for src in copied:
         probe = src + "x.py" if src.endswith("/") else src
         assert _is_image(probe, patterns), src
+
+
+@pytest.mark.parametrize(
+    ("workflow", "version_ref"),
+    [
+        ("deploy.yml", "${{ steps.version.outputs.version }}"),
+        ("manual-deploy.yml", "${{ steps.bump_version.outputs.new_version }}"),
+    ],
+)
+def test_every_image_push_is_followed_by_the_guard_step(
+    workflow: str, version_ref: str
+) -> None:
+    """Every pushed image gets only a candidate tag, and the guard promotes the version tag (shared-workflows#39)."""
+    import yaml
+
+    root = next(
+        p
+        for p in Path(__file__).resolve().parents
+        if (p / ".github" / "workflows" / workflow).exists()
+    )
+    deploy = yaml.safe_load((root / ".github" / "workflows" / workflow).read_text())
+    pins = "PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@"
+    pushes = 0
+    for job in deploy["jobs"].values():
+        steps = job.get("steps", [])
+        for index, step in enumerate(steps):
+            if "docker/build-push-action" not in step.get("uses", ""):
+                continue
+            if step["with"].get("push") is not True:
+                continue
+            pushes += 1
+            tags = str(step["with"]["tags"])
+            assert "candidate-${{ github.run_id }}-${{ github.run_attempt }}" in tags
+            assert "steps.version.outputs.version" not in tags
+            assert "steps.bump_version.outputs.new_version" not in tags
+            assert "steps.meta.outputs.tags" not in tags
+            assert ":latest" not in tags
+            guard = steps[index + 1]
+            assert guard["uses"].startswith(pins)
+            assert len(guard["uses"].split("@")[1]) == 40
+            assert guard["with"]["target-tag"] == version_ref
+            assert guard["with"]["candidate-tag"].startswith("candidate-")
+            assert "if" not in guard
+            assert "continue-on-error" not in guard
+            assert job["concurrency"]["cancel-in-progress"] is False
+    assert pushes >= 1
