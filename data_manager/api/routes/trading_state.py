@@ -110,6 +110,7 @@ class TradingDocument(BaseModel):
 
 class DailyPnlRequest(BaseModel):
     daily_pnl: float
+    daily_loss_base: float | None = None
 
 
 def _repo() -> TradingStateRepository:
@@ -551,6 +552,9 @@ async def put_daily_pnl(date_value: date, body: DailyPnlRequest):
         "daily_pnl": body.daily_pnl,
         "updated_at": datetime.now(UTC),
     }
+    if body.daily_loss_base is not None:
+        # Omitted or null keeps the stored base: $set only touches present keys.
+        data["daily_loss_base"] = body.daily_loss_base
     result = await _repo().put_daily_pnl(date_value.isoformat(), data)
     _schedule_mysql_copy()
     return result
