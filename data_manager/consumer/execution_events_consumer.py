@@ -276,6 +276,7 @@ class ExecutionEventsConsumer:
         # (False on DuplicateKeyError replay). Gates the #256 business
         # metrics so redelivery does not double-count PnL/fees.
         self._last_persist_was_insert = False
+        self._last_persist_error = "persistence"
         self._mysql_persist_tasks: set[asyncio.Task[Any]] = set()
         self._regime_cache: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
         self._regime_refresh_task: asyncio.Task[Any] | None = None
@@ -518,7 +519,7 @@ class ExecutionEventsConsumer:
                         )
             else:
                 execution_messages_failed.add(
-                    1, {**_METRIC_ATTRS, "error_type": "persistence"}
+                    1, {**_METRIC_ATTRS, "error_type": self._last_persist_error}
                 )
                 logger.warning("execution_event_persistence_skipped", extra=log_extra)
                 span.set_attribute("persistence.skipped", True)
@@ -529,6 +530,7 @@ class ExecutionEventsConsumer:
 
     async def _persist(self, event: ExecutionEvent) -> bool:
         self._last_persist_was_insert = False
+        self._last_persist_error = "persistence"
         adapter = (
             getattr(self.db_manager, "mongodb_adapter", None)
             if self.db_manager
@@ -557,8 +559,19 @@ class ExecutionEventsConsumer:
             # An order-level fill and the per-trade fills of the same order are all stored (and copied to
             # MySQL); readers book the order once through fill_dedupe, so no check-then-write race (#1034).
             collection = adapter.db[EXECUTION_EVENTS_COLLECTION]
-            if await self._stored_under_legacy_id(collection, doc):
-                # A fill acked before #1034 and redelivered after the rollout: already stored (and copied).
+            legacy = await self._stored_under_legacy_id(collection, doc)
+            if legacy is None:
+                # Fail closed: without the lookup an insert could store the same fill twice (#1034).
+                # shortcut: core NATS does not redeliver, so this pod drops the event; the other pods get the
+                # same message. Upgrade with JetStream acks if a lookup error ever shows on the metric.
+                self._last_persist_error = "legacy_lookup"
+                logger.warning(
+                    "execution_event_legacy_lookup_failed",
+                    extra={"order_id": event.order_id, "event_type": event.event_type},
+                )
+                return False
+            if legacy:
+                # A fill stored before #1034 and delivered again after the rollout: already stored (and copied).
                 self._last_persist_was_insert = False
                 return True
             try:
@@ -582,8 +595,12 @@ class ExecutionEventsConsumer:
             return False
 
     @staticmethod
-    async def _stored_under_legacy_id(collection: Any, doc: dict[str, Any]) -> bool:
+    async def _stored_under_legacy_id(
+        collection: Any, doc: dict[str, Any]
+    ) -> bool | None:
         """True when this stream fill is already stored under its pre-#1034 ``order_id:event_type`` id.
+
+        None when the lookup failed, so the caller does not insert.
 
         Only the same trade counts: a legacy row of another trade of the order (the one the old key kept) does
         not, so the fill the old key dropped is stored now.
@@ -596,7 +613,7 @@ class ExecutionEventsConsumer:
             legacy = await collection.find_one({"_id": legacy_id})
         except Exception:
             logger.warning("legacy fill lookup failed", exc_info=True)
-            return False
+            return None
         return (
             isinstance(legacy, dict)
             and per_trade_fill_id(legacy) is not None

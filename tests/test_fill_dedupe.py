@@ -198,7 +198,10 @@ async def test_pnl_rows_one_per_fill_and_one_across_pods(monkeypatch):
                 raise DuplicateKeyError("dup")
             docs[doc["_id"]] = doc
 
-        collection = MagicMock(insert_one=AsyncMock(side_effect=insert_one))
+        collection = MagicMock(
+            insert_one=AsyncMock(side_effect=insert_one),
+            find_one=AsyncMock(return_value=None),
+        )
         manager = MagicMock()
         manager.mongodb_adapter.db.__getitem__.return_value = collection
         manager.mongodb_adapter._prepare_for_bson = lambda d: d

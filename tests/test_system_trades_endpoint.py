@@ -170,6 +170,7 @@ def test_system_trades_day_filter_is_one_utc_day():
         client = _client_with_fills([])
         r = client.get("/api/v1/trades", params={"day": "2026-05-21"})
         assert r.status_code == 200
+        assert api_module.db_manager is not None
         coll = api_module.db_manager.mongodb_adapter.db["execution_events"]
         assert coll.find.call_args.args[0]["timestamp"] == {
             "$gte": datetime(2026, 5, 21, tzinfo=UTC),

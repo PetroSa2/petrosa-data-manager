@@ -38,6 +38,7 @@ def mock_db_manager():
     mongo.db = MagicMock()
     collection = MagicMock()
     collection.insert_one = AsyncMock()
+    collection.find_one = AsyncMock(return_value=None)
     mongo.db.__getitem__.return_value = collection
     db_manager.mongodb_adapter = mongo
     db_manager.mysql_adapter = MagicMock()
@@ -905,10 +906,11 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
     assert sorted(stored) == sorted([*expected, "ord_abc123:filled"])
     assert sorted(set(copied)) == sorted(stored)
     calc = PnlCalculator()
-    booked = sum(
-        calc.apply_fill(doc).opened_qty
-        for doc in drop_order_level_fills(list(stored.values()))
-    )
+    booked = 0.0
+    for doc in drop_order_level_fills(list(stored.values())):
+        impact = calc.apply_fill(doc)
+        assert impact is not None
+        booked += impact.opened_qty
     assert booked == pytest.approx(3.0)
 
 
@@ -993,7 +995,9 @@ async def test_pre_rollout_fill_redelivered_after_rollout_is_a_duplicate(
     legacy_body = _exec_payload(
         reason="user_data_stream_fill", trade_id="1", fill_qty=1.0, pnl=None
     )
-    legacy = ExecutionEvent.from_nats_message(legacy_body).model_dump()
+    legacy_event = ExecutionEvent.from_nats_message(legacy_body)
+    assert legacy_event is not None
+    legacy = legacy_event.model_dump()
     legacy["_id"] = "ord_abc123:filled"
     stored: dict[str, dict] = {legacy["_id"]: legacy}
 
@@ -1020,3 +1024,24 @@ async def test_pre_rollout_fill_redelivered_after_rollout_is_a_duplicate(
     assert sorted(stored) == ["ord_abc123:2:filled", "ord_abc123:filled"]
     summary = publisher.calculator.position_summary()
     assert [p["long_qty"] for p in summary] == [pytest.approx(2.0)]
+
+
+@pytest.mark.asyncio
+async def test_legacy_lookup_error_fails_closed(mock_db_manager, monkeypatch, caplog):
+    """#1034: if the legacy-id lookup fails, the stream fill is not inserted, booked or counted as stored."""
+    import data_manager.consumer.execution_events_consumer as module
+
+    failed = MagicMock()
+    monkeypatch.setattr(module, "execution_messages_failed", failed)
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.find_one = AsyncMock(side_effect=RuntimeError("mongo down"))
+    hook = AsyncMock()
+    consumer = ExecutionEventsConsumer(db_manager=mock_db_manager, on_persisted=hook)
+    body = _exec_payload(reason="user_data_stream_fill", trade_id="1", pnl=None)
+    with caplog.at_level("WARNING"):
+        await consumer._process_message(_build_msg(body))
+    collection.insert_one.assert_not_called()
+    hook.assert_not_called()
+    failed.add.assert_called_once()
+    assert failed.add.call_args.args[1]["error_type"] == "legacy_lookup"
+    assert "execution_event_legacy_lookup_failed" in caplog.text
