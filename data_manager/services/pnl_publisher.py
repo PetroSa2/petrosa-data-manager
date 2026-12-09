@@ -64,6 +64,7 @@ from data_manager.services.fill_dedupe import (
     fill_qty,
     is_order_level_fill,
     is_per_trade_fill,
+    order_key,
     order_level_remainder,
     per_trade_fill_id,
 )
@@ -143,7 +144,7 @@ class PnlEventPublisher:
         per_trade = is_per_trade_fill(row)
         if not per_trade and not is_order_level_fill(row):
             return row
-        key = str(row["order_id"])
+        key = ":".join(order_key(row))
         seen = self._order_fills.setdefault(key, [0.0, 0.0])
         self._order_fills.move_to_end(key)
         while len(self._order_fills) > _ORDER_FILLS_CAP:

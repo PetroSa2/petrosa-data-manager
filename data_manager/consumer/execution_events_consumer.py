@@ -631,6 +631,7 @@ class ExecutionEventsConsumer:
             isinstance(legacy, dict)
             and per_trade_fill_id(legacy) is not None
             and str(trade_id_of(legacy)) == str(trade_id_of(doc))
+            and str(legacy.get("symbol") or "") == str(doc.get("symbol") or "")
         )
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:

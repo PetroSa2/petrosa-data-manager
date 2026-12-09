@@ -296,3 +296,21 @@ def test_slippage_report_counts_a_flagged_legacy_and_trade_pair_once():
     report = build_report([legacy, flagged], {})
     assert report["fills_considered"] == 1
     assert report["overall"]["count"] == 1
+
+
+def test_order_level_row_is_not_covered_by_trades_of_another_symbol():
+    order_level = _row("E1", "buy", 1.0, 100.0, 0)
+    trade_elsewhere = _row(
+        "E1",
+        "buy",
+        1.0,
+        100.0,
+        1,
+        symbol="ETHUSDT",
+        reason="user_data_stream_fill",
+        payload={"trade_id": "1"},
+    )
+    assert drop_order_level_fills([order_level, trade_elsewhere]) == [
+        order_level,
+        trade_elsewhere,
+    ]

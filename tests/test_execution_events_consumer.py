@@ -824,8 +824,8 @@ async def test_two_fills_of_one_order_are_both_stored_and_replay_is_ignored(
     assert consumer._last_persist_was_insert is False
     assert await consumer._persist(fill(None)) is True
     assert set(stored) == {
-        f"{order_id}:1:partial_fill",
-        f"{order_id}:2:partial_fill",
+        f"BTCUSDT:{order_id}:1:partial_fill",
+        f"BTCUSDT:{order_id}:2:partial_fill",
         f"{order_id}:partial_fill",
     }
 
@@ -902,7 +902,11 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
         for e in [*sequence, trades[0]]:  # the replayed trade is stored once
             assert await execution_events_consumer._persist(e) is True
         await _drain_mysql_tasks(execution_events_consumer)
-    expected = ["ord_abc123:1:filled", "ord_abc123:2:filled", "ord_abc123:3:filled"]
+    expected = [
+        "BTCUSDT:ord_abc123:1:filled",
+        "BTCUSDT:ord_abc123:2:filled",
+        "BTCUSDT:ord_abc123:3:filled",
+    ]
     assert sorted(stored) == sorted([*expected, "ord_abc123:filled"])
     assert sorted(set(copied)) == sorted(stored)
     calc = PnlCalculator()
@@ -1021,7 +1025,7 @@ async def test_pre_rollout_fill_redelivered_after_rollout_is_a_duplicate(
     assert list(stored) == ["ord_abc123:filled"]
     # The trade the old key dropped is stored now.
     await consumer._process_message(_build_msg({**legacy_body, "trade_id": "2"}))
-    assert sorted(stored) == ["ord_abc123:2:filled", "ord_abc123:filled"]
+    assert sorted(stored) == ["BTCUSDT:ord_abc123:2:filled", "ord_abc123:filled"]
     summary = publisher.calculator.position_summary()
     assert [p["long_qty"] for p in summary] == [pytest.approx(2.0)]
 
@@ -1051,14 +1055,19 @@ async def test_legacy_lookup_error_retries_then_stores_flagged_fill(
     with caplog.at_level("WARNING"):
         await consumer._process_message(_build_msg(body))
     assert collection.find_one.await_count == 3  # first try plus two retries
-    assert list(stored) == ["ord_abc123:1:filled"]
-    assert stored["ord_abc123:1:filled"]["payload"]["legacy_check_failed"] is True
+    assert list(stored) == ["BTCUSDT:ord_abc123:1:filled"]
+    assert (
+        stored["BTCUSDT:ord_abc123:1:filled"]["payload"]["legacy_check_failed"] is True
+    )
     hook.assert_awaited_once()
     assert failed.add.call_args.args[1]["error_type"] == "legacy_lookup"
     assert "execution_event_legacy_lookup_failed" in caplog.text
     # Had the same trade been stored under its legacy id, the read path keeps one row.
-    legacy = {**stored["ord_abc123:1:filled"], "_id": "ord_abc123:filled"}
-    assert len(drop_order_level_fills([legacy, stored["ord_abc123:1:filled"]])) == 1
+    legacy = {**stored["BTCUSDT:ord_abc123:1:filled"], "_id": "ord_abc123:filled"}
+    assert (
+        len(drop_order_level_fills([legacy, stored["BTCUSDT:ord_abc123:1:filled"]]))
+        == 1
+    )
 
 
 @pytest.mark.asyncio
@@ -1075,3 +1084,41 @@ async def test_legacy_lookup_retry_finds_the_legacy_row(mock_db_manager, monkeyp
     consumer = ExecutionEventsConsumer(db_manager=mock_db_manager)
     await consumer._process_message(_build_msg(body))
     collection.insert_one.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_same_order_and_trade_ids_on_two_symbols_are_two_fills(mock_db_manager):
+    """#1034: Binance Futures order ids are unique per symbol only, so the symbol is part of the fill key."""
+    from data_manager.services.fill_dedupe import drop_order_level_fills
+    from data_manager.services.pnl_publisher import PnlEventPublisher
+
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        stored[doc["_id"]] = doc
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    publisher = PnlEventPublisher(nats_client=MagicMock(publish=AsyncMock()))
+    consumer = ExecutionEventsConsumer(
+        db_manager=mock_db_manager, on_persisted=publisher.on_persisted
+    )
+    for symbol in ("BTCUSDT", "ETHUSDT"):
+        body = _exec_payload(
+            symbol=symbol,
+            reason="user_data_stream_fill",
+            trade_id="1",
+            fill_qty=1.0,
+            pnl=None,
+        )
+        await consumer._process_message(_build_msg(body))
+    assert sorted(stored) == [
+        "BTCUSDT:ord_abc123:1:filled",
+        "ETHUSDT:ord_abc123:1:filled",
+    ]
+    assert len(drop_order_level_fills(list(stored.values()))) == 2
+    summary = publisher.calculator.position_summary()
+    assert sorted((p["symbol"], p["long_qty"]) for p in summary) == [
+        ("BTCUSDT", pytest.approx(1.0)),
+        ("ETHUSDT", pytest.approx(1.0)),
+    ]

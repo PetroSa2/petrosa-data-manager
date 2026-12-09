@@ -28,6 +28,11 @@ def trade_id_of(row: dict[str, Any]) -> Any:
     return _field(row, "trade_id")
 
 
+def order_key(row: dict[str, Any]) -> tuple[str, str]:
+    """An exchange order: Binance Futures order ids are unique per symbol only, so the symbol is part of it."""
+    return (str(row.get("symbol") or ""), str(row["order_id"]))
+
+
 def _entry_fill(row: dict[str, Any]) -> bool:
     return (
         row.get("event_type") in FILL_EVENT_TYPES
@@ -98,27 +103,27 @@ def drop_order_level_fills(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     # One row per exchange trade: a trade stored under its pre-#1034 id and again under its trade key (the
     # legacy lookup failed at insert, ``payload.legacy_check_failed``) is booked once.
-    seen_trades: set[tuple[str, str, str]] = set()
+    seen_trades: set[tuple[str, str, str, str]] = set()
     unique: list[dict[str, Any]] = []
     for r in rows:
         if is_per_trade_fill(r):
-            trade = (str(r["order_id"]), str(trade_id_of(r)), str(r["event_type"]))
+            trade = (*order_key(r), str(trade_id_of(r)), str(r["event_type"]))
             if trade in seen_trades:
                 continue
             seen_trades.add(trade)
         unique.append(r)
     rows = unique
-    per_trade_qty: dict[str, float] = {}
+    per_trade_qty: dict[tuple[str, str], float] = {}
     for r in rows:
         if is_per_trade_fill(r):
-            key = str(r["order_id"])
+            key = order_key(r)
             per_trade_qty[key] = per_trade_qty.get(key, 0.0) + fill_qty(r)
     if not per_trade_qty:
         return rows
     out: list[dict[str, Any]] = []
     for r in rows:
-        if is_order_level_fill(r) and str(r["order_id"]) in per_trade_qty:
-            kept = order_level_remainder(r, per_trade_qty[str(r["order_id"])])
+        if is_order_level_fill(r) and order_key(r) in per_trade_qty:
+            kept = order_level_remainder(r, per_trade_qty[order_key(r)])
             if kept is not None:
                 out.append(kept)
         else:
@@ -129,7 +134,8 @@ def drop_order_level_fills(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def execution_event_id(event: Any) -> str:
     """The `execution_events` _id of an event: one per exchange trade for stream entry fills (#1034).
 
-    Order-level and protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key
+    A stream fill is ``symbol:order_id:trade_id:event_type`` (order ids repeat across symbols). Order-level and
+    protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key
     so the two publishers collapse to one doc. A replay of the same event gives the same id.
     """
     event_key = event.order_id or event.payload.get("idempotency_key")
@@ -145,11 +151,13 @@ def execution_event_id(event: Any) -> str:
     row = {
         "event_type": event.event_type,
         "order_id": event.order_id,
+        "symbol": event.symbol,
         "reason": event.reason,
         "payload": event.payload,
     }
-    if is_per_trade_fill(row):
-        return f"{event_key}:{trade_id_of(row)}:{event.event_type}"
+    trade_keyed = per_trade_fill_id(row)
+    if trade_keyed is not None:
+        return trade_keyed
     return f"{event_key}:{event.event_type}"
 
 
@@ -157,7 +165,8 @@ def per_trade_fill_id(row: dict[str, Any]) -> str | None:
     """The trade-keyed `_id` a stream entry fill row has, or would have, since #1034; None for other rows."""
     if not is_per_trade_fill(row):
         return None
-    return f"{row['order_id']}:{trade_id_of(row)}:{row['event_type']}"
+    symbol, order_id = order_key(row)
+    return f"{symbol}:{order_id}:{trade_id_of(row)}:{row['event_type']}"
 
 
 def legacy_fill_id(row: dict[str, Any]) -> str | None:
