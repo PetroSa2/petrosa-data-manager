@@ -819,6 +819,9 @@ class ExecutionEventsRecopy:
         # poison rows at exactly that time. Lost on restart, so a poison row is retried once then.
         self._cursor: datetime | None = None
         self._cursor_ids: set[str] = set()
+        # Poison rows without `received_at`, read by the timestamp fallback (#893).
+        # shortcut: in memory and unbounded; fine while poison rows are rare, as for `_cursor_ids`.
+        self._fallback_skip: set[str] = set()
         self._pending_poison: list[tuple[str, Any, str, Exception]] = []
         self._received_at: dict[str, Any] = {}
         self._last_read = 0
@@ -836,7 +839,10 @@ class ExecutionEventsRecopy:
         """Move the keyset cursor past the poison rows found in order, log each once, count it."""
         pending, self._pending_poison = self._pending_poison, []
         for key, received_at, reason, exc in pending:
-            if received_at is not None:
+            if received_at is None:
+                # Read by the timestamp fallback: skip it from now on.
+                self._fallback_skip.add(key)
+            else:
                 if self._cursor is None or received_at > self._cursor:
                     self._cursor, self._cursor_ids = received_at, set()
                 if received_at == self._cursor:
@@ -892,14 +898,32 @@ class ExecutionEventsRecopy:
             received_at["$gte"] = self._cursor
             if self._cursor_ids:
                 query["_id"] = {"$nin": list(self._cursor_ids)}
+        collection = mongodb.db[EXECUTION_EVENTS_COLLECTION]
         documents = await (
-            mongodb.db[EXECUTION_EVENTS_COLLECTION]
-            .find(query, max_time_ms=_RECOPY_MAX_TIME_MS)
+            collection.find(query, max_time_ms=_RECOPY_MAX_TIME_MS)
             .sort("received_at", 1)
             .batch_size(RECOPY_BATCH)
             .limit(RECOPY_BATCH)
             .to_list(length=RECOPY_BATCH)
         )
+        if len(documents) < RECOPY_BATCH:
+            # Documents without `received_at` (imported history) never match the scan above, so they would
+            # never be stamped and the TTL could never expire them. Fall back to `timestamp` (#893).
+            room = RECOPY_BATCH - len(documents)
+            fallback: dict[str, Any] = {
+                "mysql_copied_at": {"$exists": False},
+                "received_at": None,  # missing or null: the index's null key
+                "timestamp": {"$lt": cutoff},
+            }
+            if self._fallback_skip:
+                fallback["_id"] = {"$nin": list(self._fallback_skip)}
+            documents += await (
+                collection.find(fallback, max_time_ms=_RECOPY_MAX_TIME_MS)
+                .sort("timestamp", 1)
+                .batch_size(room)
+                .limit(room)
+                .to_list(length=room)
+            )
         self._last_read = len(documents)
         self._received_at = {str(d["_id"]): d.get("received_at") for d in documents}
         keyed: list[tuple[str, ExecutionEvent]] = []
