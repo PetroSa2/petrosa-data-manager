@@ -84,3 +84,51 @@ async def test_patch_stale_write_on_open_position_is_409(db):
     with pytest.raises(HTTPException) as error:
         await module.patch_position("p1", module.TradingDocument(risk_order_id="o1"))
     assert error.value.status_code == 409
+
+
+class _RacyPositions:
+    """find_one sees an open row, then update_one matches nothing (a close or newer write won)."""
+
+    def __init__(self, still_open, error=None):
+        self.still_open = still_open
+        self.error = error
+        self.calls = 0
+
+    async def find_one(self, query):
+        self.calls += 1
+        return {"position_id": "p1"} if self.calls == 1 or self.still_open else None
+
+    async def update_one(self, query, update):
+        if self.error:
+            raise self.error
+        return SimpleNamespace(matched_count=0, modified_count=0)
+
+
+def _racy_repo(collection):
+    repo = TradingStateRepository(None, SimpleNamespace(_prepare_for_bson=lambda v: v))
+    repo._collection = lambda name: collection
+
+    async def update(table, identity, data):
+        return dict(identity), {"$set": {}}
+
+    repo._update = update
+    return repo
+
+
+@pytest.mark.asyncio
+async def test_position_closed_between_check_and_update_returns_false():
+    repo = _racy_repo(_RacyPositions(still_open=False))
+    assert await repo.patch_open_position("p1", {"pnl": 1}) is False
+
+
+@pytest.mark.asyncio
+async def test_duplicate_key_on_update_is_a_conflict():
+    from pymongo.errors import DuplicateKeyError
+
+    from data_manager.db.repositories.trading_state_repository import (
+        TradingStateConflictError,
+    )
+
+    repo = _racy_repo(_RacyPositions(True, DuplicateKeyError("dup")))
+    with pytest.raises(TradingStateConflictError):
+        await repo.patch_open_position("p1", {"pnl": 1})
