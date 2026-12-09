@@ -78,29 +78,35 @@ pnl_processing_time = _meter.create_histogram(
 )
 
 
-#: P&L fields that identify one event when a source id is missing on one side (#1034).
-_PNL_IDENTITY_FIELDS = (
-    "strategy_id",
-    "order_id",
-    "position_id",
-    "realized_pnl_usd",
-    "unrealized_pnl_usd",
-    "currency",
+pnl_legacy_ambiguous = _meter.create_counter(
+    "data_manager_pnl_legacy_ambiguous_total",
+    description=(
+        "Pnl events stored next to a doc of the other id form that could not be proven the same (#1034)"
+    ),
 )
-#: Source-linked docs of one decision, kind and instant read for the comparison.
+#: Docs of the other id form, for one decision, kind and instant, read for the comparison.
 _OTHER_FORM_MAX_DOCS = 50
+#: Outcomes of the other-form lookup.
+OTHER_FORM_NONE = "none"
+OTHER_FORM_DUPLICATE = "duplicate"
+OTHER_FORM_AMBIGUOUS = "ambiguous"
 
 
-def same_pnl_event(stored: Any, doc: dict[str, Any]) -> bool:
-    """True when ``stored`` is the same pnl event as ``doc`` (#1034): same source id when both have one, else
-    the same value in every identity field."""
-    if not isinstance(stored, dict):
-        return False
+def other_form_verdict(candidates: list[Any], doc: dict[str, Any]) -> str:
+    """How ``doc`` relates to stored docs of the other id form (#1034).
+
+    Only an equal ``execution_event_id`` proves the same event (a duplicate). Any other doc under the shared
+    decision, kind and instant may be another fill, so the event is kept and flagged as ambiguous.
+    """
     ours = (doc.get("payload") or {}).get("execution_event_id")
-    theirs = (stored.get("payload") or {}).get("execution_event_id")
-    if ours and theirs:
-        return bool(ours == theirs)
-    return all(stored.get(f) == doc.get(f) for f in _PNL_IDENTITY_FIELDS)
+    found = [c for c in candidates if isinstance(c, dict)]
+    if not found:
+        return OTHER_FORM_NONE
+    for stored in found:
+        theirs = (stored.get("payload") or {}).get("execution_event_id")
+        if ours and theirs and ours == theirs:
+            return OTHER_FORM_DUPLICATE
+    return OTHER_FORM_AMBIGUOUS
 
 
 class PnlConsumer:
@@ -334,10 +340,9 @@ class PnlConsumer:
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
             collection = adapter.db[PNL_EVENTS_COLLECTION]
             legacy_key = f"{event.decision_id}:{event.pnl_kind}:{ts_micro}"
-            if await self._stored_under_other_form(collection, legacy_key, doc):
-                # The same pnl event is already stored under the other id form (#1034): an old pod
-                # (no source id) and a new pod (source-linked) both publish each fill while a rollout
-                # overlaps. Not stored again, so no second Mongo doc and no second MySQL row.
+            verdict = await self._other_form(collection, legacy_key, doc)
+            if verdict == OTHER_FORM_DUPLICATE:
+                # The same source fill is already stored under the other id form (#1034).
                 logger.info(
                     "pnl_event_stored_under_legacy_id",
                     extra={
@@ -346,8 +351,22 @@ class PnlConsumer:
                     },
                 )
                 return True
+            if verdict == OTHER_FORM_AMBIGUOUS:
+                # A doc of the other id form shares the decision, kind and instant but cannot be proven the
+                # same fill. Never lose a fill: store it, flagged, and count it (#1034).
+                doc.setdefault("payload", {})["legacy_ambiguous"] = True
+                event.payload["legacy_ambiguous"] = True
+                logger.warning(
+                    "pnl_event_legacy_ambiguous",
+                    extra={
+                        "decision_id": event.decision_id,
+                        "pnl_kind": event.pnl_kind,
+                    },
+                )
             try:
                 await collection.insert_one(doc)
+                if verdict == OTHER_FORM_AMBIGUOUS:
+                    pnl_legacy_ambiguous.add(1, _METRIC_ATTRS)  # fresh inserts only
                 self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
@@ -367,16 +386,12 @@ class PnlConsumer:
             return False
 
     @staticmethod
-    async def _stored_under_other_form(
-        collection: Any, legacy_key: str, doc: dict[str, Any]
-    ) -> bool:
-        """True when this pnl event is already stored under the other `_id` form (#1034).
+    async def _other_form(collection: Any, legacy_key: str, doc: dict[str, Any]) -> str:
+        """Look for this pnl event under the other `_id` form (#1034); see ``other_form_verdict``.
 
         A source-linked event looks at the old ``decision:kind:timestamp_micros`` doc; an event without a
-        source id looks at the source-linked docs of that same decision, kind and instant. Sharing that key is
-        not enough: a doc is the same event only when both carry the same source id, or, when one has none,
-        every P&L field matches exactly (``same_pnl_event``). Two fills that share the key are both kept.
-        A lookup that keeps failing returns False and the event is stored: a P&L row is never lost.
+        source id looks at the source-linked docs of that same decision, kind and instant. A lookup that keeps
+        failing gives ``none`` and the event is stored: a P&L row is never lost.
         shortcut: one extra read per pnl event; drop once no pod runs the old form.
         """
         linked = bool((doc.get("payload") or {}).get("execution_event_id"))
@@ -391,14 +406,14 @@ class PnlConsumer:
                     candidates = await collection.find(
                         {"_id": {"$regex": f"^{re.escape(legacy_key)}:"}}
                     ).to_list(length=_OTHER_FORM_MAX_DOCS)
-                return any(same_pnl_event(c, doc) for c in candidates)
+                return other_form_verdict(candidates, doc)
             except Exception:
                 logger.warning(
                     "pnl legacy id lookup failed (attempt %d)",
                     attempt + 1,
                     exc_info=True,
                 )
-        return False
+        return OTHER_FORM_NONE
 
     def _schedule_mysql_persist(self, event: PnlEvent, doc_id: str) -> None:
         if (

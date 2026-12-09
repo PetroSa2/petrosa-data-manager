@@ -346,10 +346,14 @@ def _other_form_store(mock_db_manager) -> dict[str, dict]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_first", ["legacy", "source_linked"])
-async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
-    pnl_consumer, mock_db_manager, stored_first
+async def test_pnl_event_under_the_other_id_form_is_kept_and_flagged(
+    pnl_consumer, mock_db_manager, stored_first, monkeypatch
 ):
-    """#1034: during a rollout an old pod (no source id) and a new pod publish the same fill's pnl event."""
+    """#1034: a doc of the other id form without a matching source id is not proof; keep and flag it."""
+    import data_manager.consumer.pnl_consumer as module
+
+    counter = MagicMock()
+    monkeypatch.setattr(module, "pnl_legacy_ambiguous", counter)
     legacy = PnlEvent.from_nats_message(_pnl_payload())
     linked = PnlEvent.from_nats_message(
         _pnl_payload(execution_event_id="BTCUSDT:o1:1:filled")
@@ -358,14 +362,54 @@ async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
     stored = _other_form_store(mock_db_manager)
     first, second = (legacy, linked) if stored_first == "legacy" else (linked, legacy)
     assert await pnl_consumer._persist(first) is True
+    assert await pnl_consumer._persist(second) is True
     await _drain_mysql_tasks(pnl_consumer)
-    writes = mock_db_manager.mysql_adapter.write.call_count
-    assert await pnl_consumer._persist(second) is True  # the other pod's copy
-    await _drain_mysql_tasks(pnl_consumer)
-    assert len(stored) == 1
-    assert (
-        mock_db_manager.mysql_adapter.write.call_count == writes
-    )  # no second MySQL row
+    assert len(stored) == 2
+    flagged = [d for d in stored.values() if d["payload"].get("legacy_ambiguous")]
+    assert len(flagged) == 1
+    counter.add.assert_called_once()
+    rows = [c.args[0][0] for c in mock_db_manager.mysql_adapter.write.call_args_list]
+    assert [r.payload.get("legacy_ambiguous", False) for r in rows] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_then_two_distinct_source_ids_keeps_all_three(
+    pnl_consumer, mock_db_manager, monkeypatch
+):
+    """#1034 regression: an old row plus two fills sharing its key; a redelivered source is still one row."""
+    import data_manager.consumer.pnl_consumer as module
+
+    counter = MagicMock()
+    monkeypatch.setattr(module, "pnl_legacy_ambiguous", counter)
+    stored = _other_form_store(mock_db_manager)
+    legacy = PnlEvent.from_nats_message(_pnl_payload())
+    assert legacy is not None
+    assert await pnl_consumer._persist(legacy) is True
+    for source in ("BTCUSDT:o1:1:filled", "BTCUSDT:o1:2:filled", "BTCUSDT:o1:1:filled"):
+        event = PnlEvent.from_nats_message(_pnl_payload(execution_event_id=source))
+        assert event is not None
+        assert await pnl_consumer._persist(event) is True
+    assert len(stored) == 3
+    linked = [d for d in stored.values() if d["payload"].get("execution_event_id")]
+    assert len(linked) == 2
+    assert all(d["payload"]["legacy_ambiguous"] is True for d in linked)
+    assert counter.add.call_count == 2  # fresh flagged inserts, not the redelivery
+
+
+@pytest.mark.asyncio
+async def test_other_form_verdict_needs_an_equal_source_id():
+    from data_manager.consumer.pnl_consumer import other_form_verdict
+
+    linked = {"payload": {"execution_event_id": "a"}}
+    assert other_form_verdict([], linked) == "none"
+    assert other_form_verdict([{"payload": {}}], linked) == "ambiguous"
+    assert other_form_verdict([{"payload": {"execution_event_id": "b"}}], linked) == (
+        "ambiguous"
+    )
+    assert other_form_verdict([{"payload": {"execution_event_id": "a"}}], linked) == (
+        "duplicate"
+    )
+    assert other_form_verdict([linked], {"payload": {}}) == "ambiguous"
 
 
 @pytest.mark.asyncio
