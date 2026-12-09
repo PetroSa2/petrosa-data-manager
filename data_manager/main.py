@@ -255,6 +255,7 @@ class DataManagerApp:
         for collection in (
             "positions",
             "strategy_positions",
+            "pending_entries",
             "daily_pnl",
             "signals",
             "health_metrics",
