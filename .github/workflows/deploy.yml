@@ -75,6 +75,10 @@ jobs:
     # Docker build requires /var/run/docker.sock which petrosa-org-runners lack.
     # Convention across the Petrosa fleet: ubuntu-latest for image builds.
     runs-on: ubuntu-latest
+    # A release is never cancelled; only re-runs of the same version are serialized.
+    concurrency:
+      group: petrosa-data-manager-image-${{ needs.create-release.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -114,13 +118,21 @@ jobs:
         context: .
         platforms: linux/amd64
         push: true
-        tags: ${{ steps.meta.outputs.tags }}
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-data-manager:candidate-${{ github.run_id }}-${{ github.run_attempt }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
+    - name: Guard and promote release image tag
+      uses: PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@9ceb293b5c72b83ac43193a247c547aab535faa3
+      with:
+        image: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-data-manager
+        candidate-tag: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        target-tag: ${{ steps.version.outputs.version }}
+        registry-username: ${{ secrets.DOCKERHUB_USERNAME }}
+        registry-token: ${{ secrets.DOCKERHUB_TOKEN }}
 
   build-and-push-dashboard:
     name: Build & Push Dashboard
@@ -128,6 +140,10 @@ jobs:
     if: needs.detect-changes.outputs.dashboard == 'true'
     # Docker build — same reason as build-and-push above.
     runs-on: ubuntu-latest
+    # A release is never cancelled; only re-runs of the same version are serialized.
+    concurrency:
+      group: petrosa-dashboard-image-${{ needs.create-release.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -166,13 +182,21 @@ jobs:
         context: ./dashboard
         platforms: linux/amd64
         push: true
-        tags: ${{ steps.meta.outputs.tags }}
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-dashboard:candidate-${{ github.run_id }}-${{ github.run_attempt }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=dashboard
         cache-to: type=gha,mode=max,scope=dashboard
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
+    - name: Guard and promote release image tag
+      uses: PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@9ceb293b5c72b83ac43193a247c547aab535faa3
+      with:
+        image: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-dashboard
+        candidate-tag: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        target-tag: ${{ steps.version.outputs.version }}
+        registry-username: ${{ secrets.DOCKERHUB_USERNAME }}
+        registry-token: ${{ secrets.DOCKERHUB_TOKEN }}
 
   gitops-update:
     name: GitOps Update
