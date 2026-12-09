@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import constants
@@ -49,11 +50,13 @@ async def backfill_collection(
         if not documents:
             break
         models = []
+        ids = []
         for document in documents:
             document = dict(document)
-            document.pop("_id", None)
+            doc_id = document.pop("_id", None)
             try:
                 models.append(model_factory(**document))
+                ids.append(doc_id)
             except Exception:
                 logger.warning(
                     "Skipping invalid %s document during backfill",
@@ -62,7 +65,13 @@ async def backfill_collection(
                 )
         total += len(models)
         if models and not dry_run:
-            mysql_adapter.write(models, collection)
+            result = mysql_adapter.write(models, collection)
+            # Stamp only after MySQL confirmed every row, so the Mongo TTL cannot expire an uncopied row.
+            if getattr(result, "failed", 1) == 0:
+                await mongo_collection.update_many(
+                    {"_id": {"$in": ids}, "mysql_copied_at": {"$exists": False}},
+                    {"$set": {"mysql_copied_at": datetime.now(UTC)}},
+                )
     return total
 
 

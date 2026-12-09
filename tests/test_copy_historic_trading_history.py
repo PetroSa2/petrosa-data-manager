@@ -32,27 +32,44 @@ class Collection:
     def __init__(self, documents):
         self.documents = documents
         self.query = None
+        self.stamped = []
 
     def find(self, query):
         self.query = query
         return Cursor(self.documents.copy())
 
+    async def create_index(self, keys, **kwargs):
+        self.index = keys
+
+    async def update_many(self, query, update):
+        assert "mysql_copied_at" in update["$set"]
+        self.stamped.extend(query["_id"]["$in"])
+
 
 class Mysql:
-    def __init__(self):
+    def __init__(self, failed=0, foreign=()):
         self.batches = []
         self.natural_keys = []
+        self.failed = failed
+        self.foreign = set(foreign)  # trade ids MySQL stores under another symbol
+
+    def existing_trade_keys(self, trade_ids):
+        return {(self.symbol, i) for i in trade_ids if i not in self.foreign} | {
+            ("OTHERUSDT", i) for i in trade_ids if i in self.foreign
+        }
 
     def write_batch(
         self, models, collection, batch_size, *, insert_only=False, natural_key=None
     ):
+        self.symbol = models[0].symbol
         self.batches.append((models, collection, batch_size, insert_only))
         self.natural_keys.append(natural_key)
-        return WriteResult(inserted=len(models))
+        return WriteResult(inserted=len(models) - self.failed, failed=self.failed)
 
 
 def event(timestamp="2026-08-08T12:00:00Z"):
     return {
+        "_id": "e1",
         "decision_id": "decision-1",
         "strategy_id": "strategy-1",
         "order_id": "order-1",
@@ -63,6 +80,7 @@ def event(timestamp="2026-08-08T12:00:00Z"):
 
 def trade(timestamp="2026-08-09T12:00:00Z"):
     return {
+        "_id": "t1",
         "symbol": "BTCUSDT",
         "trade_id": 1,
         "timestamp": timestamp,
@@ -314,6 +332,7 @@ async def test_account_fill_is_written_insert_only_and_reports_day():
         "inserted": 1,
         "duplicates": 0,
         "failed": 0,
+        "trade_id_conflicts": 0,
         "days": {"2026-08-09": 1},
     }
     model = mysql.batches[0][0][0]
@@ -546,3 +565,166 @@ def test_every_copied_collection_has_a_natural_key_that_is_a_real_column():
         "execution_events": "event_key",
         "trades": "trade_id",
     }
+
+
+def _at(second, doc_id, trade_id):
+    stamp = datetime(2026, 8, 9, 12, 0, second, tzinfo=UTC)
+    return {**trade(stamp), "_id": doc_id, "trade_id": trade_id}
+
+
+async def _copy(collection, mysql, checkpoint, checkpoint_path, batch_size=10):
+    return await copy_collection(
+        collection,
+        mysql,
+        "trades_BTCUSDT",
+        batch_size=batch_size,
+        apply=True,
+        checkpoint=checkpoint,
+        checkpoint_path=checkpoint_path,
+        since=None,
+        until=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_batch_is_stamped_and_dry_run_is_not(tmp_path: Path):
+    collection = Collection([trade()])
+    await copy_collection(
+        collection,
+        Mysql(),
+        "trades_BTCUSDT",
+        batch_size=10,
+        apply=False,
+        checkpoint={},
+        checkpoint_path=None,
+        since=None,
+        until=None,
+    )
+    assert collection.stamped == []
+
+    await _copy(collection, Mysql(), {}, tmp_path / "c.json")
+    assert collection.stamped == ["t1"]
+
+
+@pytest.mark.asyncio
+async def test_failed_batch_stays_unstamped_and_checkpoint_does_not_move(
+    tmp_path: Path,
+):
+    collection = Collection([trade()])
+    path = tmp_path / "c.json"
+
+    result = await _copy(collection, Mysql(failed=1), {}, path)
+
+    assert result["failed"] == 1
+    assert collection.stamped == []
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_stamped_document_matches_the_ttl_partial_filter():
+    from data_manager.persistence_registry import ttl_policy_for_collection
+
+    policy = ttl_policy_for_collection("trades_BTCUSDT")
+    assert policy is not None
+    pfe = policy.partial_filter_expression
+    assert pfe == {"mysql_copied_at": {"$exists": True}}
+    doc = {"_id": "t1"}
+    assert (
+        "mysql_copied_at" not in doc
+    )  # unstamped: outside the TTL index, never expires
+
+    class Stamping(Collection):
+        async def update_many(self, query, update):
+            doc.update(update["$set"])
+
+    await _copy(Stamping([trade()]), Mysql(), {}, None)
+    assert "mysql_copied_at" in doc  # stamped: inside the TTL index
+
+
+@pytest.mark.asyncio
+async def test_restart_at_batch_boundary_skips_no_row_with_a_shared_timestamp(
+    tmp_path: Path,
+):
+    # Three rows share one timestamp; batch size 2 ends the first run's batch inside the tie.
+    rows = [_at(1, "a", 1), _at(1, "b", 2), _at(1, "c", 3), _at(2, "d", 4)]
+    path = tmp_path / "c.json"
+
+    class OneBatch(Collection):
+        def find(self, query):
+            self.query = query
+            return Cursor([r for r in self.documents if _after(r, query)][:2])
+
+    def _after(row, query):
+        bound = query.get("timestamp", {})
+        at = row["timestamp"]
+        if isinstance(at, str):
+            at = _timestamp(at)
+        if "$gte" in bound and at < bound["$gte"]:
+            return False
+        if "$or" not in query:
+            return True
+        return any(
+            (
+                "_id" in branch
+                and at == branch["timestamp"]
+                and row["_id"] > branch["_id"]["$gt"]
+            )
+            or ("_id" not in branch and at > branch["timestamp"]["$gt"])
+            for branch in query["$or"]
+        )
+
+    seen = []
+    mysql = Mysql()
+    for _ in range(3):
+        collection = OneBatch(rows)
+        checkpoint = _read(path)
+        await _copy(collection, mysql, checkpoint, path, batch_size=2)
+        seen.extend(collection.stamped)
+
+    assert seen == ["a", "b", "c", "d"]
+
+
+def _read(path: Path):
+    return copier._checkpoint(path)
+
+
+def test_legacy_string_checkpoint_resumes_with_gte():
+    query = copier._resume_query("2026-08-09T12:00:01+00:00", None, None)
+
+    assert query == {"timestamp": {"$gte": datetime(2026, 8, 9, 12, 0, 1, tzinfo=UTC)}}
+
+
+def test_compound_checkpoint_resumes_after_timestamp_and_id():
+    at = datetime(2026, 8, 9, 12, 0, 1, tzinfo=UTC)
+    until = datetime(2026, 8, 10, tzinfo=UTC)
+
+    query = copier._resume_query(copier._position(at, "b"), None, until)
+
+    assert query["$or"] == [
+        {"timestamp": {"$gt": at}},
+        {"timestamp": at, "_id": {"$gt": "b"}},
+    ]
+    assert query["timestamp"] == {"$gte": at, "$lt": until}
+
+
+def test_compound_checkpoint_round_trips_an_objectid():
+    from bson import ObjectId
+
+    at = datetime(2026, 8, 9, tzinfo=UTC)
+    oid = ObjectId()
+
+    query = copier._resume_query(copier._position(at, oid), None, None)
+
+    assert query["$or"][1]["_id"] == {"$gt": oid}
+
+
+@pytest.mark.asyncio
+async def test_same_trade_id_on_another_symbol_stays_unstamped(tmp_path: Path):
+    # MySQL is unique on trade_id alone: it holds trade 2 for OTHERUSDT, so this row was never inserted.
+    rows = [_at(1, "a", 1), _at(2, "b", 2)]
+    collection = Collection(rows)
+
+    result = await _copy(collection, Mysql(foreign={2}), {}, tmp_path / "c.json")
+
+    assert collection.stamped == ["a"]
+    assert result["trade_id_conflicts"] == 1
