@@ -550,7 +550,17 @@ class ExecutionEventsConsumer:
                         event.reason or "",
                     )
                 )
-            doc["_id"] = f"{event_key}:{event.event_type}"
+            # Fills of one order each carry their own exchange trade id (publisher puts it in the payload);
+            # keying by it keeps a second fill from being dropped as a replay (#1034).
+            trade_id = (
+                event.payload.get("trade_id")
+                if event.event_type in _FILL_EVENT_TYPES and event.order_id
+                else None
+            )
+            if trade_id not in (None, ""):
+                doc["_id"] = f"{event_key}:{trade_id}:{event.event_type}"
+            else:
+                doc["_id"] = f"{event_key}:{event.event_type}"
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError

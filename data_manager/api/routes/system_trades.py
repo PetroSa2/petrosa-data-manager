@@ -10,7 +10,7 @@ These read the system execution audit trail produced by tradeengine → NATS
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -45,10 +45,14 @@ def _serialize_trade(row: dict[str, Any]) -> dict[str, Any]:
     timestamp = row.get("timestamp")
     if isinstance(timestamp, datetime):
         timestamp = timestamp.isoformat()
+    trade_id = row.get("trade_id")
+    if trade_id is None:
+        trade_id = (row.get("payload") or {}).get("trade_id")
     return {
         "decision_id": row.get("decision_id"),
         "strategy_id": row.get("strategy_id"),
         "order_id": row.get("order_id"),
+        "trade_id": trade_id,
         "event_type": row.get("event_type"),
         "symbol": row.get("symbol"),
         "side": row.get("side"),
@@ -96,6 +100,9 @@ async def get_system_trades(
     end_date: datetime | None = Query(
         None, description="Exclusive end of the trade window (UTC)"
     ),
+    day: date | None = Query(
+        None, description="One UTC day (YYYY-MM-DD); overrides start_date/end_date"
+    ),
     limit: int = Query(100, ge=1, le=1000, description="Max trades to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
 ) -> dict[str, Any]:
@@ -106,6 +113,9 @@ async def get_system_trades(
     if mongodb is None:
         raise HTTPException(status_code=503, detail="MongoDB not available")
 
+    if day is not None:
+        start_date = datetime.combine(day, time.min, tzinfo=UTC)
+        end_date = start_date + timedelta(days=1)
     query = _build_fill_query(
         strategy_id=strategy_id,
         symbol=symbol,

@@ -153,6 +153,32 @@ def test_system_trades_paginates_in_mongo_not_memory():
         api_module.db_manager = None
 
 
+def test_system_trades_returns_trade_id():
+    """#1034: trade_id comes from the payload the publisher sent."""
+    row = _fill(side="buy", qty=1, price=100)
+    row["payload"] = {"trade_id": "991"}
+    try:
+        client = _client_with_fills([row, _fill(side="sell", qty=1, price=101)])
+        trades = client.get("/api/v1/trades").json()["trades"]
+        assert [t["trade_id"] for t in trades] == ["991", None]
+    finally:
+        api_module.db_manager = None
+
+
+def test_system_trades_day_filter_is_one_utc_day():
+    try:
+        client = _client_with_fills([])
+        r = client.get("/api/v1/trades", params={"day": "2026-05-21"})
+        assert r.status_code == 200
+        coll = api_module.db_manager.mongodb_adapter.db["execution_events"]
+        assert coll.find.call_args.args[0]["timestamp"] == {
+            "$gte": datetime(2026, 5, 21, tzinfo=UTC),
+            "$lt": datetime(2026, 5, 22, tzinfo=UTC),
+        }
+    finally:
+        api_module.db_manager = None
+
+
 def test_system_trades_summary_is_bounded():
     """#529: PnL replay cannot paginate, so the scan must be explicitly capped."""
     from data_manager.api.routes.system_trades import _SUMMARY_MAX_FILLS

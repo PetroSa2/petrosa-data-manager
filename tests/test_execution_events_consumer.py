@@ -786,3 +786,44 @@ async def test_fill_metrics_normalize_side_case(execution_events_consumer, monke
     attrs = mocks["execution_fills_total"].add.call_args.args[1]
     assert attrs["symbol"] == "BTCUSDT"
     assert attrs["side"] == "sell"
+
+
+@pytest.mark.asyncio
+async def test_two_fills_of_one_order_are_both_stored_and_replay_is_ignored(
+    execution_events_consumer, mock_db_manager
+):
+    """#1034: each trade id keys its own fill doc; a replayed fill is still a duplicate."""
+    from pymongo.errors import DuplicateKeyError
+
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored[doc["_id"]] = doc
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+
+    def fill(trade_id):
+        body = _exec_payload(event_type="partial_fill")
+        if trade_id is not None:
+            body["trade_id"] = trade_id
+        event = ExecutionEvent.from_nats_message(body)
+        assert event is not None
+        return event
+
+    consumer = execution_events_consumer
+    order_id = fill(1).order_id
+    assert await consumer._persist(fill(1)) is True
+    assert consumer._last_persist_was_insert is True
+    assert await consumer._persist(fill(2)) is True
+    assert consumer._last_persist_was_insert is True
+    assert await consumer._persist(fill(2)) is True
+    assert consumer._last_persist_was_insert is False
+    assert await consumer._persist(fill(None)) is True
+    assert set(stored) == {
+        f"{order_id}:1:partial_fill",
+        f"{order_id}:2:partial_fill",
+        f"{order_id}:partial_fill",
+    }
