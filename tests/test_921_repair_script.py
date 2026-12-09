@@ -214,3 +214,14 @@ async def test_existing_scoped_or_old_form_event_is_not_duplicated():
         out = await m.repair(db, apply=True, pnl_usd=2.0)
         assert out["exit_event"] == {"action": "skip_exists", "written": 0}
         assert await db.execution_events.count_documents({}) == 2
+
+
+@pytest.mark.asyncio
+async def test_inserted_exit_matches_a_real_protective_leg_fill():
+    db = await seeded([entry()])
+    await m.repair(db, apply=True, pnl_usd=None)
+    event = await db.execution_events.find_one({"_id": m._exit_event_id()})
+    assert event["reason"] == "protective_leg_triggered_fill"
+    assert event["payload"]["position_side"] == "LONG"
+    assert event["payload"]["reduce_only"] is True
+    assert event["payload"]["close_reason"] == "protective_leg_triggered"

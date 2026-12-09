@@ -160,7 +160,13 @@ async def add_exit_event(
         "fill_quantity": EXIT_QTY,
         "price": EXIT_PRICE,
         "fill_price": EXIT_PRICE,
-        "payload": {"repair": "tradeengine#921"},
+        "reason": "protective_leg_triggered_fill",
+        "payload": {
+            "repair": "tradeengine#921",
+            "position_side": position.get("side") or "LONG",
+            "reduce_only": True,
+            "close_reason": "protective_leg_triggered",
+        },
         "received_at": datetime.now(UTC),
     }
     if apply:
