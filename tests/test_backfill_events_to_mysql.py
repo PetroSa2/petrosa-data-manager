@@ -118,3 +118,27 @@ async def test_backfill_apply_writes_each_batch():
     written = [record for call in mysql.write.call_args_list for record in call.args[0]]
     assert len(written) == 3
     assert all(isinstance(record, PnlEvent) for record in written)
+
+
+@pytest.mark.asyncio
+async def test_backfill_stamps_only_after_a_confirmed_write():
+    from unittest.mock import AsyncMock
+
+    from data_manager.db.write_result import WriteResult
+
+    for failed, stamped in ((0, True), (1, False)):
+        collection = MagicMock()
+        collection.find.return_value = FakeCursor([_doc(1), _doc(2)])
+        collection.update_many = AsyncMock()
+        mysql = MagicMock()
+        mysql.write.return_value = WriteResult(inserted=2 - failed, failed=failed)
+
+        await backfill_collection(
+            collection, mysql, "pnl_events", PnlEvent, batch_size=10, dry_run=False
+        )
+
+        assert collection.update_many.called is stamped
+        if stamped:
+            assert collection.update_many.call_args.args[0]["_id"] == {
+                "$in": ["d1", "d2"]
+            }

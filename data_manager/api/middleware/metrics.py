@@ -92,6 +92,12 @@ MYSQL_ARCHIVE_RECOPY_SKIPPED = Counter(
     ["collection", "reason"],
 )
 
+MYSQL_UNSTAMPED_PAST_TTL_DOCS = Gauge(
+    "data_manager_mysql_unstamped_past_ttl_docs",
+    "Mongo documents older than their TTL window that carry no mysql_copied_at, so the TTL index cannot expire them",
+    ["collection"],
+)
+
 DATABASE_OPERATION_DURATION = Histogram(
     "data_manager_database_operation_duration_seconds",
     "Database operation duration in seconds",

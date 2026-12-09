@@ -104,6 +104,9 @@ class MysqlArchiveRecopy:
         self._skip: set[Any] = set()
         self._last_read = 0
 
+    def _converter(self) -> Callable[[dict[str, Any]], Any]:
+        return CONVERTERS[self.collection]
+
     def _is_leader(self) -> bool:
         if not self.leader_election:
             return True
@@ -187,7 +190,7 @@ class MysqlArchiveRecopy:
             .to_list(length=RECOPY_BATCH)
         )
         self._last_read = len(documents)
-        convert = CONVERTERS[self.collection]
+        convert = self._converter()
         items: list[tuple[Any, Any]] = []
         for document in documents:
             try:
