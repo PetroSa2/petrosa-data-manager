@@ -855,3 +855,53 @@ async def test_exit_leg_from_oco_and_stream_paths_is_stored_once(
         assert event is not None
         assert await execution_events_consumer._persist(event) is True
     assert list(stored) == ["ord_abc123:filled"]
+
+
+class _FakeFills:
+    """Just enough of a Mongo collection for the fill-dedupe paths (#1034)."""
+
+    def __init__(self):
+        self.docs: dict[str, dict] = {}
+
+    async def insert_one(self, doc):
+        from pymongo.errors import DuplicateKeyError
+
+        if doc["_id"] in self.docs:
+            raise DuplicateKeyError("dup")
+        self.docs[doc["_id"]] = doc
+
+    async def find_one(self, query, projection=None):
+        import re
+
+        pattern = re.compile(query["_id"]["$regex"])
+        return next((d for k, d in self.docs.items() if pattern.match(k)), None)
+
+    async def delete_many(self, query):
+        for key in query["_id"]["$in"]:
+            doc = self.docs.get(key)
+            if doc and doc.get("reason") != "user_data_stream_fill":
+                del self.docs[key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order_level_first", [True, False])
+async def test_order_level_and_per_trade_fills_book_each_fill_once(
+    execution_events_consumer, mock_db_manager, order_level_first
+):
+    fake = _FakeFills()
+    mock_db_manager.mongodb_adapter.db.__getitem__.return_value = fake
+
+    def event(**kw):
+        e = ExecutionEvent.from_nats_message(_exec_payload(**kw))
+        assert e is not None
+        return e
+
+    order_level = event(reason="binance_filled", fill_qty=3.0)
+    trades = [
+        event(reason="user_data_stream_fill", trade_id=str(i), fill_qty=1.0)
+        for i in (1, 2, 3)
+    ]
+    sequence = [order_level, *trades] if order_level_first else [*trades, order_level]
+    for e in sequence:
+        assert await execution_events_consumer._persist(e) is True
+    assert sorted(fake.docs) == [f"ord_abc123:{i}:filled" for i in (1, 2, 3)]

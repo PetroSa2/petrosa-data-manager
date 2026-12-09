@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -570,9 +571,27 @@ class ExecutionEventsConsumer:
                 from pymongo.errors import DuplicateKeyError
             except ImportError:  # pragma: no cover - pymongo ships with motor
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
+            order_level = (
+                trade_id in (None, "")
+                and event.event_type in _FILL_EVENT_TYPES
+                and bool(event.order_id)
+                and event.reason != "user_data_stream_fill"
+                and not event.payload.get("reduce_only")
+            )
+            per_trade = trade_id not in (None, "")
+            collection = adapter.db[EXECUTION_EVENTS_COLLECTION]
+            if order_level and await self._has_per_trade_fills(
+                collection, event.order_id
+            ):
+                # The per-trade stream fills already book this order's fills; booking the order-level
+                # event too would count every fill twice (#1034).
+                self._last_persist_was_insert = False
+                return True
             try:
-                await adapter.db[EXECUTION_EVENTS_COLLECTION].insert_one(doc)
+                await collection.insert_one(doc)
                 self._last_persist_was_insert = True
+                if per_trade:
+                    await self._drop_order_level_fills(collection, event.order_id)
                 self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
@@ -589,6 +608,39 @@ class ExecutionEventsConsumer:
                 f"{event.order_id}:{event.event_type}: {e}"
             )
             return False
+
+    @staticmethod
+    async def _has_per_trade_fills(collection: Any, order_id: str) -> bool:
+        try:
+            found = await collection.find_one(
+                {
+                    "_id": {
+                        "$regex": f"^{re.escape(order_id)}:[^:]+:(filled|partial_fill)$"
+                    }
+                },
+                {"_id": 1},
+            )
+            return found is not None
+        except Exception:
+            logger.warning("per-trade fill lookup failed", exc_info=True)
+            return False
+
+    @staticmethod
+    async def _drop_order_level_fills(collection: Any, order_id: str) -> None:
+        """Remove an order-level fill doc stored before the first per-trade fill of the same order (#1034).
+
+        shortcut: the MySQL lake row of the dropped doc stays (insert-only); upgrade if readers use MySQL fills.
+        """
+        try:
+            await collection.delete_many(
+                {
+                    "_id": {"$in": [f"{order_id}:filled", f"{order_id}:partial_fill"]},
+                    "reason": {"$ne": "user_data_stream_fill"},
+                    "payload.reduce_only": {"$ne": True},
+                }
+            )
+        except Exception:
+            logger.warning("order-level fill cleanup failed", exc_info=True)
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
         """Stamp the regime without querying Mongo for every fill."""
