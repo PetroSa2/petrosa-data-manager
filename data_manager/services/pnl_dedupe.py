@@ -40,25 +40,21 @@ def _match(row: dict[str, Any]) -> tuple[Any, ...]:
 def drop_rollout_duplicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop a legacy pnl row that a source-linked row of the same event already counts; keep the row order.
 
-    The store flags a row ``legacy_ambiguous`` whenever a row of the other id form shares its decision, kind
-    and instant, so in a rollout both rows of a doubled fill carry or face that flag, whichever pod stored
-    first. The flag alone therefore proves nothing; this rule decides at read time.
+    Equal fields do not prove equal fills (two trades of one order can share decision, kind, instant, order
+    and P&L), so a row the store flagged ``legacy_ambiguous`` (any reason, either side) is never dropped and
+    never used to drop another: it counts as written. Only an unflagged pair can be dropped: an old pod's
+    legacy row (no ``execution_event_id``) stored with no check after a new pod's linked row, where exactly one
+    unflagged linked row in the same (decision_id, pnl_kind, timestamp) matches it on every ``MATCH_FIELDS``
+    value. Two or more matching linked rows keep every row. The old id form allows one legacy row per
+    (decision_id, pnl_kind, timestamp), so each pairs at most once.
 
-    A legacy row (no ``execution_event_id``) is the same fill as a linked row when, among rows sharing
-    (decision_id, pnl_kind, timestamp), exactly one linked row matches it on every ``MATCH_FIELDS`` value.
-    That proven legacy row is dropped and the linked row counts, whatever their ``legacy_ambiguous`` flags.
-    It stays counted (truly ambiguous) when:
-
-    * its fields match no linked row (a different fill), or
-    * two or more linked rows match it (it cannot be told which fill it doubles), or
-    * either row is flagged ``legacy_ambiguous_reason: lookup_failed`` (the store check never ran).
-
-    The old id form allows one legacy row per (decision_id, pnl_kind, timestamp), so each pairs at most once.
+    shortcut: only rows stored while old and new pods ran side by side (a rollout of #1035) can pair; once no
+    such rows are read, this is a no-op and can go.
     """
     candidates: dict[tuple[Any, ...], list[int]] = {}
     for index, row in enumerate(rows):
         payload = _payload(row)
-        if payload.get("execution_event_id") and not _lookup_failed(payload):
+        if payload.get("execution_event_id") and not payload.get("legacy_ambiguous"):
             key = (*_group_key(row), *_match(row))
             candidates.setdefault(key, []).append(index)
     if not candidates:
@@ -67,14 +63,12 @@ def drop_rollout_duplicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in rows:
         payload = _payload(row)
-        if not payload.get("execution_event_id") and not _lookup_failed(payload):
+        if not payload.get("execution_event_id") and not payload.get(
+            "legacy_ambiguous"
+        ):
             matches = candidates.get((*_group_key(row), *_match(row)), [])
             if len(matches) == 1 and matches[0] not in paired:
                 paired.add(matches[0])
                 continue
         out.append(row)
     return out
-
-
-def _lookup_failed(payload: dict[str, Any]) -> bool:
-    return payload.get("legacy_ambiguous_reason") == "lookup_failed"

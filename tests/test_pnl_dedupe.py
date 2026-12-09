@@ -63,13 +63,9 @@ def test_another_instant_is_another_event():
 async def test_drawdown_counts_a_doubled_loss_once():
     rows = [
         {**_row(100.0), "decision_id": "D0", "timestamp": NOW - timedelta(seconds=5)},
-        _row(-40.0),  # the old pod stored first
-        _row(
-            -40.0,
-            source="BTCUSDT:O1:1:filled",
-            legacy_ambiguous=True,
-            legacy_ambiguous_reason="ambiguous",
-        ),
+        # The new pod stored the linked row first; the old pod stored its legacy row after it, unchecked.
+        _row(-40.0, source="BTCUSDT:O1:1:filled"),
+        _row(-40.0),
     ]
     cursor = MagicMock()
     cursor.sort.return_value = cursor
@@ -92,26 +88,25 @@ def test_lifecycle_summary_counts_a_doubled_fill_once():
     assert summary["realized_pnl_usd"] == pytest.approx(-40.0)
 
 
+def test_distinct_fills_with_identical_match_fields_are_both_kept():
+    """#1034: two trades of one order can share every match field; the flagged row is a real fill."""
+    legacy = _row(-40.0)  # trade 1, from an old pod
+    trade_2 = _row(
+        -40.0,
+        source="BTCUSDT:O1:2:filled",
+        legacy_ambiguous=True,
+        legacy_ambiguous_reason="ambiguous",
+    )
+    assert drop_rollout_duplicates([legacy, trade_2]) == [legacy, trade_2]
+
+
 @pytest.mark.parametrize("flagged_side", ["linked", "legacy"])
-@pytest.mark.parametrize("reason", ["ambiguous", None])
-def test_flagged_row_of_a_proven_double_counts_once(flagged_side, reason):
-    """#1034: the store flags whichever row came second, so the flag does not block a proven pair."""
+@pytest.mark.parametrize("reason", ["ambiguous", "lookup_failed", None])
+def test_flagged_row_never_pairs(flagged_side, reason):
+    """#1034: a flagged row is kept as written, on either side, whatever the reason."""
     flags: dict[str, Any] = {"legacy_ambiguous": True}
     if reason:
         flags["legacy_ambiguous_reason"] = reason
-    legacy = _row(-40.0, **(flags if flagged_side == "legacy" else {}))
-    linked = _row(
-        -40.0,
-        source="BTCUSDT:O1:1:filled",
-        **(flags if flagged_side == "linked" else {}),
-    )
-    assert drop_rollout_duplicates([legacy, linked]) == [linked]
-
-
-@pytest.mark.parametrize("flagged_side", ["linked", "legacy"])
-def test_lookup_failed_row_never_pairs(flagged_side):
-    """#1034: a lookup_failed row's store check never ran, so it is truly ambiguous and counts."""
-    flags = {"legacy_ambiguous": True, "legacy_ambiguous_reason": "lookup_failed"}
     legacy = _row(-40.0, **(flags if flagged_side == "legacy" else {}))
     linked = _row(
         -40.0,
