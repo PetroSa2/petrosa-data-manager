@@ -62,7 +62,7 @@ async def test_mysql_read_overlaps_a_running_build_and_shaping_uses_the_worker(
     monkeypatch.setattr(analysis, "_shape_round_fills", shape)
     build_task = asyncio.create_task(analysis._run_heavy(build))
     await asyncio.to_thread(started.wait, 2)
-    raw = await asyncio.wait_for(asyncio.to_thread(analysis._read_round_fills_mysql), 2)
+    raw = await asyncio.wait_for(asyncio.to_thread(read), 2)
     assert raw == ["raw"]
     assert not names["read"].startswith("data-manager-analytics")
     release.set()
