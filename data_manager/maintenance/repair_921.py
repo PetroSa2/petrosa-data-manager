@@ -193,15 +193,16 @@ async def add_pnl_event(
     digest = hashlib.sha256(source.encode()).hexdigest()[:16]
     pnl_id = f"{decision_id}:closed:{ts_micro}:{digest}"
     legacy_id = f"{decision_id}:closed:{ts_micro}"
-    for found in (
-        await db["pnl_events"]
-        .find({"_id": {"$in": [pnl_id, legacy_id]}})
-        .to_list(length=None)
-    ):
+    exact = await db["pnl_events"].find_one({"_id": pnl_id})
+    if exact is not None:
+        # The exact source-digest row is the proof that this fill's P&L exists.
+        return {"action": "skip_exists", "written": 0, **report}
+    legacy = await db["pnl_events"].find_one({"_id": legacy_id})
+    if legacy is not None:
         # Same instant does not mean same fill: only this fill's own source id and order prove it.
-        same = (found.get("payload") or {}).get("execution_event_id") == source
-        if not (same and found.get("order_id") == EXIT_ORDER_ID):
-            raise Conflict(f"pnl_events {found['_id']} exists for another fill")
+        same = (legacy.get("payload") or {}).get("execution_event_id") == source
+        if not (same and legacy.get("order_id") == EXIT_ORDER_ID):
+            raise Conflict(f"pnl_events {legacy_id} exists for another fill")
         return {"action": "skip_exists", "written": 0, **report}
     doc = {
         "_id": pnl_id,

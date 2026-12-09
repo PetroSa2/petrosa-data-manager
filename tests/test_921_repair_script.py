@@ -258,3 +258,16 @@ async def test_legacy_pnl_id_of_this_fill_is_a_skip():
     out = await m.repair(db, apply=True, pnl_usd=2.0)
     assert out["pnl_event"]["action"] == "skip_exists"
     assert await db.pnl_events.count_documents({}) == 1
+
+
+@pytest.mark.asyncio
+async def test_exact_digest_row_wins_over_a_different_fill_on_the_legacy_id():
+    db = await seeded([entry()])
+    ts = int(m.EXIT_TIME.timestamp() * 1_000_000)
+    first = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert first["pnl_event"]["written"] == 1
+    await db.pnl_events.insert_one({"_id": f"dec1:closed:{ts}", "order_id": "999"})
+    out = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert out["pnl_event"]["action"] == "skip_exists"
+    assert "error" not in out
+    assert await db.pnl_events.count_documents({}) == 2
