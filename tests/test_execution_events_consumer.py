@@ -1027,21 +1027,51 @@ async def test_pre_rollout_fill_redelivered_after_rollout_is_a_duplicate(
 
 
 @pytest.mark.asyncio
-async def test_legacy_lookup_error_fails_closed(mock_db_manager, monkeypatch, caplog):
-    """#1034: if the legacy-id lookup fails, the stream fill is not inserted, booked or counted as stored."""
+async def test_legacy_lookup_error_retries_then_stores_flagged_fill(
+    mock_db_manager, monkeypatch, caplog
+):
+    """#1034: a lookup that keeps failing never loses the fill; it is stored flagged and booked once on read."""
     import data_manager.consumer.execution_events_consumer as module
+    from data_manager.services.fill_dedupe import drop_order_level_fills
 
+    monkeypatch.setattr(module, "LEGACY_LOOKUP_RETRY_DELAYS", (0.0, 0.0))
     failed = MagicMock()
     monkeypatch.setattr(module, "execution_messages_failed", failed)
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        stored[doc["_id"]] = doc
+
     collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
     collection.find_one = AsyncMock(side_effect=RuntimeError("mongo down"))
     hook = AsyncMock()
     consumer = ExecutionEventsConsumer(db_manager=mock_db_manager, on_persisted=hook)
     body = _exec_payload(reason="user_data_stream_fill", trade_id="1", pnl=None)
     with caplog.at_level("WARNING"):
         await consumer._process_message(_build_msg(body))
-    collection.insert_one.assert_not_called()
-    hook.assert_not_called()
-    failed.add.assert_called_once()
+    assert collection.find_one.await_count == 3  # first try plus two retries
+    assert list(stored) == ["ord_abc123:1:filled"]
+    assert stored["ord_abc123:1:filled"]["payload"]["legacy_check_failed"] is True
+    hook.assert_awaited_once()
     assert failed.add.call_args.args[1]["error_type"] == "legacy_lookup"
     assert "execution_event_legacy_lookup_failed" in caplog.text
+    # Had the same trade been stored under its legacy id, the read path keeps one row.
+    legacy = {**stored["ord_abc123:1:filled"], "_id": "ord_abc123:filled"}
+    assert len(drop_order_level_fills([legacy, stored["ord_abc123:1:filled"]])) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_lookup_retry_finds_the_legacy_row(mock_db_manager, monkeypatch):
+    import data_manager.consumer.execution_events_consumer as module
+
+    monkeypatch.setattr(module, "LEGACY_LOOKUP_RETRY_DELAYS", (0.0, 0.0))
+    body = _exec_payload(reason="user_data_stream_fill", trade_id="1", pnl=None)
+    legacy_event = ExecutionEvent.from_nats_message(body)
+    assert legacy_event is not None
+    legacy = {**legacy_event.model_dump(), "_id": "ord_abc123:filled"}
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.find_one = AsyncMock(side_effect=[RuntimeError("blip"), legacy])
+    consumer = ExecutionEventsConsumer(db_manager=mock_db_manager)
+    await consumer._process_message(_build_msg(body))
+    collection.insert_one.assert_not_called()

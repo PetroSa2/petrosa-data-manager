@@ -92,9 +92,22 @@ def order_level_remainder(
 def drop_order_level_fills(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Book each fill once when an order has an order-level row and per-trade rows; keep the row order.
 
+    Per-trade rows of the same exchange trade are kept once.
     Per order, an order-level row is dropped when its per-trade rows add up to its quantity, and cut to the
     remainder when they do not (a stream gap), so the order's quantity is booked once either way.
     """
+    # One row per exchange trade: a trade stored under its pre-#1034 id and again under its trade key (the
+    # legacy lookup failed at insert, ``payload.legacy_check_failed``) is booked once.
+    seen_trades: set[tuple[str, str, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for r in rows:
+        if is_per_trade_fill(r):
+            trade = (str(r["order_id"]), str(trade_id_of(r)), str(r["event_type"]))
+            if trade in seen_trades:
+                continue
+            seen_trades.add(trade)
+        unique.append(r)
+    rows = unique
     per_trade_qty: dict[str, float] = {}
     for r in rows:
         if is_per_trade_fill(r):
