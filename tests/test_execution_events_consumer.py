@@ -38,8 +38,6 @@ def mock_db_manager():
     mongo.db = MagicMock()
     collection = MagicMock()
     collection.insert_one = AsyncMock()
-    collection.find_one = AsyncMock(return_value=None)
-    collection.delete_many = AsyncMock()
     mongo.db.__getitem__.return_value = collection
     db_manager.mongodb_adapter = mongo
     db_manager.mysql_adapter = MagicMock()
@@ -432,10 +430,7 @@ async def test_persist_returns_false_when_mongo_fails(
 
 @pytest.mark.asyncio
 async def test_persist_dual_writes_to_mysql(execution_events_consumer, mock_db_manager):
-    # An order-level entry fill is left to the recopy job (#1034), so use a stream fill here.
-    event = ExecutionEvent.from_nats_message(
-        _exec_payload(reason="user_data_stream_fill")
-    )
+    event = ExecutionEvent.from_nats_message(_exec_payload())
     assert event is not None
     mock_db_manager.mysql_adapter.write.return_value.failed = 0
     assert await execution_events_consumer._persist(event) is True
@@ -862,39 +857,26 @@ async def test_exit_leg_from_oco_and_stream_paths_is_stored_once(
     assert list(stored) == ["ord_abc123:filled"]
 
 
-class _FakeFills:
-    """Just enough of a Mongo collection for the fill-dedupe paths (#1034)."""
-
-    def __init__(self):
-        self.docs: dict[str, dict] = {}
-
-    async def insert_one(self, doc):
-        from pymongo.errors import DuplicateKeyError
-
-        if doc["_id"] in self.docs:
-            raise DuplicateKeyError("dup")
-        self.docs[doc["_id"]] = doc
-
-    async def find_one(self, query, projection=None):
-        import re
-
-        pattern = re.compile(query["_id"]["$regex"])
-        return next((d for k, d in self.docs.items() if pattern.match(k)), None)
-
-    async def delete_many(self, query):
-        for key in query["_id"]["$in"]:
-            doc = self.docs.get(key)
-            if doc and doc.get("reason") != "user_data_stream_fill":
-                del self.docs[key]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order_level_first", [True, False])
 async def test_order_level_and_per_trade_fills_book_each_fill_once(
     execution_events_consumer, mock_db_manager, order_level_first
 ):
-    fake = _FakeFills()
-    mock_db_manager.mongodb_adapter.db.__getitem__.return_value = fake
+    """#1034: every row is stored and copied (no check-then-write race); readers book the order once."""
+    from pymongo.errors import DuplicateKeyError
+
+    from data_manager.services.fill_dedupe import drop_order_level_fills
+    from data_manager.services.pnl_calculator import PnlCalculator
+
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored[doc["_id"]] = doc
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
 
     def event(**kw):
         e = ExecutionEvent.from_nats_message(_exec_payload(**kw))
@@ -916,15 +898,15 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
     with patch(
         "data_manager.consumer.execution_events_consumer.copy_events_to_mysql", copy
     ):
-        for e in sequence:
+        for e in [*sequence, trades[0]]:  # the replayed trade is stored once
             assert await execution_events_consumer._persist(e) is True
         await _drain_mysql_tasks(execution_events_consumer)
-    expected = [f"ord_abc123:{i}:filled" for i in (1, 2, 3)]
-    assert sorted(fake.docs) == expected
-    # The order-level fill never reaches the insert-only MySQL lake (#1034).
-    assert sorted(copied) == expected
-    from data_manager.services.pnl_calculator import PnlCalculator
-
+    expected = ["ord_abc123:1:filled", "ord_abc123:2:filled", "ord_abc123:3:filled"]
+    assert sorted(stored) == sorted([*expected, "ord_abc123:filled"])
+    assert sorted(set(copied)) == sorted(stored)
     calc = PnlCalculator()
-    booked = sum(calc.apply_fill(doc).opened_qty for doc in fake.docs.values())
+    booked = sum(
+        calc.apply_fill(doc).opened_qty
+        for doc in drop_order_level_fills(list(stored.values()))
+    )
     assert booked == pytest.approx(3.0)

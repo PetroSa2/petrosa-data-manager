@@ -16,7 +16,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 import data_manager.api.app as api_module
-from data_manager.services.fill_dedupe import drop_order_level_fills
+from data_manager.services.fill_dedupe import (
+    drop_order_level_fills,
+    is_order_level_fill,
+    is_per_trade_fill,
+)
 from data_manager.services.pnl_calculator import PnlCalculator
 
 logger = logging.getLogger(__name__)
@@ -54,6 +58,15 @@ def _serialize_trade(row: dict[str, Any]) -> dict[str, Any]:
         "strategy_id": row.get("strategy_id"),
         "order_id": row.get("order_id"),
         "trade_id": trade_id,
+        # "trade": one exchange trade; "order": the whole order, also covered by its "trade" rows when both
+        # exist (#1034). Book an order from its trade rows and only the rest of its order row.
+        "fill_kind": (
+            "trade"
+            if is_per_trade_fill(row)
+            else "order"
+            if is_order_level_fill(row)
+            else None
+        ),
         "event_type": row.get("event_type"),
         "symbol": row.get("symbol"),
         "side": row.get("side"),

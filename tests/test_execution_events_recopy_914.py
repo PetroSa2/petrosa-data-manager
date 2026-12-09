@@ -386,7 +386,7 @@ async def test_event_key_of_a_persisted_event_is_what_recopy_and_dual_write_use(
         decision_id="d",
         strategy_id="s",
         order_id="o9",
-        event_type="placed",
+        event_type="filled",
         timestamp=NOW,
     )
     no_order = ExecutionEvent(
@@ -403,7 +403,7 @@ async def test_event_key_of_a_persisted_event_is_what_recopy_and_dual_write_use(
     await asyncio.gather(*consumer._mysql_persist_tasks)
 
     assert [d["_id"] for d in stored] == [
-        "o9:placed",
+        "o9:filled",
         f"s:rejected:{NOW.isoformat()}:why:rejected",
     ]
     assert list(mysql.rows) == [d["_id"] for d in stored]

@@ -11,6 +11,8 @@ from typing import Any
 
 FILL_EVENT_TYPES = frozenset({"filled", "partial_fill"})
 STREAM_FILL_REASON = "user_data_stream_fill"
+# Float noise allowed when per-trade quantities are summed against the order quantity.
+QTY_TOLERANCE = 1e-9
 
 
 def _field(row: dict[str, Any], key: str) -> Any:
@@ -48,13 +50,64 @@ def is_order_level_fill(row: dict[str, Any]) -> bool:
     return _entry_fill(row) and row.get("reason") != STREAM_FILL_REASON
 
 
+def fill_qty(row: dict[str, Any]) -> float:
+    for key in ("fill_qty", "fill_quantity", "qty"):
+        value = row.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
+def order_level_remainder(
+    row: dict[str, Any], per_trade_qty: float
+) -> dict[str, Any] | None:
+    """The part of an order-level fill not already booked by ``per_trade_qty`` of per-trade fills.
+
+    None when the per-trade fills cover it; the row itself when none were booked; otherwise a copy with the
+    quantity (and any pnl and fee, pro rata) cut to the remainder, at the order's average price.
+    """
+    qty = fill_qty(row)
+    if per_trade_qty <= 0:
+        return row
+    remainder = qty - per_trade_qty
+    if remainder <= QTY_TOLERANCE * max(1.0, qty):
+        return None
+    share = remainder / qty
+    out = dict(row)
+    for key in ("fill_qty", "fill_quantity", "qty"):
+        if out.get(key) is not None:
+            out[key] = remainder
+    for key in ("pnl", "fee"):
+        try:
+            if out.get(key) is not None:
+                out[key] = float(out[key]) * share
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def drop_order_level_fills(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop the order-level fill rows of every order that also has per-trade fill rows; keep the order."""
-    per_trade_orders = {str(r["order_id"]) for r in rows if is_per_trade_fill(r)}
-    if not per_trade_orders:
+    """Book each fill once when an order has an order-level row and per-trade rows; keep the row order.
+
+    Per order, an order-level row is dropped when its per-trade rows add up to its quantity, and cut to the
+    remainder when they do not (a stream gap), so the order's quantity is booked once either way.
+    """
+    per_trade_qty: dict[str, float] = {}
+    for r in rows:
+        if is_per_trade_fill(r):
+            key = str(r["order_id"])
+            per_trade_qty[key] = per_trade_qty.get(key, 0.0) + fill_qty(r)
+    if not per_trade_qty:
         return rows
-    return [
-        r
-        for r in rows
-        if not (is_order_level_fill(r) and str(r["order_id"]) in per_trade_orders)
-    ]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if is_order_level_fill(r) and str(r["order_id"]) in per_trade_qty:
+            kept = order_level_remainder(r, per_trade_qty[str(r["order_id"])])
+            if kept is not None:
+                out.append(kept)
+        else:
+            out.append(r)
+    return out

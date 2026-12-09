@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -40,11 +39,7 @@ from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
-from data_manager.services.fill_dedupe import (
-    is_order_level_fill,
-    is_per_trade_fill,
-    trade_id_of,
-)
+from data_manager.services.fill_dedupe import is_per_trade_fill, trade_id_of
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
 
@@ -570,22 +565,13 @@ class ExecutionEventsConsumer:
                 from pymongo.errors import DuplicateKeyError
             except ImportError:  # pragma: no cover - pymongo ships with motor
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
-            order_level = is_order_level_fill(doc)
+            # An order-level fill and the per-trade fills of the same order are all stored (and copied to
+            # MySQL); readers book the order once through fill_dedupe, so no check-then-write race (#1034).
             collection = adapter.db[EXECUTION_EVENTS_COLLECTION]
-            if order_level and await self._has_per_trade_fills(
-                collection, event.order_id
-            ):
-                # The per-trade stream fills already book this order's fills; booking the order-level
-                # event too would count every fill twice (#1034).
-                self._last_persist_was_insert = False
-                return True
             try:
                 await collection.insert_one(doc)
                 self._last_persist_was_insert = True
-                if per_trade:
-                    await self._drop_order_level_fills(collection, event.order_id)
-                if not order_level:
-                    self._schedule_mysql_persist(event, doc["_id"])
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
                 self._last_persist_was_insert = False
@@ -593,8 +579,7 @@ class ExecutionEventsConsumer:
                     "execution_event_already_persisted",
                     extra={"order_id": event.order_id, "event_type": event.event_type},
                 )
-                if not order_level:
-                    self._schedule_mysql_persist(event, doc["_id"])
+                self._schedule_mysql_persist(event, doc["_id"])
                 return True
         except Exception as e:
             logger.error(
@@ -602,42 +587,6 @@ class ExecutionEventsConsumer:
                 f"{event.order_id}:{event.event_type}: {e}"
             )
             return False
-
-    @staticmethod
-    async def _has_per_trade_fills(collection: Any, order_id: str) -> bool:
-        try:
-            found = await collection.find_one(
-                {
-                    "_id": {
-                        "$regex": f"^{re.escape(order_id)}:[^:]+:(filled|partial_fill)$"
-                    }
-                },
-                {"_id": 1},
-            )
-            return found is not None
-        except Exception:
-            logger.warning("per-trade fill lookup failed", exc_info=True)
-            return False
-
-    @staticmethod
-    async def _drop_order_level_fills(collection: Any, order_id: str) -> None:
-        """Remove an order-level fill doc stored before the first per-trade fill of the same order (#1034).
-
-        An order-level fill is not dual-written live: the recopy job copies it to MySQL only after its grace
-        period, so a doc removed here never reaches the insert-only lake.
-        shortcut: a per-trade fill arriving after the recopy grace (300 s) leaves both rows in MySQL; readers
-        drop the order-level one (fill_dedupe). Upgrade if the stream lag ever exceeds the grace.
-        """
-        try:
-            await collection.delete_many(
-                {
-                    "_id": {"$in": [f"{order_id}:filled", f"{order_id}:partial_fill"]},
-                    "reason": {"$ne": "user_data_stream_fill"},
-                    "payload.reduce_only": {"$ne": True},
-                }
-            )
-        except Exception:
-            logger.warning("order-level fill cleanup failed", exc_info=True)
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
         """Stamp the regime without querying Mongo for every fill."""
