@@ -38,6 +38,8 @@ def mock_db_manager():
     mongo.db = MagicMock()
     collection = MagicMock()
     collection.insert_one = AsyncMock()
+    collection.find_one = AsyncMock(return_value=None)
+    collection.delete_many = AsyncMock()
     mongo.db.__getitem__.return_value = collection
     db_manager.mongodb_adapter = mongo
     db_manager.mysql_adapter = MagicMock()
@@ -430,7 +432,10 @@ async def test_persist_returns_false_when_mongo_fails(
 
 @pytest.mark.asyncio
 async def test_persist_dual_writes_to_mysql(execution_events_consumer, mock_db_manager):
-    event = ExecutionEvent.from_nats_message(_exec_payload())
+    # An order-level entry fill is left to the recopy job (#1034), so use a stream fill here.
+    event = ExecutionEvent.from_nats_message(
+        _exec_payload(reason="user_data_stream_fill")
+    )
     assert event is not None
     mock_db_manager.mysql_adapter.write.return_value.failed = 0
     assert await execution_events_consumer._persist(event) is True
@@ -902,6 +907,24 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
         for i in (1, 2, 3)
     ]
     sequence = [order_level, *trades] if order_level_first else [*trades, order_level]
-    for e in sequence:
-        assert await execution_events_consumer._persist(e) is True
-    assert sorted(fake.docs) == [f"ord_abc123:{i}:filled" for i in (1, 2, 3)]
+    copied: list[str] = []
+
+    async def copy(_db, keyed, **_kw):
+        copied.extend(key for key, _ in keyed)
+        return len(keyed)
+
+    with patch(
+        "data_manager.consumer.execution_events_consumer.copy_events_to_mysql", copy
+    ):
+        for e in sequence:
+            assert await execution_events_consumer._persist(e) is True
+        await _drain_mysql_tasks(execution_events_consumer)
+    expected = [f"ord_abc123:{i}:filled" for i in (1, 2, 3)]
+    assert sorted(fake.docs) == expected
+    # The order-level fill never reaches the insert-only MySQL lake (#1034).
+    assert sorted(copied) == expected
+    from data_manager.services.pnl_calculator import PnlCalculator
+
+    calc = PnlCalculator()
+    booked = sum(calc.apply_fill(doc).opened_qty for doc in fake.docs.values())
+    assert booked == pytest.approx(3.0)

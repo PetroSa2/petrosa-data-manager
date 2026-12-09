@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 import data_manager.api.app as api_module
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import PnlCalculator
 
 logger = logging.getLogger(__name__)
@@ -181,7 +182,7 @@ async def get_system_trades_summary(
             .sort("timestamp", 1)
             .limit(_SUMMARY_MAX_FILLS)
         )
-        rows = await cursor.to_list(length=_SUMMARY_MAX_FILLS)
+        rows = drop_order_level_fills(await cursor.to_list(length=_SUMMARY_MAX_FILLS))
     except Exception as exc:
         logger.error("system trades summary: read failed: %s", exc, exc_info=True)
         raise HTTPException(

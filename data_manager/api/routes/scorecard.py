@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException, Query
 import constants
 import data_manager.api.app as api_module
 from data_manager.db.repositories.ledger_repository import LedgerRepository
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.round_book import (
     FILL_EVENT_TYPES,
     OpenRound,
@@ -141,7 +142,7 @@ async def _scored(start: datetime | None, end: datetime | None) -> Scored:
                 None,
             )
         book = RoundBook()
-        for row in fills:
+        for row in drop_order_level_fills(fills):
             book.apply(row)
     except HTTPException:
         raise

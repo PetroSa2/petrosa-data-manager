@@ -56,6 +56,7 @@ except ImportError:  # Python 3.10 compatibility
 
 from data_manager.models.execution_event import ExecutionEvent
 from data_manager.models.pnl_event import PnlEvent
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import PnlCalculator
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ class PnlEventPublisher:
         `apply_fill` impacts).
         """
         applied = 0
-        for row in events:
+        for row in drop_order_level_fills(events):
             if self._calculator.apply_fill(row) is not None:
                 applied += 1
         return applied

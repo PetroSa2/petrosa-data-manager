@@ -40,6 +40,11 @@ from data_manager.models.execution_event import ExecutionEvent
 from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
+from data_manager.services.fill_dedupe import (
+    is_order_level_fill,
+    is_per_trade_fill,
+    trade_id_of,
+)
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
 
@@ -554,14 +559,8 @@ class ExecutionEventsConsumer:
             # Only user-data-stream entry fills are per-trade (one event per exchange trade). Order-level and
             # protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key so
             # the two publishers collapse to one doc and readers that sum per order do not double count (#1034).
-            trade_id = (
-                event.payload.get("trade_id")
-                if event.event_type in _FILL_EVENT_TYPES
-                and event.order_id
-                and event.reason == "user_data_stream_fill"
-                and not event.payload.get("reduce_only")
-                else None
-            )
+            per_trade = is_per_trade_fill(doc)
+            trade_id = trade_id_of(doc) if per_trade else None
             if trade_id not in (None, ""):
                 doc["_id"] = f"{event_key}:{trade_id}:{event.event_type}"
             else:
@@ -571,14 +570,7 @@ class ExecutionEventsConsumer:
                 from pymongo.errors import DuplicateKeyError
             except ImportError:  # pragma: no cover - pymongo ships with motor
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
-            order_level = (
-                trade_id in (None, "")
-                and event.event_type in _FILL_EVENT_TYPES
-                and bool(event.order_id)
-                and event.reason != "user_data_stream_fill"
-                and not event.payload.get("reduce_only")
-            )
-            per_trade = trade_id not in (None, "")
+            order_level = is_order_level_fill(doc)
             collection = adapter.db[EXECUTION_EVENTS_COLLECTION]
             if order_level and await self._has_per_trade_fills(
                 collection, event.order_id
@@ -592,7 +584,8 @@ class ExecutionEventsConsumer:
                 self._last_persist_was_insert = True
                 if per_trade:
                     await self._drop_order_level_fills(collection, event.order_id)
-                self._schedule_mysql_persist(event, doc["_id"])
+                if not order_level:
+                    self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
                 self._last_persist_was_insert = False
@@ -600,7 +593,8 @@ class ExecutionEventsConsumer:
                     "execution_event_already_persisted",
                     extra={"order_id": event.order_id, "event_type": event.event_type},
                 )
-                self._schedule_mysql_persist(event, doc["_id"])
+                if not order_level:
+                    self._schedule_mysql_persist(event, doc["_id"])
                 return True
         except Exception as e:
             logger.error(
@@ -629,7 +623,10 @@ class ExecutionEventsConsumer:
     async def _drop_order_level_fills(collection: Any, order_id: str) -> None:
         """Remove an order-level fill doc stored before the first per-trade fill of the same order (#1034).
 
-        shortcut: the MySQL lake row of the dropped doc stays (insert-only); upgrade if readers use MySQL fills.
+        An order-level fill is not dual-written live: the recopy job copies it to MySQL only after its grace
+        period, so a doc removed here never reaches the insert-only lake.
+        shortcut: a per-trade fill arriving after the recopy grace (300 s) leaves both rows in MySQL; readers
+        drop the order-level one (fill_dedupe). Upgrade if the stream lag ever exceeds the grace.
         """
         try:
             await collection.delete_many(

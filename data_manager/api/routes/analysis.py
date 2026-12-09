@@ -31,6 +31,7 @@ from pymongo.errors import NetworkTimeout, PyMongoError
 import constants
 import data_manager.api.app as api_module
 from data_manager.services import performance_snapshots, strategy_stats_source
+from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.report_precompute import record_report_stage
 from data_manager.services.strategy_stats_snapshot_store import (
     StrategyStatsSnapshotStore,
@@ -1014,7 +1015,9 @@ def _leg_aware_pnl(
     if cut_over_ms is not None:
         book.set_cut_over(cut_over_ms)
     marks: dict[str, float] = {}
-    fills = [row for row in rows if row.get("event_type") in FILL_EVENT_TYPES]
+    fills = drop_order_level_fills(
+        [row for row in rows if row.get("event_type") in FILL_EVENT_TYPES]
+    )
     merged = fills + list(synthetic_rows or [])
     for row in sorted(
         merged, key=lambda r: _when(r) or datetime.min.replace(tzinfo=UTC)
@@ -1273,7 +1276,7 @@ def _calculate_strategy_performance(rows: list[dict[str, Any]]) -> dict[str, Any
 
     calculator = PnlCalculator()
     outcomes: list[bool] = []
-    for row in rows:
+    for row in drop_order_level_fills(rows):
         impact = calculator.apply_fill(row)
         if impact is not None and impact.realized_pnl != 0:
             outcomes.append(impact.realized_pnl > 0)
