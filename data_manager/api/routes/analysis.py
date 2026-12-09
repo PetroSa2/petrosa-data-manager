@@ -38,7 +38,14 @@ from data_manager.services.strategy_stats_snapshot_store import (
 
 logger = logging.getLogger(__name__)
 
-_ANALYTICS_EXECUTOR_WORKERS = 4
+# One worker by default: CPU-bound jobs hold the GIL, so more threads starve the event loop (#1006).
+
+
+def _analytics_workers() -> int:
+    return max(1, int(os.getenv("ANALYTICS_EXECUTOR_WORKERS", "1")))
+
+
+_ANALYTICS_EXECUTOR_WORKERS = _analytics_workers()
 _ANALYTICS_EXECUTOR = ThreadPoolExecutor(
     max_workers=_ANALYTICS_EXECUTOR_WORKERS, thread_name_prefix="data-manager-analytics"
 )
@@ -2125,7 +2132,7 @@ async def compute_closed_rounds(
             # petrosa-data-manager#823: the MySQL historic copy, plus the few Mongo documents not copied yet.
             mysql_started = monotonic()
             try:
-                mysql_rows = await _run_heavy(
+                mysql_rows = await asyncio.to_thread(
                     _read_round_fills_mysql,
                     mysql_history,
                     sorted(FILL_EVENT_TYPES),
@@ -2259,7 +2266,7 @@ async def compute_closed_rounds(
             history_started = monotonic()
             try:
                 # Synthetic exits: the exchange snapshot series after the cut-over (petrosa-data-manager#603).
-                exchange_history = await _run_heavy(repo.round_exchange_history)
+                exchange_history = await asyncio.to_thread(repo.round_exchange_history)
             except Exception as exc:
                 logger.warning("rounds: exchange history unavailable: %s", exc)
                 exchange_history = None
@@ -2315,11 +2322,11 @@ async def compute_closed_rounds(
                 exchange, historic_closed_entry_orders = await asyncio.gather(
                     _timed(
                         "round_overlay_snapshot",
-                        _run_heavy(repo.round_overlay_snapshot),
+                        asyncio.to_thread(repo.round_overlay_snapshot),
                     ),
                     _timed(
                         "closed_entry_order_ids",
-                        _run_heavy(repo.closed_entry_order_ids),
+                        asyncio.to_thread(repo.closed_entry_order_ids),
                     ),
                 )
                 historic_read = True
