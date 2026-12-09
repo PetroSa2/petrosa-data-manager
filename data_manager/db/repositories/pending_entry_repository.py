@@ -18,6 +18,21 @@ TERMINAL_STATUSES = ("done", "dropped")
 ALL_STATUSES = OPEN_STATUSES + TERMINAL_STATUSES
 
 
+# Lifecycle graph. Terminal states never reopen (a reopen would also leave _ttl_done_at set, so a live entry would
+# expire). placing -> placing is the stale-lease re-claim; it is only safe with the version guard.
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "submitting": frozenset({"pending", "dropped"}),
+    "pending": frozenset({"placing", "done", "dropped"}),
+    "placing": frozenset({"placing", "pending", "done", "dropped"}),
+    "done": frozenset(),
+    "dropped": frozenset(),
+}
+
+
+class PendingEntryIllegalTransition(ValueError):
+    pass
+
+
 class PendingEntryNotFound(LookupError):
     pass
 
@@ -67,15 +82,22 @@ class PendingEntryRepository(BaseRepository):
             await self._collection().find_one({"client_order_id": client_order_id})
         )
 
-    async def list_by_status(self, status: str, limit: int) -> list[dict[str, Any]]:
+    async def list_by_status(
+        self, status: str, limit: int, after: str | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """One page ordered by client_order_id. The flag says more rows follow (pass the last id as ``after``)."""
         statuses = list(OPEN_STATUSES) if status == "open" else [status]
+        query: dict[str, Any] = {"status": {"$in": statuses}}
+        if after:
+            query["client_order_id"] = {"$gt": after}
         cursor = (
             self._collection()
-            .find({"status": {"$in": statuses}})
-            .sort("created_at", ASCENDING)
-            .limit(limit)
+            .find(query)
+            .sort("client_order_id", ASCENDING)
+            .limit(limit + 1)
         )
-        return [self._public(doc) or {} async for doc in cursor]
+        rows = [self._public(doc) or {} async for doc in cursor]
+        return rows[:limit], len(rows) > limit
 
     async def transition(
         self,
@@ -83,16 +105,17 @@ class PendingEntryRepository(BaseRepository):
         expected_status: str,
         status: str,
         fields: dict[str, Any],
-        expected_version: int | None = None,
+        expected_version: int,
     ) -> dict[str, Any]:
-        """Compare-and-set on status (and optionally version). Raises on mismatch."""
+        """Compare-and-set on status and version. Raises on mismatch or an illegal transition."""
+        if status not in ALLOWED_TRANSITIONS.get(expected_status, frozenset()):
+            raise PendingEntryIllegalTransition(f"{expected_status} -> {status}")
         now = datetime.now(UTC)
         query: dict[str, Any] = {
             "client_order_id": client_order_id,
             "status": expected_status,
+            "version": expected_version,
         }
-        if expected_version is not None:
-            query["version"] = expected_version
         values: dict[str, Any] = {f"data.{k}": v for k, v in fields.items()}
         values.update({"status": status, "updated_at": now})
         if status in TERMINAL_STATUSES:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 import data_manager.api.app as api_module
 from data_manager.db.repositories.pending_entry_repository import (
     PendingEntryConflict,
+    PendingEntryIllegalTransition,
     PendingEntryNotFound,
     PendingEntryRepository,
 )
@@ -25,14 +27,15 @@ Status = Literal["submitting", "pending", "placing", "done", "dropped"]
 
 
 class PendingEntryCreate(BaseModel):
-    status: Status = "submitting"
+    status: Literal["submitting", "pending"] = "submitting"
     data: dict[str, Any] = Field(default_factory=dict)
 
 
 class PendingEntryPatch(BaseModel):
     expected_status: Status
     status: Status
-    expected_version: int | None = Field(default=None, ge=1)
+    # Required: a status-only guard lets two stale-lease recoveries (placing -> placing) both win.
+    expected_version: int = Field(..., ge=1)
     fields: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -43,10 +46,47 @@ def _repo() -> PendingEntryRepository:
     return PendingEntryRepository(manager.mysql_adapter, manager.mongodb_adapter)
 
 
+_PRICE_FIELDS = ("stop_loss", "take_profit", "stop_loss_pct", "take_profit_pct")
+_MAX_DEPTH = 8
+
+
+def _check_keys(value: Any, depth: int = 0) -> None:
+    """Every key at every depth: a string without '$', '.' or NUL (Mongo operators and paths)."""
+    if depth > _MAX_DEPTH:
+        raise HTTPException(status_code=422, detail="payload nested too deeply")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or key.startswith("$")
+                or "." in key
+                or "\x00" in key
+            ):
+                raise HTTPException(status_code=422, detail="invalid field name")
+            _check_keys(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _check_keys(item, depth + 1)
+
+
 def _check_fields(fields: dict[str, Any]) -> None:
-    # Field names become Mongo dotted paths: only plain snake_case names, never operators or nested paths.
+    # Top-level names become Mongo dotted paths (plain snake_case only); nested keys are checked too, and the
+    # stored order's stop and target must be numbers, since they size the protective legs.
     if any(not _FIELD.match(key) for key in fields):
         raise HTTPException(status_code=422, detail="invalid field name")
+    _check_keys(fields)
+    order = fields.get("order")
+    if isinstance(order, dict):
+        for name in _PRICE_FIELDS:
+            value = order.get(name)
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise HTTPException(status_code=422, detail=f"invalid {name}")
 
 
 async def _guard(call):
@@ -56,6 +96,8 @@ async def _guard(call):
         raise
     except PendingEntryNotFound as exc:
         raise HTTPException(status_code=404, detail="pending entry not found") from exc
+    except PendingEntryIllegalTransition as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except PendingEntryConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
@@ -99,9 +141,17 @@ async def list_pending_entries(
         "open", "submitting", "pending", "placing", "done", "dropped"
     ] = Query("open"),
     limit: int = Query(1000, ge=1, le=5000),
+    after: str | None = Query(None, max_length=128),
 ):
-    entries = await _guard(_repo().list_by_status(status, limit))
-    return jsonable_encoder({"entries": entries, "count": len(entries)})
+    entries, truncated = await _guard(_repo().list_by_status(status, limit, after))
+    return jsonable_encoder(
+        {
+            "entries": entries,
+            "count": len(entries),
+            "truncated": truncated,
+            "next_after": entries[-1]["client_order_id"] if truncated else None,
+        }
+    )
 
 
 @router.get("/{client_order_id}")
