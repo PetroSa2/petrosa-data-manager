@@ -113,27 +113,49 @@ class TradingStateRepository(BaseRepository):
         """Update a position only while it is open; False when closed or missing.
 
         The status filter is part of the update_one query, so the check and the
-        write are one atomic step. The MySQL-copy sequence is bumped only after
-        a cheap existence check, so a closed or missing position never moves it.
-        shortcut: a close landing between the check and the update still bumps
-        the sequence once and returns False; the copy then re-sends the same row.
+        write are one atomic step. The write must carry the next MySQL-copy
+        version, so the sequence is bumped first; when the guarded update
+        matches nothing, the bump is taken back (compare-and-decrement on the
+        same version), so a closed, missing or raced position leaves it unmoved.
         """
-        open_filter = {"position_id": position_id, "status": {"$in": OPEN_STATUSES}}
-        if not await self._collection("positions").find_one(open_filter):
-            return False
         query, update = await self._update(
             "positions", {"position_id": position_id}, data
         )
         query["status"] = {"$in": OPEN_STATUSES}
+        positions = self._collection("positions")
         try:
-            result = await self._collection("positions").update_one(query, update)
+            result = await positions.update_one(query, update)
         except DuplicateKeyError as exc:
+            await self._undo_sequence("positions", position_id, update)
             raise TradingStateConflictError("newer trading state write; retry") from exc
         if result.matched_count:
             return True
-        if await self._collection("positions").find_one(open_filter):
+        await self._undo_sequence("positions", position_id, update)
+        if await positions.find_one(
+            {"position_id": position_id, "status": {"$in": OPEN_STATUSES}}
+        ):
             raise TradingStateConflictError("newer trading state write; retry")
         return False
+
+    async def _undo_sequence(
+        self, table: str, key: str, update: dict[str, Any]
+    ) -> None:
+        """Take back a sequence bump whose write matched nothing.
+
+        Only while no newer writer has bumped it since; otherwise the counter
+        has moved past us and the gap is harmless (versions only need to grow).
+        """
+        version = update["$set"].get("_mysql_copy_version")
+        if version is None:
+            return
+        sequences = self._collection("trading_state_mysql_sequences")
+        sequence_id = f"{table}:{key}"
+        if version == 1:
+            await sequences.delete_one({"_id": sequence_id, "version": 1})
+        else:
+            await sequences.update_one(
+                {"_id": sequence_id, "version": version}, {"$inc": {"version": -1}}
+            )
 
     async def close_position(self, position_id: str, data: dict[str, Any]) -> bool:
         query, update = await self._update(
