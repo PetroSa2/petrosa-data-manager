@@ -1113,6 +1113,15 @@ class MongoDBAdapter(BaseAdapter):
                         name="expires_at_ttl",
                     ),
                 ]
+            elif collection == "pending_entries":
+                indexes = [
+                    IndexModel(
+                        [("client_order_id", ASCENDING)],
+                        unique=True,
+                        name="client_order_id_unique",
+                    ),
+                    IndexModel([("status", ASCENDING), ("created_at", ASCENDING)]),
+                ]
             elif collection == "config_rate_limits":
                 indexes = [
                     IndexModel([("changed_by", ASCENDING), ("timestamp", DESCENDING)]),

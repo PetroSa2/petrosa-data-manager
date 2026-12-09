@@ -124,6 +124,10 @@ REGISTRY: dict[str, PersistenceSpec] = {
         reason="live exchange-level position state written by tradeengine through the "
         "data-manager API (create/update_exchange_position); state, so its TTL never trips"
     ),
+    "pending_entries": operational(
+        reason="entries awaiting protective SL/TP legs, written by tradeengine through the "
+        "data-manager API (#915); open rows are live state, done/dropped rows expire after 7 days"
+    ),
     "trading_state_mysql_sequences": operational(
         reason="per-row MySQL copy version counters for trading state; must outlive "
         "the rows they version, so the TTL index never trips"
@@ -396,6 +400,9 @@ def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
             "timestamp",
             int(os.getenv("MONGODB_CONFIG_RATE_LIMITS_TTL_SECONDS", "3600")),
         )
+    if collection == "pending_entries":
+        # Stamped only when a row turns done or dropped, so an open entry never expires (tradeengine#915).
+        return TTLPolicy("_ttl_done_at", 7 * 86400, {"_ttl_done_at": {"$exists": True}})
     if collection in _STATE_COLLECTIONS or collection.startswith(
         _STATE_COLLECTION_PREFIXES
     ):
