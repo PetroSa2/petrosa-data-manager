@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, Body, HTTPException, Path, Query
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
@@ -49,7 +49,7 @@ def _check_fields(fields: dict[str, Any]) -> None:
         raise HTTPException(status_code=422, detail="invalid field name")
 
 
-async def _guard(call):  # type: ignore[no-untyped-def]
+async def _guard(call):
     try:
         return await call
     except HTTPException:
@@ -67,8 +67,8 @@ async def _guard(call):  # type: ignore[no-untyped-def]
 
 @router.put("/{client_order_id}")
 async def create_pending_entry(
-    client_order_id: str = _ID, body: PendingEntryCreate = ...
-):  # type: ignore[assignment]
+    client_order_id: str = _ID, body: PendingEntryCreate = Body(...)
+):
     _check_fields(body.data)
     entry, created = await _guard(
         _repo().create(client_order_id, body.status, body.data)
@@ -78,8 +78,8 @@ async def create_pending_entry(
 
 @router.patch("/{client_order_id}")
 async def patch_pending_entry(
-    client_order_id: str = _ID, body: PendingEntryPatch = ...
-):  # type: ignore[assignment]
+    client_order_id: str = _ID, body: PendingEntryPatch = Body(...)
+):
     _check_fields(body.fields)
     entry = await _guard(
         _repo().transition(

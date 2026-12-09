@@ -27,7 +27,7 @@ class PendingEntryConflict(ValueError):
 
 
 class PendingEntryRepository(BaseRepository):
-    def _collection(self):  # type: ignore[no-untyped-def]
+    def _collection(self):
         if self.mongodb is None or self.mongodb.db is None:
             raise RuntimeError("MongoDB is not available")
         return self.mongodb.db[PENDING_ENTRIES_COLLECTION]
