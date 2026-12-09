@@ -13,6 +13,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from bson import json_util
+
 import constants
 from data_manager.db.mongodb_adapter import MongoDBAdapter
 from data_manager.db.mysql_adapter import MySQLAdapter
@@ -82,20 +84,65 @@ def _collection_names(names: list[str], requested: str | None) -> list[str]:
     return [requested]
 
 
-def _checkpoint(path: Path | None) -> dict[str, str]:
+def _checkpoint(path: Path | None) -> dict[str, Any]:
+    """Read the checkpoint file: per collection a legacy timestamp string or a ``{timestamp, _id}`` object."""
     if path is None or not path.exists():
         return {}
     value = json.loads(path.read_text())
     if not isinstance(value, dict):
         raise ValueError("checkpoint must contain an object")
-    return {str(key): str(timestamp) for key, timestamp in value.items()}
+    return {
+        str(key): item if isinstance(item, dict) else str(item)
+        for key, item in value.items()
+    }
 
 
-def _save_checkpoint(path: Path, values: dict[str, str]) -> None:
+def _save_checkpoint(path: Path, values: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(json.dumps(values, sort_keys=True) + "\n")
     os.replace(temporary, path)
+
+
+def _position(timestamp: datetime, doc_id: Any) -> dict[str, Any]:
+    """The compound checkpoint: ``_id`` is stored as extended JSON so an ObjectId survives the file."""
+    return {
+        "timestamp": timestamp.isoformat(),
+        "_id": json.loads(json_util.dumps(doc_id)),
+    }
+
+
+def _resume_query(
+    saved: Any, since: datetime | None, until: datetime | None
+) -> dict[str, Any]:
+    """Build the Mongo filter. A compound checkpoint resumes strictly after ``(timestamp, _id)``;
+    a legacy string checkpoint resumes with ``$gte`` (the write is insert-only, so a repeat is harmless).
+    shortcut: the equality on ``timestamp`` matches BSON dates only; a document whose ``timestamp`` is stored
+    as a string or number was never reachable by a date bound either. Upgrade if such documents must resume."""
+    bound: dict[str, Any] = {}
+    if since:
+        bound["$gt"] = since
+    if until:
+        bound["$lt"] = until
+    query: dict[str, Any] = {}
+    if isinstance(saved, dict):
+        at = _timestamp(saved["timestamp"])
+        doc_id = json_util.loads(json.dumps(saved["_id"]))
+        query["$or"] = [
+            {"timestamp": {"$gt": at}},
+            {"timestamp": at, "_id": {"$gt": doc_id}},
+        ]
+        if since is None or at > since:
+            bound["$gte"] = at
+            bound.pop("$gt", None)
+    elif saved:
+        at = _timestamp(saved)
+        if since is None or at >= since:
+            bound["$gte"] = at
+            bound.pop("$gt", None)
+    if bound:
+        query["timestamp"] = bound
+    return query
 
 
 def _model(collection: str, document: dict[str, Any]) -> Any:
@@ -123,35 +170,28 @@ async def copy_collection(
     *,
     batch_size: int,
     apply: bool,
-    checkpoint: dict[str, str],
+    checkpoint: dict[str, Any],
     checkpoint_path: Path | None,
     since: datetime | None,
     until: datetime | None,
 ) -> dict[str, Any]:
-    query: dict[str, Any] = {}
-    lower = since
-    saved = checkpoint.get(collection)
-    if saved:
-        lower = max(lower, _timestamp(saved)) if lower else _timestamp(saved)
-    if lower or until:
-        query["timestamp"] = {}
-        if lower:
-            query["timestamp"]["$gt"] = lower
-        if until:
-            query["timestamp"]["$lt"] = until
-    cursor = mongo_collection.find(query).sort("timestamp", 1)
+    query = _resume_query(checkpoint.get(collection), since, until)
+    cursor = mongo_collection.find(query).sort([("timestamp", 1), ("_id", 1)])
     counts: Counter[str] = Counter()
     invalid = 0
     copied = 0
     inserted = 0
     duplicates = 0
     failed = 0
+    # Once a batch has failed rows the checkpoint stops moving, so a re-run retries them.
+    advance = True
     while True:
         documents = await cursor.to_list(length=batch_size)
         if not documents:
             break
         models = []
-        last_timestamp: datetime | None = None
+        ids: list[Any] = []
+        last: tuple[datetime, Any] | None = None
         for document in documents:
             try:
                 model = _model(collection, dict(document))
@@ -159,7 +199,8 @@ async def copy_collection(
                 invalid += 1
                 continue
             models.append(model)
-            last_timestamp = model.timestamp
+            ids.append(document["_id"])
+            last = (_timestamp(document["timestamp"]), document["_id"])
             counts[model.timestamp.astimezone(UTC).date().isoformat()] += 1
         if models and apply:
             table = "execution_events" if collection == "execution_events" else "trades"
@@ -173,8 +214,16 @@ async def copy_collection(
             inserted += result.inserted
             duplicates += result.duplicates
             failed += result.failed
-            if checkpoint_path and last_timestamp:
-                checkpoint[collection] = last_timestamp.isoformat()
+            if result.failed:
+                advance = False
+            else:
+                # Stamp only rows MySQL confirmed (inserted or duplicate), so the Mongo TTL can expire them.
+                await mongo_collection.update_many(
+                    {"_id": {"$in": ids}, "mysql_copied_at": {"$exists": False}},
+                    {"$set": {"mysql_copied_at": datetime.now(UTC)}},
+                )
+            if advance and checkpoint_path and last:
+                checkpoint[collection] = _position(*last)
                 _save_checkpoint(checkpoint_path, checkpoint)
         copied += len(models)
     return {
@@ -205,6 +254,11 @@ async def run(args: argparse.Namespace) -> list[dict[str, Any]]:
         until = _timestamp(args.until) if args.until else None
         results = []
         for name in selected:
+            if args.apply:
+                # Backs the (timestamp, _id) sort and resume filter; idempotent.
+                await mongo.db[name].create_index(
+                    [("timestamp", 1), ("_id", 1)], name="timestamp_id", background=True
+                )
             results.append(
                 await copy_collection(
                     mongo.db[name],
