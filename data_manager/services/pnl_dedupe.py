@@ -40,29 +40,41 @@ def _match(row: dict[str, Any]) -> tuple[Any, ...]:
 def drop_rollout_duplicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop a legacy pnl row that a source-linked row of the same event already counts; keep the row order.
 
-    Among rows sharing (decision_id, pnl_kind, timestamp), a row without ``execution_event_id`` is dropped when
-    an unpaired row with one matches it on every ``MATCH_FIELDS`` value (one legacy row per linked row). Rows
-    whose fields differ are different fills and are all kept. A row flagged ``legacy_ambiguous`` (any reason,
-    linked or not) never pairs: it was stored on purpose next to a possible twin, so it is kept as written.
-    In practice only an unflagged pair dedupes: the old pod's row stored after the new pod's linked row.
+    The store flags a row ``legacy_ambiguous`` whenever a row of the other id form shares its decision, kind
+    and instant, so in a rollout both rows of a doubled fill carry or face that flag, whichever pod stored
+    first. The flag alone therefore proves nothing; this rule decides at read time.
+
+    A legacy row (no ``execution_event_id``) is the same fill as a linked row when, among rows sharing
+    (decision_id, pnl_kind, timestamp), exactly one linked row matches it on every ``MATCH_FIELDS`` value.
+    That proven legacy row is dropped and the linked row counts, whatever their ``legacy_ambiguous`` flags.
+    It stays counted (truly ambiguous) when:
+
+    * its fields match no linked row (a different fill), or
+    * two or more linked rows match it (it cannot be told which fill it doubles), or
+    * either row is flagged ``legacy_ambiguous_reason: lookup_failed`` (the store check never ran).
+
+    The old id form allows one legacy row per (decision_id, pnl_kind, timestamp), so each pairs at most once.
     """
-    linked: dict[tuple[Any, ...], int] = {}
-    for row in rows:
+    candidates: dict[tuple[Any, ...], list[int]] = {}
+    for index, row in enumerate(rows):
         payload = _payload(row)
-        if payload.get("execution_event_id") and not payload.get("legacy_ambiguous"):
+        if payload.get("execution_event_id") and not _lookup_failed(payload):
             key = (*_group_key(row), *_match(row))
-            linked[key] = linked.get(key, 0) + 1
-    if not linked:
+            candidates.setdefault(key, []).append(index)
+    if not candidates:
         return rows
+    paired: set[int] = set()
     out: list[dict[str, Any]] = []
     for row in rows:
         payload = _payload(row)
-        if not payload.get("execution_event_id") and not payload.get(
-            "legacy_ambiguous"
-        ):
-            key = (*_group_key(row), *_match(row))
-            if linked.get(key, 0) > 0:
-                linked[key] -= 1
+        if not payload.get("execution_event_id") and not _lookup_failed(payload):
+            matches = candidates.get((*_group_key(row), *_match(row)), [])
+            if len(matches) == 1 and matches[0] not in paired:
+                paired.add(matches[0])
                 continue
         out.append(row)
     return out
+
+
+def _lookup_failed(payload: dict[str, Any]) -> bool:
+    return payload.get("legacy_ambiguous_reason") == "lookup_failed"

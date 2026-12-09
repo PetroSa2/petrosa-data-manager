@@ -48,19 +48,9 @@ def test_one_legacy_row_pairs_with_one_linked_row_only():
     legacy = _row(-40.0)
     first = _row(-40.0, source="BTCUSDT:O1:1:filled")
     second = _row(-40.0, source="BTCUSDT:O1:2:filled")
-    assert drop_rollout_duplicates([legacy, first, second]) == [first, second]
+    # Two linked rows match one legacy row: it cannot be told which it doubles, so all count.
+    assert drop_rollout_duplicates([legacy, first, second]) == [legacy, first, second]
     assert drop_rollout_duplicates([legacy, _row(-40.0)]) == [legacy, _row(-40.0)]
-
-
-def test_lookup_failed_rows_never_pair():
-    legacy = _row(-40.0)
-    flagged = _row(
-        -40.0,
-        source="BTCUSDT:O1:1:filled",
-        legacy_ambiguous=True,
-        legacy_ambiguous_reason="lookup_failed",
-    )
-    assert drop_rollout_duplicates([legacy, flagged]) == [legacy, flagged]
 
 
 def test_another_instant_is_another_event():
@@ -73,8 +63,13 @@ def test_another_instant_is_another_event():
 async def test_drawdown_counts_a_doubled_loss_once():
     rows = [
         {**_row(100.0), "decision_id": "D0", "timestamp": NOW - timedelta(seconds=5)},
-        _row(-40.0),
-        _row(-40.0, source="BTCUSDT:O1:1:filled"),
+        _row(-40.0),  # the old pod stored first
+        _row(
+            -40.0,
+            source="BTCUSDT:O1:1:filled",
+            legacy_ambiguous=True,
+            legacy_ambiguous_reason="ambiguous",
+        ),
     ]
     cursor = MagicMock()
     cursor.sort.return_value = cursor
@@ -97,20 +92,36 @@ def test_lifecycle_summary_counts_a_doubled_fill_once():
     assert summary["realized_pnl_usd"] == pytest.approx(-40.0)
 
 
-@pytest.mark.parametrize("reason", ["lookup_failed", "ambiguous"])
-def test_flagged_unlinked_row_is_never_dropped(reason):
-    """#1034: an unlinked row stored flagged next to a possible twin is a real fill until proven otherwise."""
-    flagged = _row(-40.0, legacy_ambiguous=True, legacy_ambiguous_reason=reason)
-    linked = _row(-40.0, source="BTCUSDT:O1:1:filled")
-    assert drop_rollout_duplicates([flagged, linked]) == [flagged, linked]
-
-
-@pytest.mark.parametrize("reason", ["ambiguous", "lookup_failed", None])
-def test_flagged_linked_row_never_pairs(reason):
-    """#1034: a linked row stored flagged next to an old row keeps both; only unflagged pairs dedupe."""
-    legacy = _row(-40.0)
-    flags = {"legacy_ambiguous": True}
+@pytest.mark.parametrize("flagged_side", ["linked", "legacy"])
+@pytest.mark.parametrize("reason", ["ambiguous", None])
+def test_flagged_row_of_a_proven_double_counts_once(flagged_side, reason):
+    """#1034: the store flags whichever row came second, so the flag does not block a proven pair."""
+    flags: dict[str, Any] = {"legacy_ambiguous": True}
     if reason:
         flags["legacy_ambiguous_reason"] = reason
-    linked = _row(-40.0, source="BTCUSDT:O1:1:filled", **flags)
+    legacy = _row(-40.0, **(flags if flagged_side == "legacy" else {}))
+    linked = _row(
+        -40.0,
+        source="BTCUSDT:O1:1:filled",
+        **(flags if flagged_side == "linked" else {}),
+    )
+    assert drop_rollout_duplicates([legacy, linked]) == [linked]
+
+
+@pytest.mark.parametrize("flagged_side", ["linked", "legacy"])
+def test_lookup_failed_row_never_pairs(flagged_side):
+    """#1034: a lookup_failed row's store check never ran, so it is truly ambiguous and counts."""
+    flags = {"legacy_ambiguous": True, "legacy_ambiguous_reason": "lookup_failed"}
+    legacy = _row(-40.0, **(flags if flagged_side == "legacy" else {}))
+    linked = _row(
+        -40.0,
+        source="BTCUSDT:O1:1:filled",
+        **(flags if flagged_side == "linked" else {}),
+    )
     assert drop_rollout_duplicates([legacy, linked]) == [legacy, linked]
+
+
+def test_flagged_rows_with_different_pnl_both_count():
+    flags = {"legacy_ambiguous": True, "legacy_ambiguous_reason": "ambiguous"}
+    rows = [_row(-40.0), _row(-15.0, source="BTCUSDT:O1:2:filled", **flags)]
+    assert drop_rollout_duplicates(rows) == rows
