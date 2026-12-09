@@ -132,12 +132,23 @@ def drop_order_level_fills(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def execution_event_id(event: Any) -> str:
-    """The `execution_events` _id of an event: one per exchange trade for stream entry fills (#1034).
+    """The `execution_events` _id of an event (#1034).
 
-    A stream fill is ``symbol:order_id:trade_id:event_type`` (order ids repeat across symbols). Order-level and
-    protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key
-    so the two publishers collapse to one doc. A replay of the same event gives the same id.
+    Binance Futures order ids are unique per symbol only, so a fill with an order id and a symbol is scoped by
+    symbol: a stream entry fill is ``symbol:order_id:trade_id:event_type`` (one per exchange trade), any other
+    fill ``symbol:order_id:event_type`` (OCO and stream exit legs of one order still collapse to one doc).
+    Other events keep ``order_id:event_type``. A replay of the same event gives the same id.
     """
+    row = {
+        "event_type": event.event_type,
+        "order_id": event.order_id,
+        "symbol": event.symbol,
+        "reason": event.reason,
+        "payload": event.payload,
+    }
+    scoped = scoped_fill_id(row)
+    if scoped is not None:
+        return scoped
     event_key = event.order_id or event.payload.get("idempotency_key")
     if not event_key:
         event_key = ":".join(
@@ -148,29 +159,40 @@ def execution_event_id(event: Any) -> str:
                 event.reason or "",
             )
         )
-    row = {
-        "event_type": event.event_type,
-        "order_id": event.order_id,
-        "symbol": event.symbol,
-        "reason": event.reason,
-        "payload": event.payload,
-    }
-    trade_keyed = per_trade_fill_id(row)
-    if trade_keyed is not None:
-        return trade_keyed
     return f"{event_key}:{event.event_type}"
 
 
-def per_trade_fill_id(row: dict[str, Any]) -> str | None:
-    """The trade-keyed `_id` a stream entry fill row has, or would have, since #1034; None for other rows."""
-    if not is_per_trade_fill(row):
+def scoped_fill_id(row: dict[str, Any]) -> str | None:
+    """The symbol-scoped `_id` a fill row has, or would have, since #1034; None when it has no such id."""
+    if row.get("event_type") not in FILL_EVENT_TYPES or not row.get("order_id"):
         return None
     symbol, order_id = order_key(row)
-    return f"{symbol}:{order_id}:{trade_id_of(row)}:{row['event_type']}"
+    if not symbol:
+        return None
+    if is_per_trade_fill(row):
+        return f"{symbol}:{order_id}:{trade_id_of(row)}:{row['event_type']}"
+    return f"{symbol}:{order_id}:{row['event_type']}"
 
 
 def legacy_fill_id(row: dict[str, Any]) -> str | None:
-    """The `_id` a stream entry fill row had before #1034 (``order_id:event_type``); None for other rows."""
-    if not is_per_trade_fill(row):
+    """The `_id` a symbol-scoped fill row had before #1034 (``order_id:event_type``); None for other rows."""
+    if scoped_fill_id(row) is None:
         return None
     return f"{row['order_id']}:{row['event_type']}"
+
+
+def same_legacy_fill(legacy: Any, row: dict[str, Any]) -> bool:
+    """True when ``legacy`` (stored under the pre-#1034 id) is the same fill as ``row``.
+
+    Same symbol and same kind; for stream fills also the same trade. A legacy row of another trade, or of the
+    other kind (the old key kept only one of them), is not, so the fill the old key dropped is stored now.
+    """
+    if not isinstance(legacy, dict):
+        return False
+    if str(legacy.get("symbol") or "") != str(row.get("symbol") or ""):
+        return False
+    if is_per_trade_fill(legacy) != is_per_trade_fill(row):
+        return False
+    return not is_per_trade_fill(row) or str(trade_id_of(legacy)) == str(
+        trade_id_of(row)
+    )

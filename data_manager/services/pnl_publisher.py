@@ -66,7 +66,7 @@ from data_manager.services.fill_dedupe import (
     is_per_trade_fill,
     order_key,
     order_level_remainder,
-    per_trade_fill_id,
+    scoped_fill_id,
 )
 from data_manager.services.pnl_calculator import PnlCalculator
 
@@ -127,10 +127,10 @@ class PnlEventPublisher:
             self._track(row)
             if row.get("_id") and row.get("event_type") in _FILL_EVENT_TYPES:
                 self._seen_events[str(row["_id"])] = None
-                # A stream fill stored under its pre-#1034 id is redelivered under its trade-keyed id.
-                trade_keyed = per_trade_fill_id(row)
-                if trade_keyed is not None:
-                    self._seen_events[trade_keyed] = None
+                # A fill stored under its pre-#1034 id is redelivered under its symbol-scoped id.
+                scoped = scoped_fill_id(row)
+                if scoped is not None:
+                    self._seen_events[scoped] = None
         while len(self._seen_events) > _ORDER_FILLS_CAP:
             self._seen_events.popitem(last=False)
         applied = 0

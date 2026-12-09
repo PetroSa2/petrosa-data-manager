@@ -42,8 +42,7 @@ from data_manager.observability.thin_data_evidence import (
 from data_manager.services.fill_dedupe import (
     execution_event_id,
     legacy_fill_id,
-    per_trade_fill_id,
-    trade_id_of,
+    same_legacy_fill,
 )
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
@@ -603,13 +602,12 @@ class ExecutionEventsConsumer:
     async def _stored_under_legacy_id(
         collection: Any, doc: dict[str, Any]
     ) -> bool | None:
-        """True when this stream fill is already stored under its pre-#1034 ``order_id:event_type`` id.
+        """True when this fill is already stored under its pre-#1034 ``order_id:event_type`` id.
 
         None when the lookup still fails after the short bounded retries.
 
-        Only the same trade counts: a legacy row of another trade of the order (the one the old key kept) does
-        not, so the fill the old key dropped is stored now.
-        shortcut: one extra read per stream fill; drop this once no pre-#1034 fill can be redelivered.
+        See ``same_legacy_fill`` for what counts as the same fill.
+        shortcut: one extra read per fill; drop this once no pre-#1034 fill can be redelivered.
         """
         legacy_id = legacy_fill_id(doc)
         if legacy_id is None:
@@ -627,12 +625,7 @@ class ExecutionEventsConsumer:
                 )
         else:
             return None
-        return (
-            isinstance(legacy, dict)
-            and per_trade_fill_id(legacy) is not None
-            and str(trade_id_of(legacy)) == str(trade_id_of(doc))
-            and str(legacy.get("symbol") or "") == str(doc.get("symbol") or "")
-        )
+        return same_legacy_fill(legacy, doc)
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
         """Stamp the regime without querying Mongo for every fill."""

@@ -443,7 +443,7 @@ async def test_three_leg_round_trip_joins_by_decision_id(
     # Per-collection identity: each subscriber writes the expected primary key.
     assert intents[0]["_id"] == INTENT_ID
     assert decisions[0]["_id"] == DECISION_ID
-    assert executions[0]["_id"] == f"{ORDER_ID}:filled"
+    assert executions[0]["_id"] == f"{SYMBOL}:{ORDER_ID}:filled"
 
     # Round-trip latency requirement from the acceptance criteria.
     assert elapsed < 5.0, f"round-trip took {elapsed:.2f}s"

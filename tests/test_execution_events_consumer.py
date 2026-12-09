@@ -232,7 +232,7 @@ async def test_process_message_persists_execution_event(
     collection.insert_one.assert_awaited_once()
     inserted = collection.insert_one.await_args.args[0]
     # Synthesized _id keeps multi-event-per-order persistence idempotent.
-    assert inserted["_id"] == "ord_abc123:filled"
+    assert inserted["_id"] == "BTCUSDT:ord_abc123:filled"
     assert inserted["decision_id"] == "dec_20260518T120000000_xyz789"
     assert inserted["order_id"] == "ord_abc123"
     assert inserted["event_type"] == "filled"
@@ -440,7 +440,7 @@ async def test_persist_dual_writes_to_mysql(execution_events_consumer, mock_db_m
     assert [e.model_dump(exclude={"event_key"}) for e in args[0]] == [
         event.model_dump()
     ]
-    assert args[0][0].event_key == f"{event.order_id}:{event.event_type}"
+    assert args[0][0].event_key == f"{event.symbol}:{event.order_id}:{event.event_type}"
     assert args[1] == EXECUTION_EVENTS_COLLECTION
     assert kwargs == {"insert_only": True, "natural_key": "event_key"}
 
@@ -826,7 +826,7 @@ async def test_two_fills_of_one_order_are_both_stored_and_replay_is_ignored(
     assert set(stored) == {
         f"BTCUSDT:{order_id}:1:partial_fill",
         f"BTCUSDT:{order_id}:2:partial_fill",
-        f"{order_id}:partial_fill",
+        f"BTCUSDT:{order_id}:partial_fill",
     }
 
 
@@ -855,7 +855,7 @@ async def test_exit_leg_from_oco_and_stream_paths_is_stored_once(
         )
         assert event is not None
         assert await execution_events_consumer._persist(event) is True
-    assert list(stored) == ["ord_abc123:filled"]
+    assert list(stored) == ["BTCUSDT:ord_abc123:filled"]
 
 
 @pytest.mark.asyncio
@@ -907,7 +907,7 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
         "BTCUSDT:ord_abc123:2:filled",
         "BTCUSDT:ord_abc123:3:filled",
     ]
-    assert sorted(stored) == sorted([*expected, "ord_abc123:filled"])
+    assert sorted(stored) == sorted([*expected, "BTCUSDT:ord_abc123:filled"])
     assert sorted(set(copied)) == sorted(stored)
     calc = PnlCalculator()
     booked = 0.0
@@ -1117,6 +1117,79 @@ async def test_same_order_and_trade_ids_on_two_symbols_are_two_fills(mock_db_man
         "ETHUSDT:ord_abc123:1:filled",
     ]
     assert len(drop_order_level_fills(list(stored.values()))) == 2
+    summary = publisher.calculator.position_summary()
+    assert sorted((p["symbol"], p["long_qty"]) for p in summary) == [
+        ("BTCUSDT", pytest.approx(1.0)),
+        ("ETHUSDT", pytest.approx(1.0)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_order_level_fills_with_one_order_id_on_two_symbols_are_two_docs(
+    mock_db_manager,
+):
+    """#1034: an order-level fill id is scoped by symbol too, so neither Mongo nor the MySQL key drops one."""
+    from pymongo.errors import DuplicateKeyError
+
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored[doc["_id"]] = doc
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    copied: list[str] = []
+
+    async def copy(_db, keyed, **_kw):
+        copied.extend(key for key, _ in keyed)
+        return len(keyed)
+
+    consumer = ExecutionEventsConsumer(db_manager=mock_db_manager)
+    with patch(
+        "data_manager.consumer.execution_events_consumer.copy_events_to_mysql", copy
+    ):
+        for symbol in ("BTCUSDT", "ETHUSDT"):
+            body = _exec_payload(symbol=symbol, reason="binance_filled")
+            await consumer._process_message(_build_msg(body))
+        await _drain_mysql_tasks(consumer)
+    expected = ["BTCUSDT:ord_abc123:filled", "ETHUSDT:ord_abc123:filled"]
+    assert sorted(stored) == expected
+    assert sorted(copied) == expected
+
+
+@pytest.mark.asyncio
+async def test_pre_rollout_order_level_fill_redelivered_is_a_duplicate(
+    mock_db_manager,
+):
+    """#1034: an order-level fill stored as order_id:event_type is matched by symbol and kind, not stored again."""
+    from data_manager.services.pnl_publisher import PnlEventPublisher
+
+    body = _exec_payload(reason="binance_filled", fill_qty=1.0, pnl=None)
+    legacy_event = ExecutionEvent.from_nats_message(body)
+    assert legacy_event is not None
+    legacy = {**legacy_event.model_dump(), "_id": "ord_abc123:filled"}
+    stored: dict[str, dict] = {legacy["_id"]: legacy}
+
+    async def insert_one(doc):
+        stored[doc["_id"]] = doc
+
+    async def find_one(query, *_a):
+        return stored.get(query["_id"])
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    collection.find_one = AsyncMock(side_effect=find_one)
+    publisher = PnlEventPublisher(nats_client=MagicMock(publish=AsyncMock()))
+    publisher.replay_history(list(stored.values()))
+    consumer = ExecutionEventsConsumer(
+        db_manager=mock_db_manager, on_persisted=publisher.on_persisted
+    )
+    await consumer._process_message(_build_msg(body))  # the redelivery
+    # The same order id on another symbol is a different order.
+    await consumer._process_message(_build_msg({**body, "symbol": "ETHUSDT"}))
+    assert sorted(stored) == ["ETHUSDT:ord_abc123:filled", "ord_abc123:filled"]
     summary = publisher.calculator.position_summary()
     assert sorted((p["symbol"], p["long_qty"]) for p in summary) == [
         ("BTCUSDT", pytest.approx(1.0)),
