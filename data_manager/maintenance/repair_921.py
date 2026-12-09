@@ -41,18 +41,23 @@ class Conflict(RuntimeError):
 
 
 async def backfill_decision_ids(db: Any, *, apply: bool) -> dict[str, Any]:
-    """Set decision_id on open strategy positions, only when one distinct id is found."""
+    """Set decision_id on open strategy positions and the repaired one, only when one distinct id is found."""
     written = 0
     unresolved: list[dict[str, Any]] = []
     resolved: dict[str, str] = {}
     cursor = db["strategy_positions"].find(
         {
-            "status": "open",
-            "$or": [
-                {"decision_id": {"$exists": False}},
-                {"decision_id": None},
-                {"decision_id": ""},
-            ],
+            "$and": [
+                {
+                    "$or": [
+                        {"decision_id": {"$exists": False}},
+                        {"decision_id": None},
+                        {"decision_id": ""},
+                    ]
+                },
+                # The repaired position is closed, so it is named by id, not by status.
+                {"$or": [{"status": "open"}, {"strategy_position_id": POSITION_ID}]},
+            ]
         }
     )
     for row in await cursor.to_list(length=None):
@@ -234,7 +239,15 @@ async def repair(db: Any, *, apply: bool, pnl_usd: float | None) -> dict[str, An
     result["pnl_event"] = await add_pnl_event(
         db, position, decision_id, apply=apply, pnl_usd=pnl_usd
     )
-    result["contribution"] = await close_contribution(db, apply=apply)
+    done = ("insert", "skip_exists")
+    if result["exit_event"]["action"] in done and result["pnl_event"]["action"] in done:
+        result["contribution"] = await close_contribution(db, apply=apply)
+    else:
+        result["contribution"] = {
+            "matched": 0,
+            "written": 0,
+            "skipped": "exit_or_pnl_missing",
+        }
     return result
 
 

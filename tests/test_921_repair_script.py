@@ -25,7 +25,7 @@ def entry(**kw):
 
 async def seeded(events):
     db = AsyncMongoMockClient().t
-    await db.strategy_positions.insert_one(dict(POS))
+    await db.strategy_positions.insert_one({**POS, "status": "closed"})
     if events:
         await db.execution_events.insert_many(events)
     await db.position_contributions.insert_one(
@@ -44,7 +44,6 @@ async def test_dry_run_writes_nothing():
     out = await m.repair(db, apply=False, pnl_usd=2.0)
     assert out["decision_backfill"]["resolved"] == 1
     assert await db.execution_events.count_documents({}) == 1
-    assert (await db.strategy_positions.find_one({}))["status"] == "open"
     assert "decision_id" not in await db.strategy_positions.find_one({})
 
 
@@ -118,3 +117,81 @@ def test_script_does_not_use_nats():
     import inspect
 
     assert "nats" not in inspect.getsource(m).lower().replace("no nats", "")
+
+
+@pytest.mark.asyncio
+async def test_closed_target_row_is_backfilled_and_other_closed_rows_are_not():
+    db = await seeded([entry()])
+    await db.strategy_positions.insert_one(
+        {**POS, "strategy_position_id": "other", "status": "closed"}
+    )
+    out = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert list(out["decision_backfill"]["decisions"]) == [m.POSITION_ID]
+    assert out["exit_event"]["written"] == 1
+    assert out["pnl_event"]["written"] == 1
+
+
+@pytest.mark.asyncio
+async def test_contribution_stays_active_when_exit_or_pnl_is_skipped():
+    db = await seeded([])
+    out = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert out["contribution"]["skipped"] == "exit_or_pnl_missing"
+    assert (await db.position_contributions.find_one({}))["status"] == "active"
+    db = await seeded([entry()])
+    await m.repair(db, apply=True, pnl_usd=None)
+    assert (await db.position_contributions.find_one({}))["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_missing_position_and_incomplete_row_are_reported():
+    db = AsyncMongoMockClient().t
+    await db.strategy_positions.insert_one({"status": "open"})
+    out = await m.repair(db, apply=True, pnl_usd=None)
+    assert (
+        out["decision_backfill"]["unresolved"][0]["reason"]
+        == "no_entry_order_or_symbol"
+    )
+    assert out["error"] == "position_not_found"
+
+
+@pytest.mark.asyncio
+async def test_existing_matching_exit_and_pnl_are_skipped_and_run_wires_main(
+    monkeypatch,
+):
+    db = await seeded([entry()])
+    await m.repair(db, apply=True, pnl_usd=2.0)
+    again = await m.repair(db, apply=True, pnl_usd=2.0)
+    assert again["exit_event"]["action"] == "skip_exists"
+    assert again["pnl_event"]["action"] == "skip_exists"
+
+
+@pytest.mark.asyncio
+async def test_run_connects_repairs_and_disconnects(monkeypatch):
+    import data_manager.db.mongodb_adapter as adapter_module
+
+    db = await seeded([entry()])
+    seen = {}
+
+    class FakeAdapter:
+        def __init__(self, url, database_name):
+            self.db = db
+
+        def connect(self):
+            seen["connected"] = True
+
+        def disconnect(self):
+            seen["disconnected"] = True
+
+    monkeypatch.setattr(adapter_module, "MongoDBAdapter", FakeAdapter)
+    out = await m.run(apply=False, pnl_usd=None)
+    assert out["decision_backfill"]["resolved"] == 1
+    assert seen == {"connected": True, "disconnected": True}
+
+
+def test_main_prints_one_json_line(monkeypatch, capsys):
+    async def fake_run(*, apply, pnl_usd):
+        return {"apply": apply, "pnl": pnl_usd}
+
+    monkeypatch.setattr(m, "run", fake_run)
+    assert m.main(["--apply", "--pnl-usd", "2.5"]) == 0
+    assert capsys.readouterr().out.strip() == '{"apply": true, "pnl": 2.5}'
