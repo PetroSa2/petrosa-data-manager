@@ -806,7 +806,7 @@ async def test_two_fills_of_one_order_are_both_stored_and_replay_is_ignored(
     collection.insert_one.side_effect = insert_one
 
     def fill(trade_id):
-        body = _exec_payload(event_type="partial_fill")
+        body = _exec_payload(event_type="partial_fill", reason="user_data_stream_fill")
         if trade_id is not None:
             body["trade_id"] = trade_id
         event = ExecutionEvent.from_nats_message(body)
@@ -827,3 +827,31 @@ async def test_two_fills_of_one_order_are_both_stored_and_replay_is_ignored(
         f"{order_id}:2:partial_fill",
         f"{order_id}:partial_fill",
     }
+
+
+@pytest.mark.asyncio
+async def test_exit_leg_from_oco_and_stream_paths_is_stored_once(
+    execution_events_consumer, mock_db_manager
+):
+    """#1034: the OCO and stream publishers both emit `filled` for one SL/TP leg with different trade ids."""
+    from pymongo.errors import DuplicateKeyError
+
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored[doc["_id"]] = doc
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    for reason, trade_id in (
+        ("oco_exit_stop_loss", "7"),
+        ("protective_leg_triggered_fill", "9"),
+    ):
+        event = ExecutionEvent.from_nats_message(
+            _exec_payload(reason=reason, trade_id=trade_id, reduce_only=True)
+        )
+        assert event is not None
+        assert await execution_events_consumer._persist(event) is True
+    assert list(stored) == ["ord_abc123:filled"]

@@ -550,11 +550,15 @@ class ExecutionEventsConsumer:
                         event.reason or "",
                     )
                 )
-            # Fills of one order each carry their own exchange trade id (publisher puts it in the payload);
-            # keying by it keeps a second fill from being dropped as a replay (#1034).
+            # Only user-data-stream entry fills are per-trade (one event per exchange trade). Order-level and
+            # protective-exit fills (OCO and stream, same order id, different trade ids) keep the order key so
+            # the two publishers collapse to one doc and readers that sum per order do not double count (#1034).
             trade_id = (
                 event.payload.get("trade_id")
-                if event.event_type in _FILL_EVENT_TYPES and event.order_id
+                if event.event_type in _FILL_EVENT_TYPES
+                and event.order_id
+                and event.reason == "user_data_stream_fill"
+                and not event.payload.get("reduce_only")
                 else None
             )
             if trade_id not in (None, ""):
