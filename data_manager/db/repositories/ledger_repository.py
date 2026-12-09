@@ -7,6 +7,9 @@ import hashlib
 import json
 import logging
 import os
+import threading
+from bisect import bisect_left
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
@@ -24,6 +27,89 @@ from data_manager.services.ledger_tolerance import (
 
 logger = logging.getLogger(__name__)
 _exchange_info = ExchangeInfoCache()
+
+#: A full exchange-history re-read at least this often, even when the incremental checkpoint still validates.
+_EXCHANGE_HISTORY_FULL_REFRESH_SECONDS = 6 * 3600
+_EXCHANGE_HISTORY_COLUMNS = (
+    "{kind} AS row_kind, as_of_ms, {count} AS position_count, {symbol} AS symbol, "
+    "{side} AS position_side, {quantity} AS quantity, {mark} AS mark_price"
+)
+_EXCHANGE_SNAPSHOT_SELECT = (
+    "SELECT "
+    + _EXCHANGE_HISTORY_COLUMNS.format(
+        kind="'snapshot'",
+        count="position_count",
+        symbol="NULL",
+        side="NULL",
+        quantity="NULL",
+        mark="NULL",
+    )
+    + " FROM ledger_exchange_positions_snapshot"
+)
+_EXCHANGE_POSITION_SELECT = (
+    "SELECT "
+    + _EXCHANGE_HISTORY_COLUMNS.format(
+        kind="'position'",
+        count="NULL",
+        symbol="symbol",
+        side="position_side",
+        quantity="quantity",
+        mark="mark_price",
+    )
+    + " FROM ledger_exchange_positions"
+)
+
+
+@dataclass
+class _HistoryCheckpoint:
+    """The exchange snapshot series already read, so a cache miss reads only what is new (petrosa-data-manager#1006).
+
+    shortcut: snapshot and position rows are insert-only, so only a count and a minimum are re-checked on each
+    increment (a snapshot added, removed or backfilled below the newest one forces a full read). An in-place
+    edit of an old position row would not be seen until the periodic full refresh.
+    """
+
+    mysql: Any
+    full_at: float
+    keys: list[int] = field(default_factory=list)
+    snapshots: list[dict[str, Any]] = field(default_factory=list)
+    incomplete: set[int] = field(default_factory=set)
+
+
+_EXCHANGE_HISTORY_CHECKPOINTS: dict[int, _HistoryCheckpoint] = {}
+_EXCHANGE_HISTORY_LOCK = threading.Lock()
+
+
+def _fold_exchange_history_rows(
+    rows: Any,
+) -> tuple[dict[int, dict[str, Any]], dict[int, int], set[int]]:
+    """Group snapshot and position rows by ``as_of_ms`` in one pass.
+
+    Returns the snapshots by time, the expected position count of each snapshot row, and the times that
+    carried a snapshot row.
+    """
+    snapshots: dict[int, dict[str, Any]] = {}
+    expected: dict[int, int] = {}
+    snapshot_times: set[int] = set()
+    for row in rows:
+        as_of_ms = int(row["as_of_ms"])
+        snapshot = snapshots.get(as_of_ms)
+        if snapshot is None:
+            snapshot = snapshots[as_of_ms] = {"as_of_ms": as_of_ms, "rows": []}
+        if row["row_kind"] == "snapshot":
+            snapshot_times.add(as_of_ms)
+            count = row.get("position_count")
+            expected[as_of_ms] = int(count) if count is not None else 0
+        else:
+            snapshot["rows"].append(
+                {
+                    "symbol": row["symbol"],
+                    "position_side": row["position_side"],
+                    "quantity": row["quantity"],
+                    "mark_price": row["mark_price"],
+                }
+            )
+    return snapshots, expected, snapshot_times
 
 
 def _as_day(value: Any) -> date:
@@ -757,56 +843,114 @@ class LedgerRepository(BaseRepository):
     def round_exchange_history_with_version(
         self,
     ) -> tuple[tuple[int | None, int | None, int], dict[str, Any]]:
-        """Read exchange history and derive its cache identity in one MySQL round trip."""
-        rows = (
-            self._run(
-                "SELECT 'snapshot' AS row_kind, as_of_ms, NULL AS symbol, "
-                "NULL AS position_side, NULL AS quantity, NULL AS mark_price "
-                "FROM ledger_exchange_positions_snapshot "
-                "UNION ALL "
-                "SELECT 'position' AS row_kind, as_of_ms, symbol, position_side, "
-                "quantity, mark_price FROM ledger_exchange_positions "
+        """Read exchange history and derive its cache identity.
+
+        The first read, and one every few hours, loads the whole series in one MySQL round trip. Later reads
+        load only the snapshots from the newest complete one on and splice them onto the checkpoint, so a
+        cache miss no longer pulls and regroups the whole cut-over-to-now series on the GIL (#1006).
+        """
+        key = id(self.mysql)
+        with _EXCHANGE_HISTORY_LOCK:
+            checkpoint = _EXCHANGE_HISTORY_CHECKPOINTS.get(key)
+            if (
+                checkpoint is not None
+                and checkpoint.mysql is self.mysql
+                and monotonic() - checkpoint.full_at
+                < _EXCHANGE_HISTORY_FULL_REFRESH_SECONDS
+                and self._extend_history_checkpoint(checkpoint)
+            ):
+                return self._history_from_checkpoint(checkpoint)
+            _EXCHANGE_HISTORY_CHECKPOINTS.pop(key, None)
+            checkpoint = self._full_history_checkpoint()
+            if checkpoint is None:
+                return (None, None, 0), {"cut_over_ms": None, "snapshots": []}
+            _EXCHANGE_HISTORY_CHECKPOINTS[key] = checkpoint
+            return self._history_from_checkpoint(checkpoint)
+
+    @staticmethod
+    def _history_from_checkpoint(
+        checkpoint: _HistoryCheckpoint,
+    ) -> tuple[tuple[int | None, int | None, int], dict[str, Any]]:
+        cut_over_ms = checkpoint.keys[0]
+        return (
+            (cut_over_ms, checkpoint.keys[-1], len(checkpoint.keys)),
+            {"cut_over_ms": cut_over_ms, "snapshots": list(checkpoint.snapshots)},
+        )
+
+    def _history_rows(self, start: int | None = None) -> Any:
+        if start is None:
+            statement = (
+                f"{_EXCHANGE_SNAPSHOT_SELECT} UNION ALL {_EXCHANGE_POSITION_SELECT} "
                 "WHERE as_of_ms >= ("
                 "SELECT MIN(as_of_ms) FROM ledger_exchange_positions_snapshot"
                 ") ORDER BY as_of_ms"
             )
-            .mappings()
-            .all()
+            return self._run(statement).mappings().all()
+        statement = (
+            f"{_EXCHANGE_SNAPSHOT_SELECT} WHERE as_of_ms >= :start UNION ALL "
+            f"{_EXCHANGE_POSITION_SELECT} WHERE as_of_ms >= :start ORDER BY as_of_ms"
         )
-        snapshot_rows = [row for row in rows if row["row_kind"] == "snapshot"]
-        if not snapshot_rows:
-            return (None, None, 0), {"cut_over_ms": None, "snapshots": []}
-        cut_over_ms = min(int(row["as_of_ms"]) for row in snapshot_rows)
-        snapshot_times = [
-            int(row["as_of_ms"]) for row in snapshot_rows if row["as_of_ms"] is not None
-        ]
-        snapshots: dict[int, dict[str, Any]] = {
-            int(row["as_of_ms"]): {"as_of_ms": int(row["as_of_ms"]), "rows": []}
-            for row in snapshot_rows
-            if row["as_of_ms"] is not None
-        }
-        for row in rows:
-            if row["row_kind"] != "position":
-                continue
-            as_of_ms = int(row["as_of_ms"])
-            snapshot = snapshots.setdefault(
-                as_of_ms, {"as_of_ms": as_of_ms, "rows": []}
-            )
-            snapshot["rows"].append(
-                {
-                    "symbol": row["symbol"],
-                    "position_side": row["position_side"],
-                    "quantity": row["quantity"],
-                    "mark_price": row["mark_price"],
-                }
-            )
-        return (
-            (cut_over_ms, max(snapshot_times), len(set(snapshot_times))),
-            {
-                "cut_over_ms": cut_over_ms,
-                "snapshots": [snapshots[key] for key in sorted(snapshots)],
+        return self._run(statement, {"start": start}).mappings().all()
+
+    def _full_history_checkpoint(self) -> _HistoryCheckpoint | None:
+        snapshots, expected, snapshot_times = _fold_exchange_history_rows(
+            self._history_rows()
+        )
+        if not snapshot_times:
+            return None
+        keys = sorted(snapshots)
+        return _HistoryCheckpoint(
+            mysql=self.mysql,
+            full_at=monotonic(),
+            keys=keys,
+            snapshots=[snapshots[key] for key in keys],
+            incomplete={
+                key
+                for key, count in expected.items()
+                if len(snapshots[key]["rows"]) < count
             },
         )
+
+    def _extend_history_checkpoint(self, checkpoint: _HistoryCheckpoint) -> bool:
+        """Splice the new snapshots onto the checkpoint; False means it no longer matches MySQL."""
+        start = min([checkpoint.keys[-1], *checkpoint.incomplete])
+        snapshots, expected, snapshot_times = _fold_exchange_history_rows(
+            self._history_rows(start)
+        )
+        keep = bisect_left(checkpoint.keys, start)
+        new_keys = sorted(snapshots)
+        # The snapshot rows below ``start`` are untouched; those from ``start`` on are replaced.
+        merged_keys = checkpoint.keys[:keep] + new_keys
+        if len(snapshot_times) != len(snapshots) or not merged_keys:
+            return False
+        check = (
+            self._run(
+                "SELECT MIN(as_of_ms) AS earliest, COUNT(*) AS snapshot_count "
+                "FROM ledger_exchange_positions_snapshot WHERE as_of_ms <= :latest",
+                {"latest": merged_keys[-1]},
+            )
+            .mappings()
+            .first()
+        )
+        if (
+            not check
+            or check["earliest"] is None
+            or int(check["earliest"]) != merged_keys[0]
+            or int(check["snapshot_count"]) != len(merged_keys)
+        ):
+            return False
+        del checkpoint.keys[keep:]
+        del checkpoint.snapshots[keep:]
+        checkpoint.keys.extend(new_keys)
+        checkpoint.snapshots.extend(snapshots[key] for key in new_keys)
+        checkpoint.incomplete = {
+            key for key in checkpoint.incomplete if key < start
+        } | {
+            key
+            for key, count in expected.items()
+            if len(snapshots[key]["rows"]) < count
+        }
+        return True
 
     def round_exchange_history_version(self) -> tuple[int | None, int | None, int]:
         """Return the snapshot identity used to reuse the exchange-history read."""
