@@ -164,5 +164,6 @@ async def test_gauge_counts_unstamped_documents_older_than_the_ttl():
 
 
 def test_only_trades_symbol_collections_are_accepted():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as error:
         TradesCollectionRecopy(MagicMock(), "pnl_events")
+    assert "pnl_events" in str(error.value)
