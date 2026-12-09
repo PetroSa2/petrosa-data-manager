@@ -41,6 +41,7 @@ def mock_db_manager():
     mongo.db = MagicMock()
     collection = MagicMock()
     collection.insert_one = AsyncMock()
+    collection.find_one = AsyncMock(return_value=None)
     mongo.db.__getitem__.return_value = collection
     db_manager.mongodb_adapter = mongo
     db_manager.mysql_adapter = MagicMock()
@@ -310,3 +311,64 @@ async def test_start_returns_false_when_subscribe_fails(
     pnl_consumer._owns_nats_client = False
     started = await pnl_consumer.start()
     assert started is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_first", ["legacy", "source_linked"])
+async def test_pnl_event_under_the_other_id_form_is_not_stored_twice(
+    pnl_consumer, mock_db_manager, stored_first
+):
+    """#1034: during a rollout an old pod (no source id) and a new pod publish the same fill's pnl event."""
+    from pymongo.errors import DuplicateKeyError
+
+    legacy = PnlEvent.from_nats_message(_pnl_payload())
+    linked = PnlEvent.from_nats_message(
+        _pnl_payload(execution_event_id="BTCUSDT:o1:1:filled")
+    )
+    assert legacy is not None and linked is not None
+    stored: dict[str, dict] = {}
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored[doc["_id"]] = doc
+
+    async def find_one(query, *_a):
+        wanted = query["_id"]
+        if isinstance(wanted, str):
+            return stored.get(wanted)
+        import re
+
+        return next(
+            (d for k, d in stored.items() if re.match(wanted["$regex"], k)), None
+        )
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one = AsyncMock(side_effect=insert_one)
+    collection.find_one = AsyncMock(side_effect=find_one)
+    first, second = (legacy, linked) if stored_first == "legacy" else (linked, legacy)
+    assert await pnl_consumer._persist(first) is True
+    await _drain_mysql_tasks(pnl_consumer)
+    writes = mock_db_manager.mysql_adapter.write.call_count
+    assert await pnl_consumer._persist(second) is True  # the other pod's copy
+    await _drain_mysql_tasks(pnl_consumer)
+    assert len(stored) == 1
+    assert (
+        mock_db_manager.mysql_adapter.write.call_count == writes
+    )  # no second MySQL row
+
+
+@pytest.mark.asyncio
+async def test_pnl_legacy_lookup_error_still_stores_the_event(
+    pnl_consumer, mock_db_manager, monkeypatch
+):
+    import data_manager.consumer.pnl_consumer as module
+
+    monkeypatch.setattr(module, "LEGACY_LOOKUP_RETRY_DELAYS", (0.0,))
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.find_one = AsyncMock(side_effect=RuntimeError("mongo down"))
+    event = PnlEvent.from_nats_message(_pnl_payload(execution_event_id="x"))
+    assert event is not None
+    assert await pnl_consumer._persist(event) is True
+    assert collection.find_one.await_count == 2
+    collection.insert_one.assert_awaited_once()

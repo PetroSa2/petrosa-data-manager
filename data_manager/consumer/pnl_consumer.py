@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -44,6 +45,7 @@ except ImportError:
 
 import constants
 from data_manager.api.middleware import metrics
+from data_manager.consumer.execution_events_consumer import LEGACY_LOOKUP_RETRY_DELAYS
 from data_manager.consumer.nats_client import NATSClient
 from data_manager.consumer.nats_metrics import record_latency, record_received
 from data_manager.models.pnl_event import KeyedPnlEvent, PnlEvent
@@ -305,8 +307,22 @@ class PnlConsumer:
                 from pymongo.errors import DuplicateKeyError
             except ImportError:  # pragma: no cover - pymongo ships with motor
                 DuplicateKeyError = Exception  # type: ignore[assignment, misc]
+            collection = adapter.db[PNL_EVENTS_COLLECTION]
+            legacy_key = f"{event.decision_id}:{event.pnl_kind}:{ts_micro}"
+            if await self._stored_under_other_form(collection, legacy_key, source_id):
+                # The same pnl event is already stored under the other id form (#1034): an old pod
+                # (no source id) and a new pod (source-linked) both publish each fill while a rollout
+                # overlaps. Not stored again, so no second Mongo doc and no second MySQL row.
+                logger.info(
+                    "pnl_event_stored_under_legacy_id",
+                    extra={
+                        "decision_id": event.decision_id,
+                        "pnl_kind": event.pnl_kind,
+                    },
+                )
+                return True
             try:
-                await adapter.db[PNL_EVENTS_COLLECTION].insert_one(doc)
+                await collection.insert_one(doc)
                 self._schedule_mysql_persist(event, doc["_id"])
                 return True
             except DuplicateKeyError:
@@ -324,6 +340,35 @@ class PnlConsumer:
                 f"Failed to persist pnl event {event.decision_id}:{event.pnl_kind}: {e}"
             )
             return False
+
+    @staticmethod
+    async def _stored_under_other_form(
+        collection: Any, legacy_key: str, source_id: Any
+    ) -> bool:
+        """True when this pnl event already has a doc under the other `_id` form (#1034).
+
+        A source-linked event matches the old ``decision:kind:timestamp_micros`` doc; an event without a
+        source id matches any source-linked doc of that same decision, kind and instant. A lookup that keeps
+        failing returns False and the event is stored: a P&L row is never lost (the readers see at most a
+        duplicate during a rollout). shortcut: one extra read per pnl event; drop once no pod runs the old form.
+        """
+        query: dict[str, Any] = (
+            {"_id": legacy_key}
+            if source_id
+            else {"_id": {"$regex": f"^{re.escape(legacy_key)}:"}}
+        )
+        for attempt, delay in enumerate((0.0, *LEGACY_LOOKUP_RETRY_DELAYS)):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                return await collection.find_one(query, {"_id": 1}) is not None
+            except Exception:
+                logger.warning(
+                    "pnl legacy id lookup failed (attempt %d)",
+                    attempt + 1,
+                    exc_info=True,
+                )
+        return False
 
     def _schedule_mysql_persist(self, event: PnlEvent, doc_id: str) -> None:
         if (
