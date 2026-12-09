@@ -34,6 +34,32 @@ _FILL_TYPES = ("filled", "partial_fill")
 _SUMMARY_MAX_FILLS = 50_000
 
 
+# Fill rows of one page's orders read for the dedupe; a page holds at most 1000 orders of a few rows each.
+_SIBLING_MAX_FILLS = 10_000
+
+
+def _dedupe_page(
+    page: list[dict[str, Any]], siblings: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The page rows that book a fill, deduped against all fill rows of their orders (#1034).
+
+    ``total`` and paging stay on the stored rows, so a page can hold fewer rows than ``limit``: a row whose
+    fill is booked by another row (an order-level row covered by its trades, or the second copy of one trade,
+    kept on whichever page the first copy sorts) is left out. Every page decides with the same sibling set and
+    order, so a fill shows on exactly one page.
+    """
+    kept = {r.get("_id", id(r)): r for r in drop_order_level_fills(siblings)}
+    sibling_keys = {r.get("_id", id(r)) for r in siblings}
+    out: list[dict[str, Any]] = []
+    for row in page:
+        key = row.get("_id", id(row))
+        if key not in sibling_keys:
+            out.append(row)  # no order id: nothing to dedupe against
+        elif key in kept:
+            out.append(kept[key])
+    return out
+
+
 def _serialize_trade(row: dict[str, Any]) -> dict[str, Any]:
     fill_qty = row.get("fill_qty")
     if fill_qty is None:
@@ -138,17 +164,33 @@ async def get_system_trades(
     )
     collection = mongodb.db["execution_events"]
     try:
-        # Each fill once (#1034): the dedupe needs every row of an order, so the window is read whole (capped
-        # like the summary) and paged after it; total counts the deduped fills.
-        # shortcut: an order whose rows straddle the window edge is deduped on the rows inside it only.
-        cursor = collection.find(query).sort("timestamp", -1).limit(_SUMMARY_MAX_FILLS)
-        raw = await cursor.to_list(length=_SUMMARY_MAX_FILLS)
+        total = await collection.count_documents(query)
+        cursor = (
+            collection.find(query)
+            .sort([("timestamp", -1), ("_id", 1)])
+            .skip(offset)
+            .limit(limit)
+        )
+        page = await cursor.to_list(length=limit)
+        # Each fill once (#1034): dedupe the page against every fill row of its orders, wherever they are.
+        order_ids = sorted({str(r["order_id"]) for r in page if r.get("order_id")})
+        siblings: list[dict[str, Any]] = []
+        if order_ids:
+            sibling_cursor = (
+                collection.find(
+                    {
+                        "event_type": {"$in": list(_FILL_TYPES)},
+                        "order_id": {"$in": order_ids},
+                    }
+                )
+                .sort([("timestamp", -1), ("_id", 1)])
+                .limit(_SIBLING_MAX_FILLS)
+            )
+            siblings = await sibling_cursor.to_list(length=_SIBLING_MAX_FILLS)
     except Exception as exc:
         logger.error("system trades: read failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail="trades read failed") from exc
-    fills = drop_order_level_fills(raw)
-    total = len(fills)
-    rows = fills[offset : offset + limit]
+    rows = _dedupe_page(page, siblings)
 
     return {
         "trades": [_serialize_trade(r) for r in rows],
@@ -156,9 +198,10 @@ async def get_system_trades(
             "total": total,
             "limit": limit,
             "offset": offset,
-            "has_next": offset + len(rows) < total,
+            "has_next": offset + len(page) < total,
             "has_previous": offset > 0,
-            "truncated": len(raw) >= _SUMMARY_MAX_FILLS,
+            # The sibling read hit its cap, so the page may still hold a row booked elsewhere.
+            "truncated": len(siblings) >= _SIBLING_MAX_FILLS,
         },
         "filters": {
             "strategy_id": strategy_id,

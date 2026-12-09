@@ -132,30 +132,30 @@ def test_system_trades_summary_reports_win_rate_and_fees():
         api_module.db_manager = None
 
 
-def test_system_trades_reads_a_capped_window_and_pages_the_deduped_fills():
-    """#529 cap, #1034 dedupe: the window read is capped in Mongo, then paged after the dedupe."""
-    from data_manager.api.routes.system_trades import _SUMMARY_MAX_FILLS
-
-    rows = [_fill(side="buy", qty=1, price=100, seconds_before=-i) for i in range(8)]
+def test_system_trades_pages_in_mongo_and_dedupes_against_the_page_orders():
+    """#529 paging stays in Mongo; #1034 only the page's orders are read again for the dedupe."""
+    rows = [_fill(side="buy", qty=1, price=100, seconds_before=-i) for i in range(2)]
     try:
         client = _client_with_fills(rows)
         r = client.get(
-            "/api/v1/trades", params={"symbol": "BTCUSDT", "offset": 5, "limit": 2}
+            "/api/v1/trades", params={"symbol": "BTCUSDT", "offset": 10, "limit": 2}
         )
         assert r.status_code == 200
         assert api_module.db_manager is not None
         coll = api_module.db_manager.mongodb_adapter.db["execution_events"]
-        query = coll.find.call_args.args[0]
-        assert query["symbol"] == "BTCUSDT"
-        assert query["event_type"] == {"$in": ["filled", "partial_fill"]}
-        coll.find.return_value.limit.assert_called_once_with(_SUMMARY_MAX_FILLS)
+        page_query, sibling_query = (c.args[0] for c in coll.find.call_args_list)
+        assert page_query["symbol"] == "BTCUSDT"
+        assert page_query["event_type"] == {"$in": ["filled", "partial_fill"]}
+        cursor = coll.find.return_value
+        cursor.skip.assert_called_once_with(10)
+        assert cursor.limit.call_args_list[0].args == (2,)
+        coll.count_documents.assert_awaited_once()
+        assert sibling_query == {
+            "event_type": {"$in": ["filled", "partial_fill"]},
+            "order_id": {"$in": sorted(r["order_id"] for r in rows)},
+        }
         body = r.json()
-        assert [t["order_id"] for t in body["trades"]] == [
-            rows[5]["order_id"],
-            rows[6]["order_id"],
-        ]
-        assert body["pagination"]["total"] == 8
-        assert body["pagination"]["has_next"] is True
+        assert len(body["trades"]) == 2
         assert body["pagination"]["truncated"] is False
     finally:
         api_module.db_manager = None
@@ -164,12 +164,16 @@ def test_system_trades_reads_a_capped_window_and_pages_the_deduped_fills():
 def test_system_trades_returns_a_flagged_legacy_and_trade_pair_once():
     """#1034: one trade stored under its legacy id and again, flagged, under its trade key is one fill."""
     legacy = _fill(side="buy", qty=1, price=100, order_id="E1")
-    legacy.update(reason="user_data_stream_fill", payload={"trade_id": "7"})
+    legacy.update(
+        _id="E1:filled", reason="user_data_stream_fill", payload={"trade_id": "7"}
+    )
     flagged = {
         **legacy,
+        "_id": "E1:7:filled",
         "payload": {"trade_id": "7", "legacy_check_failed": True},
     }
     other = _fill(side="buy", qty=1, price=100, seconds_before=10, order_id="E2")
+    other["_id"] = "E2:filled"
     try:
         client = _client_with_fills([legacy, flagged, other])
         body = client.get("/api/v1/trades").json()
@@ -177,10 +181,23 @@ def test_system_trades_returns_a_flagged_legacy_and_trade_pair_once():
             ("E1", "7"),
             ("E2", None),
         ]
-        assert body["pagination"]["total"] == 2
-        assert body["pagination"]["has_next"] is False
+        # total and paging count stored rows; the page leaves out the second copy.
+        assert body["pagination"]["total"] == 3
     finally:
         api_module.db_manager = None
+
+
+def test_dedupe_page_keeps_a_fill_on_one_page_only():
+    from data_manager.api.routes.system_trades import _dedupe_page
+
+    legacy = _fill(side="buy", qty=1, price=100, order_id="E1")
+    legacy.update(
+        _id="E1:filled", reason="user_data_stream_fill", payload={"trade_id": "7"}
+    )
+    flagged = {**legacy, "_id": "E1:7:filled"}
+    siblings = [legacy, flagged]
+    pages = [_dedupe_page([legacy], siblings), _dedupe_page([flagged], siblings)]
+    assert [len(p) for p in pages] == [1, 0]
 
 
 def test_system_trades_summary_is_bounded():
