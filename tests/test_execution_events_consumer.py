@@ -910,3 +910,33 @@ async def test_order_level_and_per_trade_fills_book_each_fill_once(
         for doc in drop_order_level_fills(list(stored.values()))
     )
     assert booked == pytest.approx(3.0)
+
+
+@pytest.mark.asyncio
+async def test_redelivered_fill_reaches_the_live_pnl_hook_once(mock_db_manager):
+    """#1034: a duplicate-key redelivery is persisted=True but must not be booked again live."""
+    from pymongo.errors import DuplicateKeyError
+
+    from data_manager.services.pnl_publisher import PnlEventPublisher
+
+    stored: set[str] = set()
+
+    async def insert_one(doc):
+        if doc["_id"] in stored:
+            raise DuplicateKeyError("dup")
+        stored.add(doc["_id"])
+
+    collection = mock_db_manager.mongodb_adapter.db.__getitem__.return_value
+    collection.insert_one.side_effect = insert_one
+    nats = MagicMock(publish=AsyncMock())
+    publisher = PnlEventPublisher(nats_client=nats)
+    consumer = ExecutionEventsConsumer(
+        db_manager=mock_db_manager, on_persisted=publisher.on_persisted
+    )
+    body = _exec_payload(
+        reason="user_data_stream_fill", trade_id="1", fill_qty=1.0, pnl=None
+    )
+    for _ in range(2):
+        await consumer._process_message(_build_msg(body))
+    summary = publisher.calculator.position_summary()
+    assert [p["long_qty"] for p in summary] == [pytest.approx(1.0)]

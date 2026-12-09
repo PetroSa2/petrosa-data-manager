@@ -498,7 +498,9 @@ class ExecutionEventsConsumer:
                 # optional `on_persisted` hook (the production wiring
                 # publishes pnl.events on fills). Hook errors must NOT
                 # poison the consumer's main path.
-                if self._on_persisted is not None:
+                # Only a fresh insert: a redelivered event (duplicate key) was already handed over, and the
+                # live P&L hook would book it twice (#1034).
+                if self._on_persisted is not None and self._last_persist_was_insert:
                     try:
                         await self._on_persisted(event)
                     except Exception as hook_exc:
