@@ -22,6 +22,15 @@ class FakeRepo:
         self.position.update(data)
         return 1
 
+    async def patch_open_position(self, position_id, data):
+        if position_id != "p1" or self.position["status"] not in {
+            "open",
+            "partially_closed",
+        }:
+            return False
+        self.position.update(data)
+        return True
+
     async def close_position(self, position_id, data):
         self.position.update(data, status="closed")
         return position_id == "p1"

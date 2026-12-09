@@ -468,10 +468,9 @@ async def replace_position(position_id: str, body: TradingDocument):
 @_database_errors_as_503
 async def patch_position(position_id: str, body: TradingDocument):
     repo = _repo()
-    if not await repo.get_position(position_id):
-        raise HTTPException(status_code=404, detail="position not found")
     data = body.model_dump(exclude_none=True)
-    await repo.update_position(position_id, data)
+    if not await repo.patch_open_position(position_id, data):
+        raise HTTPException(status_code=404, detail="open position not found")
     _schedule_mysql_copy()
     return {"position_id": position_id, **data}
 
