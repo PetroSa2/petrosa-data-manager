@@ -174,6 +174,9 @@ REGISTRY: dict[str, PersistenceSpec] = {
     "risk_equity_peak": operational(
         reason="tradeengine equity peak for the drawdown-from-peak rule"
     ),
+    "cio_gate_decisions": operational(
+        reason="CIO gate decision log (dm#1046); 7-day operational window, no MySQL copy"
+    ),
     "llm_call_records": durable(
         mysql_table="llm_call_records",
         key="request_id+attempt_no",
@@ -351,6 +354,8 @@ def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
         return TTLPolicy("received_at", constants.INTENTS_TTL_SECONDS)
     if collection == "cio_decisions":
         return TTLPolicy("received_at", constants.CIO_DECISIONS_TTL_SECONDS)
+    if collection == "cio_gate_decisions":
+        return TTLPolicy("decided_at", constants.CIO_GATE_DECISIONS_TTL_SECONDS)
     if collection == "alerts":
         return TTLPolicy("_ttl_inserted_at", constants.ALERTS_TTL_SECONDS)
     if collection == "health_metrics":

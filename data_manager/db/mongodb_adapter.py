@@ -976,6 +976,9 @@ class MongoDBAdapter(BaseAdapter):
                 ]
             elif collection == "cio_auto_resume_registry":
                 indexes = [IndexModel([("strategy_id", ASCENDING)], unique=True)]
+            elif collection == "cio_gate_decisions":
+                # dm#1046: idempotent upsert key; the 7-day TTL index comes from the registry.
+                indexes = [IndexModel([("decision_id", ASCENDING)], unique=True)]
             elif collection == "cio_decisions":
                 # Cross-service identifier contract (P0.2b): `cio_decisions` collection
                 # CIO has assigned decision_id by the time it publishes onto
