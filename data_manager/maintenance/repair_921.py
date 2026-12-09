@@ -20,9 +20,11 @@ import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import constants
+from data_manager.services.fill_dedupe import execution_event_id
 
 POSITION_ID = "607bdd4e-cdc6-4ee8-a65d-f2c161dcc558"
 CONTRIBUTION_PREFIX = "6b54865b"
@@ -34,6 +36,20 @@ EXIT_QTY = 0.0011
 EXIT_TIME = datetime(2026, 12, 9, 8, 55, 54, 709000, tzinfo=UTC)
 PNL_FIFO = 1.97472
 PNL_TRADEENGINE = 2.087195
+
+
+def _exit_event_id() -> str:
+    """The exit fill's `_id`, built by the consumer's own helper (symbol-scoped, #1034)."""
+    event = SimpleNamespace(
+        event_type="filled",
+        order_id=EXIT_ORDER_ID,
+        symbol=EXIT_SYMBOL,
+        reason=None,
+        payload={},
+        strategy_id="",
+        timestamp=EXIT_TIME,
+    )
+    return execution_event_id(event)
 
 
 class Conflict(RuntimeError):
@@ -114,8 +130,10 @@ async def add_exit_event(
     db: Any, position: dict[str, Any], decision_id: str | None, *, apply: bool
 ) -> dict[str, Any]:
     """Insert the missing filled event once; same symbol and decision means skip, else abort."""
-    event_id = f"{EXIT_ORDER_ID}:filled"
-    existing = await db["execution_events"].find_one({"_id": event_id})
+    event_id = _exit_event_id()
+    existing = await db["execution_events"].find_one(
+        {"_id": {"$in": [event_id, f"{EXIT_ORDER_ID}:filled"]}}
+    )
     if existing:
         if (
             existing.get("symbol") == EXIT_SYMBOL
@@ -165,7 +183,7 @@ async def add_pnl_event(
     if pnl_usd is None:
         return {"action": "skip_no_pnl_choice", "written": 0, **report}
     ts_micro = int(EXIT_TIME.timestamp() * 1_000_000)
-    source = f"{EXIT_ORDER_ID}:filled"
+    source = _exit_event_id()
     digest = hashlib.sha256(source.encode()).hexdigest()[:16]
     pnl_id = f"{decision_id}:closed:{ts_micro}:{digest}"
     legacy_id = f"{decision_id}:closed:{ts_micro}"

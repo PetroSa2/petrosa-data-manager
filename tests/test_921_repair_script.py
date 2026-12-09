@@ -81,7 +81,7 @@ async def test_apply_then_rerun_writes_zero():
     assert first["exit_event"]["written"] == 1
     assert first["pnl_event"]["written"] == 1
     assert first["contribution"]["written"] == 1
-    event = await db.execution_events.find_one({"_id": "28720847821:filled"})
+    event = await db.execution_events.find_one({"_id": "BTCUSDT:28720847821:filled"})
     assert event["decision_id"] == "dec1"
     assert "mysql_copied_at" not in event
     second = await m.repair(db, apply=True, pnl_usd=2.0)
@@ -97,7 +97,11 @@ async def test_exit_id_conflict_aborts_before_any_later_write():
     db = await seeded(
         [
             entry(),
-            {"_id": "28720847821:filled", "symbol": "ETHUSDT", "decision_id": "dec1"},
+            {
+                "_id": "BTCUSDT:28720847821:filled",
+                "symbol": "ETHUSDT",
+                "decision_id": "dec1",
+            },
         ]
     )
     out = await m.repair(db, apply=True, pnl_usd=2.0)
@@ -197,3 +201,16 @@ def test_main_prints_one_json_line(monkeypatch, capsys):
     monkeypatch.setattr(m, "run", fake_run)
     assert m.main(["--apply", "--pnl-usd", "2.5"]) == 0
     assert capsys.readouterr().out.strip() == '{"apply": true, "pnl": 2.5}'
+
+
+@pytest.mark.asyncio
+async def test_existing_scoped_or_old_form_event_is_not_duplicated():
+    assert m._exit_event_id() == "BTCUSDT:28720847821:filled"
+    for old_id in ("BTCUSDT:28720847821:filled", "28720847821:filled"):
+        db = await seeded([entry()])
+        await db.execution_events.insert_one(
+            {"_id": old_id, "symbol": "BTCUSDT", "decision_id": "dec1"}
+        )
+        out = await m.repair(db, apply=True, pnl_usd=2.0)
+        assert out["exit_event"] == {"action": "skip_exists", "written": 0}
+        assert await db.execution_events.count_documents({}) == 2
