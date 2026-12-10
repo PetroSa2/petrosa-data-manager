@@ -25,7 +25,7 @@ from data_manager.models.market_data import TradeFill
 COLLECTIONS = ("execution_events", "trades")
 MODEL_TYPES = {"execution_events": ExecutionEvent, "trades": TradeFill}
 # The column an insert-only write matches duplicates on (never rewritten, never the surrogate id).
-NATURAL_KEYS = {"execution_events": "event_key", "trades": "trade_id"}
+NATURAL_KEYS = {"execution_events": "event_key", "trades": ("symbol", "trade_id")}
 
 
 def _timestamp(value: Any) -> datetime:
@@ -220,8 +220,8 @@ async def copy_collection(
             if result.failed:
                 advance = False
             else:
-                # Stamp only rows MySQL confirmed, so the Mongo TTL can expire them. A duplicate trade_id
-                # that belongs to another symbol is not this row (the key ignores the symbol): leave it.
+                # Stamp only rows MySQL confirmed, so the Mongo TTL can expire them. Only the exact
+                # (symbol, trade_id) pair confirms a row; another symbol's trade_id (old global index) is not this row.
                 stampable = ids
                 if table == "trades":
                     stored = mysql.existing_trade_keys([m.trade_id for m in models])

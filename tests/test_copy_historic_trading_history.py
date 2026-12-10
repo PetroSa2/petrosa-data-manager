@@ -338,7 +338,7 @@ async def test_account_fill_is_written_insert_only_and_reports_day():
     model = mysql.batches[0][0][0]
     assert model.order_id == "order-1"
     assert mysql.batches[0][1:] == ("trades", 10, True)
-    assert mysql.natural_keys == ["trade_id"]
+    assert mysql.natural_keys == [("symbol", "trade_id")]
 
 
 @pytest.mark.asyncio
@@ -563,7 +563,7 @@ def test_every_copied_collection_has_a_natural_key_that_is_a_real_column():
     assert set(copier.NATURAL_KEYS) == set(copier.COLLECTIONS)
     assert copier.NATURAL_KEYS == {
         "execution_events": "event_key",
-        "trades": "trade_id",
+        "trades": ("symbol", "trade_id"),
     }
 
 
@@ -720,7 +720,7 @@ def test_compound_checkpoint_round_trips_an_objectid():
 
 @pytest.mark.asyncio
 async def test_same_trade_id_on_another_symbol_stays_unstamped(tmp_path: Path):
-    # MySQL is unique on trade_id alone: it holds trade 2 for OTHERUSDT, so this row was never inserted.
+    # Before migration 021 MySQL is unique on trade_id alone: it holds trade 2 for OTHERUSDT, so this row was never inserted.
     rows = [_at(1, "a", 1), _at(2, "b", 2)]
     collection = Collection(rows)
 

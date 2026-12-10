@@ -129,7 +129,7 @@ async def test_old_trades_are_copied_insert_only_and_stamped():
     copied = await job.run_once(NOW)
 
     assert copied == 1
-    assert mysql.calls == [("trades", True, "trade_id", 1)]
+    assert mysql.calls == [("trades", True, ("symbol", "trade_id"), 1)]
     assert "mysql_copied_at" in trades.documents[0]
     assert "mysql_copied_at" not in trades.documents[1]  # inside the grace period
     assert trades.indexes  # the (mysql_copied_at, timestamp) scan index

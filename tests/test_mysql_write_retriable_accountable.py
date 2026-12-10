@@ -521,7 +521,7 @@ def _trade(trade_id, symbol="BNBUSDT"):
     )
 
 
-def _insert_only_write(records, existing=0, natural_key="trade_id"):
+def _insert_only_write(records, existing=0, natural_key=("symbol", "trade_id")):
     """Run an insert-only trades write on a fake connection; the first execute is the pre-count."""
     from sqlalchemy.dialects import mysql as mysql_dialect
 
@@ -569,8 +569,8 @@ def test_insert_only_trade_write_preserves_bigint_and_noops_on_the_natural_key()
     insert = sql[1]
     assert "INSERT IGNORE" not in insert
     assert "INSERT INTO trades (id, " in insert
-    # The natural key is set to itself: a trade_id collision never rewrites the stored id.
-    assert "ON DUPLICATE KEY UPDATE trade_id = trades.trade_id" in insert
+    # The natural key is set to itself: a (symbol, trade_id) collision never rewrites the stored id.
+    assert "ON DUPLICATE KEY UPDATE symbol = trades.symbol" in insert
     assert "VALUES(" not in insert.split("ON DUPLICATE KEY UPDATE", 1)[1]
 
 
@@ -580,7 +580,7 @@ def test_insert_only_counts_duplicates_from_a_precount_not_from_rowcount():
     result, sql, _ = _insert_only_write(records, existing=1)
 
     assert sql[0].startswith("SELECT count(*)")
-    assert "trades.trade_id IN" in sql[0]
+    assert "(trades.symbol, trades.trade_id) IN" in sql[0]
     assert result.inserted == 2
     assert result.duplicates == 1
     assert result.failed == 0
@@ -588,6 +588,16 @@ def test_insert_only_counts_duplicates_from_a_precount_not_from_rowcount():
 
 def test_insert_only_counts_keys_repeated_inside_the_batch_as_duplicates():
     result, _, _ = _insert_only_write([_trade(7), _trade(7), _trade(8)], existing=0)
+
+    assert result.inserted == 2
+    assert result.duplicates == 1
+
+
+def test_insert_only_trades_keep_equal_trade_ids_of_different_symbols_apart():
+    # Binance trade ids repeat across symbols: only the (symbol, trade_id) pair is a duplicate.
+    records = [_trade(7, "BTCUSDT"), _trade(7, "ETHUSDT"), _trade(7, "BTCUSDT")]
+
+    result, _, _ = _insert_only_write(records, existing=0)
 
     assert result.inserted == 2
     assert result.duplicates == 1
