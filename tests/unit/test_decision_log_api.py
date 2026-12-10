@@ -75,8 +75,9 @@ def _post(client, headers=CIO, **change):
 
 
 def test_route_registered_in_full_app():
-    paths = {getattr(r, "path", None) for r in create_app().routes}
-    assert "/api/v1/decision-log" in paths
+    # openapi() lists included routers on every FastAPI version; app.routes does not.
+    operations = create_app().openapi()["paths"]["/api/v1/decision-log"]
+    assert "post" in operations
 
 
 def test_upsert_is_idempotent_on_decision_id(adapter, client):
