@@ -3,7 +3,7 @@
 The Mongo TTL of ``trades_*`` and ``execution_events`` only covers documents that carry ``mysql_copied_at``,
 and nothing stamped ``trades_*`` documents, so they never expired. This job copies every ``trades_*``
 document without the stamp (older than a grace period, oldest ``timestamp`` first; trades carry no
-``received_at``) to MySQL insert-only on ``trade_id`` and stamps it only after MySQL reports no failed rows.
+``received_at``) to MySQL insert-only on ``(symbol, trade_id)`` and stamps it only after MySQL reports no failed rows.
 An unstamped document is never deleted: a MySQL outage keeps rows in Mongo, it cannot lose them.
 
 It also reports, per collection, how many documents are past their TTL window yet unstamped, for
@@ -63,8 +63,8 @@ class TradesCollectionRecopy(MysqlArchiveRecopy):
         return await super()._copy(items)
 
     async def _stamp(self, ids: list[Any]) -> None:
-        """Stamp only rows whose ``(symbol, trade_id)`` MySQL stores; ``trades`` is unique on trade_id alone,
-        so another symbol's row can make this one a "duplicate" that was never inserted."""
+        """Stamp only rows whose ``(symbol, trade_id)`` MySQL stores; ``trades`` is unique on ``(symbol, trade_id)``;
+        until migration 021 runs, another symbol's row can make this one a "duplicate" that was never inserted."""
         models = [self._models[doc_id] for doc_id in ids]
         stored = await asyncio.to_thread(
             self.db_manager.mysql_adapter.existing_trade_keys,

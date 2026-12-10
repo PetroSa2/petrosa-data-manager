@@ -379,7 +379,7 @@ class MySQLAdapter(BaseAdapter):
             Column("extracted_at", MySQLDateTime(fsp=6), nullable=False),
             Column("extractor_version", String(20), nullable=False),
             Column("source", String(50), nullable=False),
-            UniqueConstraint("trade_id", name="idx_trades_trade_id"),
+            UniqueConstraint("symbol", "trade_id", name="idx_trades_symbol_trade_id"),
             Index("idx_trades_symbol_timestamp", "symbol", "timestamp"),
         )
 
@@ -790,7 +790,7 @@ class MySQLAdapter(BaseAdapter):
         for callers that compare the result against a plain integer.
 
         ``insert_only=True`` never changes an existing row: the caller names the
-        ``natural_key`` column (``trade_id`` for trades, ``event_key`` for
+        ``natural_key`` column (``("symbol", "trade_id")`` for trades, ``event_key`` for
         execution_events) or tuple of columns (``(symbol, timestamp)`` for klines)
         and a collision runs ``natural_key = table.natural_key``,
         a true no-op, so a surrogate primary key such as ``id`` is never rewritten.
@@ -1047,8 +1047,9 @@ class MySQLAdapter(BaseAdapter):
     def existing_trade_keys(self, trade_ids: Sequence[int]) -> set[tuple[str, int]]:
         """Return the ``(symbol, trade_id)`` pairs MySQL stores for these trade ids.
 
-        ``trades`` is unique on ``trade_id`` alone while Binance ids are per symbol, so an insert-only
-        "duplicate" can be another symbol's row; callers compare the symbol before trusting the copy.
+        ``trades`` is unique on ``(symbol, trade_id)`` (migration 021). Rows still on the old global
+        ``trade_id`` index (before 021 runs) can make an insert-only "duplicate" another symbol's row, so callers
+        compare the exact pair before trusting the copy.
         """
         if not self._connected:
             raise DatabaseError("Not connected to database")
