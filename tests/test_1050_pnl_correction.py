@@ -151,6 +151,7 @@ async def test_lost_row_write_after_audit_is_finished_by_retry(db, client):
     await db.position_corrections.insert_one(
         {
             "_id": "p1:backfill_927",
+            "evidence": BODY["evidence"],
             "after": {
                 "exit_price": 101.5,
                 "pnl": -1.5,
@@ -311,3 +312,30 @@ async def test_adjustment_missing_day_is_404_and_wrong_caller_403(db, client):
     assert _adjust(client, headers=OTHER).status_code == 403
     assert _adjust(client, headers={}).status_code == 403
     assert (await db.daily_pnl.find_one({"date": PAST}))["daily_pnl"] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_noop_retry_needs_row_to_still_match_audit(db, client):
+    await _seed(db, pnl=None)
+    assert _post(client).json()["verdict"] == "applied"
+    await db.positions.update_one({"position_id": "p1"}, {"$set": {"pnl": -7.0}})
+    assert _post(client).status_code == 409
+    assert (await _row(db))["pnl"] == -7.0
+
+
+@pytest.mark.asyncio
+async def test_position_replay_with_other_evidence_is_409(db, client):
+    await _seed(db, pnl=None)
+    assert _post(client).json()["verdict"] == "applied"
+    assert _post(client, evidence={"order_ids": [9]}).status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"reason": "other"}, {"evidence": {"rows": 1}}])
+async def test_adjustment_replay_with_other_reason_or_evidence_is_409(
+    db, client, change
+):
+    await _day(db)
+    assert _adjust(client).json()["verdict"] == "applied"
+    assert _adjust(client, **change).status_code == 409
+    assert await db.daily_pnl_adjustments.count_documents({}) == 1

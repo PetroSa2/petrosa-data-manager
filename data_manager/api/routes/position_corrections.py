@@ -146,12 +146,18 @@ async def correct_position_pnl(
     applied_before = False
     if prior is not None:
         # Same source seen before: same values is a safe re-run, different values never overwrites.
-        if prior.get("after") != after:
+        if prior.get("after") != after or prior.get("evidence") != body.evidence:
             raise HTTPException(
                 status_code=409,
                 detail="correction_source already used with different values",
             )
         if not eligible:
+            # A no-op is true only while the row still holds the audited values.
+            if any(row.get(name) != value for name, value in after.items()):
+                raise HTTPException(
+                    status_code=409,
+                    detail="row no longer matches the audited correction",
+                )
             return _position_result(
                 position_id, "noop", dry_run, prior["before"], after
             )
@@ -237,6 +243,8 @@ async def adjust_daily_pnl(
             prior.get("date") == day
             and prior.get("delta") == body.delta
             and prior.get("expected_current") == body.expected_current
+            and prior.get("reason") == body.reason
+            and prior.get("evidence") == body.evidence
         )
         if not same:
             raise HTTPException(
