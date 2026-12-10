@@ -44,9 +44,20 @@ PREPARE stop_stmt FROM @stop_stmt;
 EXECUTE stop_stmt;
 DEALLOCATE PREPARE stop_stmt;
 --
--- 4. Drop the pair index online when it exists.
+-- 4. Drop the pair index online when it exists and is exactly unique (symbol, trade_id); else stop before the drop.
 SET @pair_present := (SELECT COUNT(*) FROM information_schema.statistics
     WHERE table_schema = DATABASE() AND table_name = 'trades' AND index_name = 'idx_trades_symbol_trade_id');
+SET @pair_ok := (SELECT COUNT(*) FROM (
+    SELECT index_name FROM information_schema.statistics
+    WHERE table_schema = DATABASE() AND table_name = 'trades' AND index_name = 'idx_trades_symbol_trade_id'
+    GROUP BY index_name
+    HAVING COUNT(*) = 2 AND MAX(non_unique) = 0 AND MAX(sub_part) IS NULL
+       AND MAX(CASE WHEN seq_in_index = 1 THEN column_name END) = 'symbol'
+       AND MAX(CASE WHEN seq_in_index = 2 THEN column_name END) = 'trade_id') AS pair_def);
+SET @stop_stmt := IF(@pair_present > 0 AND @pair_ok = 0, 'SELECT * FROM stop_021_rollback_pair_index_has_another_definition', 'SELECT 1');
+PREPARE stop_stmt FROM @stop_stmt;
+EXECUTE stop_stmt;
+DEALLOCATE PREPARE stop_stmt;
 SET @drop_ddl := IF(@pair_present > 0,
     'ALTER TABLE trades DROP INDEX idx_trades_symbol_trade_id, ALGORITHM=INPLACE, LOCK=NONE',
     'SELECT 1');

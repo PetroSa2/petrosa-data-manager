@@ -102,6 +102,15 @@ def test_rollback_refuses_cross_symbol_ids_and_restores_before_it_drops():
     assert "DELETE FROM TRADES" not in code
 
 
+def test_each_drop_is_preceded_by_a_definition_check_of_the_index_it_drops():
+    forward = _text(FORWARD)
+    drop = forward.index("DROP INDEX IDX_TRADES_TRADE_ID")
+    assert forward.index("STOP_021_OLD_INDEX_HAS_ANOTHER_DEFINITION") < drop
+    rollback = _text(ROLLBACK)
+    drop = rollback.index("DROP INDEX IDX_TRADES_SYMBOL_TRADE_ID")
+    assert rollback.index("STOP_021_ROLLBACK_PAIR_INDEX_HAS_ANOTHER_DEFINITION") < drop
+
+
 def test_no_ddl_runs_inside_a_transaction():
     for path in (FORWARD, ROLLBACK):
         assert not re.search(r"\b(START TRANSACTION|BEGIN)\b", _text(path))
@@ -133,6 +142,46 @@ def _run(cursor, path: Path) -> None:
         cursor.execute(statement)
 
 
+SAFE_DATABASE = re.compile(r"^(rehearsal|disposable|scratch)_[a-z0-9_]+$")
+
+
+def _check_target(host: str | None, database: str, opt_in: str | None) -> None:
+    """The rehearsal drops `trades` and `schema_migrations`: an external server needs an explicit opt-in and a
+    database named as disposable. Anything else fails closed."""
+    if host is None:
+        return
+    if opt_in != "yes":
+        raise RuntimeError(
+            "set MYSQL_REHEARSAL_DISPOSABLE=yes to rehearse on an external server"
+        )
+    if not SAFE_DATABASE.match(database):
+        raise RuntimeError(
+            f"database {database!r} is not named rehearsal_*, disposable_* or scratch_*"
+        )
+
+
+@pytest.mark.parametrize(
+    ("host", "database", "opt_in"),
+    [
+        ("db.example", "petrosa_lab", "yes"),
+        ("db.example", "petrosa", "yes"),
+        ("db.example", "rehearsal_x", None),
+        ("db.example", "rehearsal_x", "true"),
+        ("db.example", "rehearsal", "yes"),
+        ("db.example", "prod_rehearsal_x", "yes"),
+    ],
+)
+def test_rehearsal_refuses_an_unsafe_external_target(host, database, opt_in):
+    with pytest.raises(RuntimeError) as refused:
+        _check_target(host, database, opt_in)
+    assert str(refused.value)
+
+
+def test_rehearsal_accepts_a_disposable_external_target_and_its_own_container():
+    assert _check_target("db.example", "rehearsal_1038", "yes") is None
+    assert _check_target(None, "petrosa_lab", None) is None
+
+
 def _fresh(cursor) -> None:
     cursor.execute("DROP TABLE IF EXISTS trades")
     cursor.execute("DROP TABLE IF EXISTS schema_migrations")
@@ -145,6 +194,11 @@ def _fresh(cursor) -> None:
 def _connect(pymysql):
     container_name = "petrosa-trades-pair-key-mysql-57"
     external_host = os.getenv("MYSQL_REHEARSAL_HOST")
+    _check_target(
+        external_host,
+        os.getenv("MYSQL_REHEARSAL_DATABASE", "petrosa_lab"),
+        os.getenv("MYSQL_REHEARSAL_DISPOSABLE"),
+    )
     owns_container = external_host is None
     port = int(os.getenv("MYSQL_REHEARSAL_PORT", "3306"))
     if owns_container:
@@ -268,6 +322,29 @@ def test_021_rehearsal_on_mysql_57():
             )
             _run(cursor, FORWARD)
             assert "idx_trades_trade_id" not in _indexes(cursor)
+
+            # A wrong same-name old index stops the forward script before any drop or recording.
+            _fresh(cursor)
+            cursor.execute("ALTER TABLE trades DROP INDEX idx_trades_trade_id")
+            cursor.execute(
+                "ALTER TABLE trades ADD INDEX idx_trades_trade_id (trade_id)"
+            )
+            with pytest.raises(pymysql.err.ProgrammingError):
+                _run(cursor, FORWARD)
+            assert _indexes(cursor)["idx_trades_trade_id"] == (1, ("trade_id",))
+            assert _rows(cursor, "SELECT COUNT(*) FROM schema_migrations") == [(0,)]
+
+            # A wrong same-name pair index stops the rollback before it drops anything.
+            _fresh(cursor)
+            cursor.execute(
+                "ALTER TABLE trades ADD UNIQUE INDEX idx_trades_symbol_trade_id (trade_id, symbol)"
+            )
+            with pytest.raises(pymysql.err.ProgrammingError):
+                _run(cursor, ROLLBACK)
+            assert _indexes(cursor)["idx_trades_symbol_trade_id"] == (
+                0,
+                ("trade_id", "symbol"),
+            )
 
             # A same-name index with another definition stops the script and drops nothing.
             _fresh(cursor)

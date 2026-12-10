@@ -50,9 +50,19 @@ PREPARE stop_stmt FROM @stop_stmt;
 EXECUTE stop_stmt;
 DEALLOCATE PREPARE stop_stmt;
 --
--- 4. Drop the old global index online, only now and only when it exists.
+-- 4. Drop the old global index online, only now and only when it exists. A same-name index that is not exactly
+-- unique (trade_id) alone is not ours: stop before any drop.
 SET @old_present := (SELECT COUNT(*) FROM information_schema.statistics
     WHERE table_schema = DATABASE() AND table_name = 'trades' AND index_name = 'idx_trades_trade_id');
+SET @old_ok := (SELECT COUNT(*) FROM (
+    SELECT index_name FROM information_schema.statistics
+    WHERE table_schema = DATABASE() AND table_name = 'trades' AND index_name = 'idx_trades_trade_id'
+    GROUP BY index_name
+    HAVING COUNT(*) = 1 AND MAX(non_unique) = 0 AND MAX(sub_part) IS NULL AND MAX(column_name) = 'trade_id') AS old_def);
+SET @stop_stmt := IF(@old_present > 0 AND @old_ok = 0, 'SELECT * FROM stop_021_old_index_has_another_definition', 'SELECT 1');
+PREPARE stop_stmt FROM @stop_stmt;
+EXECUTE stop_stmt;
+DEALLOCATE PREPARE stop_stmt;
 SET @drop_ddl := IF(@old_present > 0,
     'ALTER TABLE trades DROP INDEX idx_trades_trade_id, ALGORITHM=INPLACE, LOCK=NONE',
     'SELECT 1');
