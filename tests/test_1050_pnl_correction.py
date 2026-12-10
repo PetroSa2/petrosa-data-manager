@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -37,8 +38,8 @@ def db(monkeypatch):
         json.dumps({"tradeengine": "te-secret", "cio": "cio-secret"}),
     )
     gateway_auth._settings.cache_clear()
-    database = AsyncMongoMockClient().d1050
-    mongo = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
+    database: Any = AsyncMongoMockClient().d1050
+    mongo: Any = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
     real = TradingStateRepository(None, mongo)
     monkeypatch.setattr(module, "_repo", lambda: real)
     monkeypatch.setattr(module, "_schedule_mysql_copy", lambda *args: None)
@@ -218,7 +219,7 @@ async def test_patch_open_only_rule_is_unchanged(db):
     try:
         with pytest.raises(HTTPException) as error:
             await trading_state.patch_position(
-                "p1", trading_state.TradingDocument(pnl=1.0)
+                "p1", trading_state.TradingDocument.model_validate({"pnl": 1.0})
             )
     finally:
         trading_state._repo = trading_state_repo
