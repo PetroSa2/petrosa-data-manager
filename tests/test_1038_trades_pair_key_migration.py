@@ -145,11 +145,11 @@ def _run(cursor, path: Path) -> None:
 SAFE_DATABASE = re.compile(r"^(rehearsal|disposable|scratch)_[a-z0-9_]+$")
 
 
-def _check_target(host: str | None, database: str, opt_in: str | None) -> None:
+def _check_target(host: str | None, database: str, opt_in: str | None) -> bool:
     """The rehearsal drops `trades` and `schema_migrations`: an external server needs an explicit opt-in and a
     database named as disposable. Anything else fails closed."""
     if host is None:
-        return
+        return True
     if opt_in != "yes":
         raise RuntimeError(
             "set MYSQL_REHEARSAL_DISPOSABLE=yes to rehearse on an external server"
@@ -158,6 +158,7 @@ def _check_target(host: str | None, database: str, opt_in: str | None) -> None:
         raise RuntimeError(
             f"database {database!r} is not named rehearsal_*, disposable_* or scratch_*"
         )
+    return True
 
 
 @pytest.mark.parametrize(
@@ -178,8 +179,8 @@ def test_rehearsal_refuses_an_unsafe_external_target(host, database, opt_in):
 
 
 def test_rehearsal_accepts_a_disposable_external_target_and_its_own_container():
-    assert _check_target("db.example", "rehearsal_1038", "yes") is None
-    assert _check_target(None, "petrosa_lab", None) is None
+    assert _check_target("db.example", "rehearsal_1038", "yes")
+    assert _check_target(None, "petrosa_lab", None)
 
 
 def _fresh(cursor) -> None:
