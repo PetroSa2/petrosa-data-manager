@@ -35,3 +35,13 @@ def test_strategy_lifecycle_states_preserves_live_evidence_access():
     assert check_generic("mongodb", "strategy_lifecycle_states", "insert") is False
     assert check_generic("mongodb", "strategy_lifecycle_states", "delete") is False
     assert REGISTRY["strategy_lifecycle_states"].classification == "transient_only"
+
+
+def test_cio_gate_decisions_is_denied_to_the_generic_gateway():
+    from data_manager.api.gateway_policy import GENERIC_POLICY
+
+    assert "cio_gate_decisions" in REGISTRY
+    assert "cio_gate_decisions" not in GENERIC_POLICY["mongodb"]
+    assert "cio_gate_decisions" in DENY_BY_DESIGN
+    for op in ("read", "insert", "upsert", "update", "delete"):
+        assert check_generic("mongodb", "cio_gate_decisions", op) is False

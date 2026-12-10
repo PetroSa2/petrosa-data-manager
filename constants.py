@@ -131,6 +131,11 @@ ALERTS_TTL_SECONDS = int(os.getenv("MONGODB_ALERTS_TTL_SECONDS", "604800"))
 # grow silently for 4 days.
 CIO_DECISIONS_TTL_SECONDS = int(os.getenv("MONGODB_CIO_DECISIONS_TTL_SECONDS", "86400"))
 
+# CIO gate decision log (petrosa-data-manager#1046): 7 days. Mongo TTL cleanup is eventual.
+CIO_GATE_DECISIONS_TTL_SECONDS = int(
+    os.getenv("MONGODB_CIO_GATE_DECISIONS_TTL_SECONDS", str(7 * 86400))
+)
+
 # Monitoring history is operational data. MongoDB is the serving store; the
 # optional MySQL copy is for historic analysis only and is disabled by default.
 HEALTH_METRICS_TTL_SECONDS = int(os.getenv("HEALTH_METRICS_TTL_SECONDS", "2592000"))
