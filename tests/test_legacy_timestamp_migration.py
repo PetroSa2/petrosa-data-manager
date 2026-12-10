@@ -51,3 +51,43 @@ async def test_apply_converts_valid_rows_in_a_bounded_batch():
     assert update.args[0] == {"_id": 1, "timestamp": "2026-10-01T00:00:00+02:00"}
     converted = update.args[1]["$set"]["timestamp"]
     assert converted.isoformat() == "2026-09-30T22:00:00+00:00"
+
+
+def test_select_collections_includes_funding_rates():
+    from data_manager.maintenance.legacy_timestamp_migration import select_collections
+
+    names = ["funding_rates", "funding_rates_BTCUSDT", "klines_1h", "trades", "other"]
+    assert select_collections(names) == ["funding_rates", "klines_1h", "trades"]
+
+
+@pytest.mark.asyncio
+async def test_funding_rates_plus_zero_z_string_becomes_same_instant_date():
+    from datetime import UTC, datetime
+
+    collection = MagicMock()
+    collection.find.return_value = _cursor(
+        [{"_id": 7, "timestamp": "2026-10-01T08:00:00+00:00Z"}]
+    )
+    collection.update_one = AsyncMock()
+
+    result = await migrate_collection(
+        collection, "funding_rates", batch_size=10, dry_run=False
+    )
+
+    assert result.converted == 1 and result.invalid == 0
+    converted = collection.update_one.await_args.args[1]["$set"]["timestamp"]
+    assert converted == datetime(2026, 10, 1, 8, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_funding_rates_dry_run_writes_nothing():
+    collection = MagicMock()
+    collection.find.return_value = _cursor(
+        [{"_id": 7, "timestamp": "2026-10-01T08:00:00+00:00Z"}]
+    )
+    collection.update_one = AsyncMock()
+
+    result = await migrate_collection(collection, "funding_rates", batch_size=10)
+
+    assert result.dry_run is True and result.converted == 1
+    collection.update_one.assert_not_awaited()

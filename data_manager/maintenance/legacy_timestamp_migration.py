@@ -101,6 +101,18 @@ async def migrate_collections(
     ]
 
 
+def select_collections(names: list[str]) -> list[str]:
+    """Candle, trade and funding collections that carry a TTL or range queries."""
+    return sorted(
+        name
+        for name in names
+        if name.startswith("klines_")
+        or name == "trades"
+        or name.startswith("trades_")
+        or name == "funding_rates"
+    )
+
+
 async def _run_cli(apply: bool, batch_size: int, collection: str | None = None) -> None:
     adapter = MongoDBAdapter(
         constants.MONGODB_URL,
@@ -109,20 +121,14 @@ async def _run_cli(apply: bool, batch_size: int, collection: str | None = None) 
     adapter.connect()
     try:
         names = await adapter.list_collections()
-        selected = sorted(
-            name
-            for name in names
-            if name.startswith("klines_")
-            or name == "trades"
-            or name.startswith("trades_")
-        )
+        selected = select_collections(names)
         if collection is not None:
             if collection not in selected:
                 raise ValueError(f"migration collection not found: {collection}")
             selected = [collection]
         if not selected:
             raise RuntimeError(
-                "no candle or trade collections found in the configured Mongo database"
+                "no candle, trade or funding collections found in the configured Mongo database"
             )
         results = await migrate_collections(
             adapter.db,
