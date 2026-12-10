@@ -93,3 +93,43 @@ async def test_funding_rates_dry_run_writes_nothing():
 
     assert result.dry_run is True and result.converted == 1
     collection.update_one.assert_not_awaited()
+
+
+def _fake_adapter(names):
+    adapter = MagicMock()
+    adapter.list_collections = AsyncMock(return_value=names)
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_cli_selects_funding_rates_as_a_dry_run():
+    from unittest.mock import patch
+
+    from data_manager.maintenance import legacy_timestamp_migration as mod
+
+    adapter = _fake_adapter(["funding_rates", "signals"])
+    with (
+        patch.object(mod, "MongoDBAdapter", return_value=adapter),
+        patch.object(mod, "migrate_collections", AsyncMock(return_value=[])) as run,
+    ):
+        await mod._run_cli(apply=False, batch_size=10)
+
+    assert run.await_args is not None
+    assert run.await_args.args[1] == ["funding_rates"]
+    assert run.await_args.kwargs["dry_run"] is True
+    adapter.disconnect.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cli_refuses_when_no_migratable_collection_exists():
+    from unittest.mock import patch
+
+    from data_manager.maintenance import legacy_timestamp_migration as mod
+
+    adapter = _fake_adapter(["signals"])
+    with (
+        patch.object(mod, "MongoDBAdapter", return_value=adapter),
+        pytest.raises(RuntimeError, match="funding"),
+    ):
+        await mod._run_cli(apply=False, batch_size=10)
+    adapter.disconnect.assert_called_once()
