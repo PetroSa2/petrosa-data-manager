@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,7 +16,7 @@ def _adapter():
     adapter._connected = True
     coll = MagicMock()
     coll.insert_many = AsyncMock(return_value=MagicMock(inserted_ids=[1]))
-    adapter.db = {"funding_rates": coll}
+    adapter.db = cast(Any, {"funding_rates": coll})
     return adapter, coll
 
 
@@ -26,6 +27,8 @@ async def test_datetime_timestamp_is_written_as_datetime():
         symbol="BTCUSDT",
         timestamp=datetime(2026, 10, 1, 8, tzinfo=UTC),
         funding_rate=Decimal("0.0001"),
+        mark_price=None,
+        next_funding_time=None,
     )
 
     await adapter.write([rate], "funding_rates")

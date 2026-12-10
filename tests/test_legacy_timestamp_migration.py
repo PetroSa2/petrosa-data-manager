@@ -75,7 +75,9 @@ async def test_funding_rates_plus_zero_z_string_becomes_same_instant_date():
     )
 
     assert result.converted == 1 and result.invalid == 0
-    converted = collection.update_one.await_args.args[1]["$set"]["timestamp"]
+    call = collection.update_one.await_args
+    assert call is not None
+    converted = call.args[1]["$set"]["timestamp"]
     assert converted == datetime(2026, 10, 1, 8, tzinfo=UTC)
 
 
