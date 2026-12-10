@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 
 MIGRATIONS = Path(__file__).parents[1] / "data_manager" / "scripts" / "migrations"
 FORWARD = MIGRATIONS / "021_trades_symbol_trade_id_unique.sql"
@@ -55,9 +56,9 @@ def test_adapter_declares_the_pair_key_and_not_the_global_one():
     adapter.connect()
     table = adapter._get_table("trades")
     uniques = {
-        c.name: [col.name for col in c.columns]
+        c.name: list(c.columns.keys())
         for c in table.constraints
-        if c.__class__.__name__ == "UniqueConstraint"
+        if isinstance(c, sa.UniqueConstraint)
     }
     assert uniques == {"idx_trades_symbol_trade_id": ["symbol", "trade_id"]}
     assert table.primary_key.columns.keys() == ["id"]
