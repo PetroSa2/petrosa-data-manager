@@ -13,7 +13,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import data_manager.api.app as api_module
@@ -24,7 +24,22 @@ MAX_CONTEXT_BYTES = 16_384
 MAX_CONTEXT_DEPTH = 6
 MAX_FUTURE_SKEW = timedelta(days=1)
 
-router = APIRouter(prefix="/api/v1/decision-log", tags=["Decision Log"])
+CIO_SERVICE_NAMES = frozenset({"cio", "petrosa-cio"})
+
+
+async def require_cio(request: Request) -> None:
+    """Only a verified CIO caller may write; audit mode alone is not enough here."""
+    verified = getattr(request.state, "gateway_auth_verified", False)
+    service = getattr(request.state, "gateway_service", "none")
+    if not verified or service not in CIO_SERVICE_NAMES:
+        raise HTTPException(status_code=403, detail="verified CIO service required")
+
+
+router = APIRouter(
+    prefix="/api/v1/decision-log",
+    tags=["Decision Log"],
+    dependencies=[Depends(require_cio)],
+)
 _indexes_ready = False
 
 

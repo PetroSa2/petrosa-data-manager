@@ -2,7 +2,7 @@
 
 `POST /api/v1/decision-log` stores one record per CIO gate decision in the Mongo collection
 `cio_gate_decisions`. The CIO never talks to Mongo (petrosa-cio#410); data-manager owns the route
-and the collection. The route needs a registered service identity, like the rest of the API.
+and the collection. Only a verified CIO caller (`X-Petrosa-Service: cio` with its bearer token) may write; any other or unverified caller gets 403, also in audit auth mode.
 
 Body (extra fields are rejected): `decision_id` (string, unique key), `decided_at` (datetime, stored in UTC,
 not more than one day in the future), `decision` (outcome string, up to 64 characters) and `context`

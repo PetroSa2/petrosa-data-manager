@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 import data_manager.api.app as api_module
+from data_manager.api import gateway_auth
 from data_manager.api.app import create_app
 from data_manager.api.routes import decision_log as route
 from data_manager.db.base_adapter import DatabaseError
@@ -53,16 +55,23 @@ def adapter(monkeypatch):
     return fake
 
 
+TOKEN = "cio-secret"
+CIO = {"X-Petrosa-Service": "cio", "Authorization": f"Bearer {TOKEN}"}
+
+
 @pytest.fixture
-def client():
-    app = create_app()
-    app.dependency_overrides = {}
-    return TestClient(app)
+def client(monkeypatch):
+    monkeypatch.setenv("DM_AUTH_MODE", "audit")
+    monkeypatch.setenv(
+        "DM_SERVICE_TOKENS", json.dumps({"cio": TOKEN, "tradeengine": "te-secret"})
+    )
+    gateway_auth._settings.cache_clear()
+    yield TestClient(create_app())
+    gateway_auth._settings.cache_clear()
 
 
-def _post(client, **change):
-    body = {**BODY, **change}
-    return client.post("/api/v1/decision-log", json=body)
+def _post(client, headers=CIO, **change):
+    return client.post("/api/v1/decision-log", json={**BODY, **change}, headers=headers)
 
 
 def test_route_registered_in_full_app():
@@ -73,14 +82,38 @@ def test_route_registered_in_full_app():
 def test_upsert_is_idempotent_on_decision_id(adapter, client):
     first = _post(client)
     again = _post(client, decision="admit")
-    if first.status_code in (401, 403):
-        pytest.skip("service auth enforced in this environment")
+    assert first.status_code == 200
     assert first.json() == {"decision_id": "dec-1", "created": True}
     assert again.json() == {"decision_id": "dec-1", "created": False}
     assert len(adapter.docs) == 1
     assert adapter.docs["dec-1"]["decision"] == "admit"
     assert adapter.docs["dec-1"]["decided_at"].tzinfo is not None
     adapter.ensure_indexes.assert_awaited_once_with("cio_gate_decisions")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-Petrosa-Service": "cio"},
+        {"X-Petrosa-Service": "cio", "Authorization": "Bearer wrong"},
+        {"X-Petrosa-Service": "tradeengine", "Authorization": "Bearer te-secret"},
+    ],
+)
+def test_unverified_or_non_cio_callers_are_refused_in_audit_mode(
+    adapter, client, headers
+):
+    response = _post(client, headers=headers)
+    assert response.status_code == 403
+    assert adapter.docs == {}
+
+
+def test_enforce_mode_rejects_missing_credentials(adapter, client, monkeypatch):
+    monkeypatch.setenv("DM_AUTH_MODE", "enforce")
+    gateway_auth._settings.cache_clear()
+    assert _post(client, headers={}).status_code == 401
+    assert _post(client).status_code == 200
+    assert len(adapter.docs) == 1
 
 
 @pytest.mark.parametrize(
@@ -96,27 +129,26 @@ def test_upsert_is_idempotent_on_decision_id(adapter, client):
     ],
 )
 def test_invalid_bodies_are_rejected(adapter, client, change):
-    response = _post(client, **change)
-    if response.status_code in (401, 403):
-        pytest.skip("service auth enforced in this environment")
-    assert response.status_code == 422
+    assert _post(client, **change).status_code == 422
     assert adapter.docs == {}
 
 
 def test_missing_required_field_is_rejected(adapter, client):
     body = {k: v for k, v in BODY.items() if k != "context"}
-    response = client.post("/api/v1/decision-log", json=body)
-    assert response.status_code in (401, 403, 422)
+    response = client.post("/api/v1/decision-log", json=body, headers=CIO)
+    assert response.status_code == 422
     assert adapter.docs == {}
 
 
 @pytest.mark.asyncio
 async def test_write_failure_answers_503(monkeypatch):
     fake = FakeAdapter()
-    fake.upsert_one = AsyncMock(side_effect=DatabaseError("down"))
     monkeypatch.setattr(api_module, "db_manager", SimpleNamespace(mongodb_adapter=fake))
     monkeypatch.setattr(route, "_indexes_ready", True)
-    with pytest.raises(route.HTTPException) as caught:
+    with (
+        patch.object(fake, "upsert_one", AsyncMock(side_effect=DatabaseError("down"))),
+        pytest.raises(route.HTTPException) as caught,
+    ):
         await route.record_decision(route.DecisionLogEntry(**BODY))
     assert caught.value.status_code == 503
 
@@ -128,7 +160,8 @@ def test_registry_and_ttl_are_seven_days():
     assert policy is not None
     assert (policy.field, policy.seconds) == ("decided_at", 604800)
     # cio_decisions keeps its own 1-day policy.
-    assert ttl_policy_for_collection("cio_decisions").seconds == 86400
+    legacy = ttl_policy_for_collection("cio_decisions")
+    assert legacy is not None and legacy.seconds == 86400
 
 
 @pytest.mark.asyncio
@@ -139,11 +172,12 @@ async def test_ensure_indexes_creates_ascending_ttl_on_decided_at():
     coll.index_information = AsyncMock(return_value={})
     coll.create_index = AsyncMock()
     coll.create_indexes = AsyncMock()
-    adapter.db = {"cio_gate_decisions": coll}
+    adapter.db = cast(Any, {"cio_gate_decisions": coll})
     adapter.lease_db = None
 
     await adapter.ensure_indexes("cio_gate_decisions")
 
+    assert coll.create_indexes.await_args is not None
     created = coll.create_indexes.await_args.args[0]
     docs = [dict(i.document) for i in created]
     ttl = [d for d in docs if "expireAfterSeconds" in d]
