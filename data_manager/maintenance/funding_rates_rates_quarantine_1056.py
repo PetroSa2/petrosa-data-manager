@@ -19,16 +19,18 @@ Steps (``python -m data_manager.maintenance.funding_rates_rates_quarantine_1056 
               Refuses if a 00/08/16:05 funding job run fell after snapshot_at,
               because that run could have written rows of its own.
   rollback    merge quarantine and backup 'rates' rows back (insert missing
-              only), restore rows the refetch overwrote in place from the full
-              backup, and delete only manifest rows absent from the full
-              backup. Refuses without a manifest or full backup; --apply also
+              only), put rows the refetch overwrote in place back from the
+              snapshot (only while the live row still equals what the refetch
+              wrote; a row changed since is skipped and reported), and delete
+              only manifest rows absent from the full backup. Refuses without a manifest or full backup; --apply also
               needs --confirm-rollback; refuses above --max-delete rows.
 
 Proof for the manifest: the Job runs with --end-date = snapshot_at, so every row
 it writes is dated at or before snapshot_at. With no live run after snapshot_at,
 a new row in (last old record, snapshot_at] can only come from the refetch.
-Rows the refetch overwrote in place were already in the snapshot and so are not
-in the manifest; rollback puts them back from the full backup.
+Rows the refetch overwrote in place were already in the snapshot, so they are not
+in the manifest. The manifest step records them too, as they stand after the
+refetch (rows of the snapshot whose live value differs), in the "changed" copy.
 
 The side collections are listed in ``persistence_registry.NO_TTL_COLLECTIONS``
 so no TTL index lands on them. A later step drops all side tables by hand.
@@ -72,6 +74,7 @@ BAK = f"{SCHEMA}.funding_rates_bak_1056"
 FULL_BAK = f"{SCHEMA}.funding_rates_full_bak_1056"
 PRE = f"{SCHEMA}.funding_rates_pre_1056"
 MANIFEST = f"{SCHEMA}.funding_rates_manifest_1056"
+CHANGED = f"{SCHEMA}.funding_rates_changed_1056"
 QUAR = f"{SCHEMA}.funding_rates_quarantine_1056"
 M_LIVE = "funding_rates"
 M_BAD_BAK = "funding_rates_bak_1056"
@@ -80,6 +83,7 @@ M_QUAR = "funding_rates_quarantine_1056"
 M_PRE = "funding_rates_pre_1056"
 M_MANIFEST = "funding_rates_manifest_1056"
 M_META = "funding_rates_meta_1056"
+M_CHANGED = "funding_rates_changed_1056"
 JOB_HOURS = (0, 8, 16)  # the regular funding job fires at hh:05 on these hours
 TOLERANCE = 0.05
 EXPECT_MONGO = 900
@@ -189,6 +193,20 @@ def _table_exists(engine: Any, table: str) -> bool:
 def _mysql_copy(engine: Any, src: str, dst: str, where: str) -> None:
     _sql(engine, f"CREATE TABLE IF NOT EXISTS {dst} LIKE {LIVE}")  # noqa: S608
     _sql(engine, f"INSERT IGNORE INTO {dst} SELECT * FROM {src} WHERE {where}")  # noqa: S608
+
+
+def _equal_cols(engine: Any, a: str, b: str) -> str:
+    """SQL condition: every column of table alias a equals alias b (NULL-safe)."""
+    schema, name = LIVE.split(".")
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sa.text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema=:s AND table_name=:n ORDER BY ordinal_position"
+            ),
+            {"s": schema, "n": name},
+        ).fetchall()
+    return " AND ".join(f"{a}.`{r[0]}` <=> {b}.`{r[0]}`" for r in rows) or "1=0"
 
 
 def _mysql_bad(engine: Any, table: str = LIVE) -> int:
@@ -387,7 +405,23 @@ async def step_manifest(
         lo=_naive(LAST_OLD_RECORD),
         hi=_naive(snapshot_at),
     )
-    plan = {"manifest_mongo": len(new_ids), "manifest_mysql": new_mysql}
+    changed_ids = []
+    async for pre in db[M_PRE].find({}):
+        live = await db[M_LIVE].find_one({"_id": pre["_id"]})
+        if live is not None and live != pre:
+            changed_ids.append(pre["_id"])
+    same = _equal_cols(engine, "l", "p")
+    changed_mysql = _scalar(
+        engine,
+        f"SELECT COUNT(*) FROM {LIVE} l JOIN {PRE} p ON l.id=p.id "  # noqa: S608
+        f"WHERE NOT ({same})",
+    )
+    plan = {
+        "manifest_mongo": len(new_ids),
+        "manifest_mysql": new_mysql,
+        "changed_in_place_mongo": len(changed_ids),
+        "changed_in_place_mysql": changed_mysql,
+    }
     if not apply:
         return {"dry_run": True, **plan}
     for i in range(0, len(new_ids), CHUNK):
@@ -397,6 +431,19 @@ async def step_manifest(
             {"_id": {"$in": new_ids[i : i + CHUNK]}},
             overwrite=True,
         )
+    for i in range(0, len(changed_ids), CHUNK):
+        await _mongo_copy(
+            db[M_LIVE],
+            db[M_CHANGED],
+            {"_id": {"$in": changed_ids[i : i + CHUNK]}},
+            overwrite=True,
+        )
+    _sql(engine, f"CREATE TABLE IF NOT EXISTS {CHANGED} LIKE {LIVE}")  # noqa: S608
+    _sql(
+        engine,
+        f"INSERT IGNORE INTO {CHANGED} SELECT l.* FROM {LIVE} l "  # noqa: S608
+        f"JOIN {PRE} p ON l.id=p.id WHERE NOT ({same})",
+    )
     _sql(engine, f"CREATE TABLE IF NOT EXISTS {MANIFEST} LIKE {LIVE}")  # noqa: S608
     _sql(
         engine,
@@ -408,6 +455,7 @@ async def step_manifest(
     )
     return {
         **plan,
+        "recorded_changed_mongo": await db[M_CHANGED].count_documents({}),
         "recorded_mongo": await db[M_MANIFEST].count_documents({}),
         "recorded_mysql": _scalar(engine, f"SELECT COUNT(*) FROM {MANIFEST}"),  # noqa: S608
     }
@@ -459,18 +507,24 @@ async def step_rollback(
     for table in (QUAR, BAK):
         if _table_exists(engine, table):
             _sql(engine, f"INSERT IGNORE INTO {LIVE} SELECT * FROM {table}")  # noqa: S608
-    # rows the refetch overwrote in place: put the backed-up values back
-    restored_mongo = 0
-    async for doc in db[M_FULL_BAK].find({"symbol": {"$in": list(SYMBOLS)}}):
-        current = await db[M_LIVE].find_one({"_id": doc["_id"]})
-        if current is not None and current != doc:
-            await db[M_LIVE].replace_one({"_id": doc["_id"]}, doc)
+    # rows the refetch overwrote in place: put the snapshot value back, but only
+    # while the live row still equals what the refetch wrote
+    restored_mongo = skipped_mongo = 0
+    async for written in db[M_CHANGED].find({}):
+        live = await db[M_LIVE].find_one({"_id": written["_id"]})
+        before = await db[M_PRE].find_one({"_id": written["_id"]})
+        if live == written and before is not None:
+            await db[M_LIVE].replace_one({"_id": written["_id"]}, before)
             restored_mongo += 1
-    _sql(
-        engine,
-        f"REPLACE INTO {LIVE} SELECT b.* FROM {FULL_BAK} b "  # noqa: S608
-        f"JOIN {LIVE} l ON l.id=b.id WHERE b.symbol IN ({_SYM_LIST})",
-    )
+        else:
+            skipped_mongo += 1
+    if _table_exists(engine, CHANGED):
+        same = _equal_cols(engine, "l", "c")
+        _sql(
+            engine,
+            f"REPLACE INTO {LIVE} SELECT p.* FROM {PRE} p "  # noqa: S608
+            f"JOIN {LIVE} l ON l.id=p.id JOIN {CHANGED} c ON c.id=p.id WHERE {same}",
+        )
     removed_mongo = await _delete_ids(db[M_LIVE], mongo_cand, {})
     removed_mysql = _sql(
         engine,
@@ -480,6 +534,7 @@ async def step_rollback(
     return {
         **plan,
         "restored_in_place_mongo": restored_mongo,
+        "skipped_in_place_mongo": skipped_mongo,
         "removed_mongo": removed_mongo,
         "removed_mysql": removed_mysql,
     }

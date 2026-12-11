@@ -501,20 +501,45 @@ async def test_snapshot_apply_records_snapshot_at():
     )
 
 
-@pytest.mark.asyncio
-async def test_rollback_restores_rows_the_refetch_overwrote_in_place():
-    db, engine = _rollback_db(), _rb_engine()
+def _overwrite_db(live_rate):
+    db = _rollback_db()
     sym = m.SYMBOLS[0]
-    db[m.M_LIVE].docs["A"]["funding_rate"] = "NEW"
-    db[m.M_FULL_BAK].docs["A"] = {
-        "_id": "A",
-        "symbol": sym,
-        "timestamp": T_IN,
-        "funding_rate": "OLD",
-    }
-    db[m.M_LIVE].docs["A"]["timestamp"] = T_IN
+    row = {"_id": "A", "symbol": sym, "timestamp": T_IN}
+    db[m.M_PRE] = FakeColl([{**row, "funding_rate": "OLD"}])
+    db[m.M_CHANGED] = FakeColl([{**row, "funding_rate": "REFETCH"}])
+    db[m.M_LIVE].docs["A"] = {**row, "funding_rate": live_rate}
+    return db
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_overwritten_row_from_snapshot():
+    db, engine = _overwrite_db("REFETCH"), _rb_engine()
+    engine.rows = [("id",), ("funding_rate",)]
     res = await m.step_rollback(db, engine, apply=True, **KW)
     assert res["restored_in_place_mongo"] == 1
     assert db[m.M_LIVE].docs["A"]["funding_rate"] == "OLD"
     assert "L" in db[m.M_LIVE].docs
-    assert any(s.lstrip().startswith("REPLACE INTO") for s in engine.sql)
+    sql = [s for s in engine.sql if s.lstrip().startswith("REPLACE INTO")]
+    assert len(sql) == 1
+    assert "funding_rates_pre_1056" in sql[0]
+    assert "l.`funding_rate` <=> c.`funding_rate`" in sql[0]
+
+
+@pytest.mark.asyncio
+async def test_rollback_leaves_a_live_update_after_the_refetch_alone():
+    db, engine = _overwrite_db("LIVE-UPDATE"), _rb_engine()
+    res = await m.step_rollback(db, engine, apply=True, **KW)
+    assert res["restored_in_place_mongo"] == 0
+    assert res["skipped_in_place_mongo"] == 1
+    assert db[m.M_LIVE].docs["A"]["funding_rate"] == "LIVE-UPDATE"
+
+
+@pytest.mark.asyncio
+async def test_manifest_records_rows_changed_in_place():
+    db = _overwrite_db("REFETCH")
+    db[m.M_CHANGED] = FakeColl()
+    db[m.M_MANIFEST] = FakeColl()
+    db[m.M_META] = FakeColl([{"_id": "snapshot", "snapshot_at": SNAP}])
+    res = await m.step_manifest(db, _rb_engine(), True, now=SNAP_NOW)
+    assert res["changed_in_place_mongo"] == 1
+    assert db[m.M_CHANGED].docs["A"]["funding_rate"] == "REFETCH"
