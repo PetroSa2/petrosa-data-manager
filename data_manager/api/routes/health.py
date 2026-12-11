@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # within _READINESS_CACHE_SECONDS reuse it, so they never pile up pings.
 _READINESS_CACHE_SECONDS = 5.0
 _readiness_cache: tuple[float, bool, dict] | None = None
+_warmup_fail_open_logged = False
 _readiness_lock = asyncio.Lock()
 
 router = APIRouter()
@@ -175,11 +176,14 @@ async def readiness() -> ReadinessStatus | JSONResponse:
                             ready = False
                         elif warmup == "timed_out":
                             components["mongo_pools"] = "cold"
-                            MONGO_POOL_WARMUP_FAIL_OPEN.add(1)
-                            logger.warning(
-                                "Mongo pool warm-up unfinished after %.0fs; readiness fails open",
-                                constants.MONGODB_POOL_WARMUP_FAIL_OPEN_SECONDS,
-                            )
+                            global _warmup_fail_open_logged
+                            if not _warmup_fail_open_logged:
+                                _warmup_fail_open_logged = True
+                                MONGO_POOL_WARMUP_FAIL_OPEN.add(1)
+                                logger.warning(
+                                    "Mongo pool warm-up unfinished after %.0fs; readiness fails open",
+                                    constants.MONGODB_POOL_WARMUP_FAIL_OPEN_SECONDS,
+                                )
                     except Exception:
                         logger.warning("MongoDB readiness ping failed", exc_info=True)
                 loop = event_loop_snapshot()

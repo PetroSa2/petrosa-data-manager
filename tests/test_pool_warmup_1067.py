@@ -18,6 +18,7 @@ from data_manager.db.mongodb_adapter import MongoDBAdapter
 @pytest.fixture(autouse=True)
 def reset_cache():
     health._readiness_cache = None
+    health._warmup_fail_open_logged = False
     yield
     health._readiness_cache = None
     api_module.db_manager = None
@@ -118,3 +119,50 @@ def test_readiness_fails_open_after_timeout():
 
 def test_readiness_ok_when_warm():
     assert _client("warm").get("/health/readiness").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_initialize_failure_cancels_warmup_task():
+    manager = DatabaseManager(warm_pools=True)
+    seen: list[asyncio.Task] = []
+    adapter = Mock()
+    adapter.warm_pools = AsyncMock(side_effect=lambda *a, **k: asyncio.sleep(3600))
+    adapter.ensure_indexes = Mock(side_effect=RuntimeError("boom"))
+    manager._connect_mysql_adapter = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    with patch("data_manager.db.database_manager.get_adapter", return_value=adapter):
+        real = asyncio.create_task
+
+        def spy(coro, **kw):
+            t = real(coro, **kw)
+            seen.append(t)
+            return t
+
+        with patch("data_manager.db.database_manager.asyncio.create_task", spy):
+            with pytest.raises(RuntimeError):
+                await manager.initialize()
+    assert seen and all(t.done() for t in seen)
+    assert manager._warmup_task is None
+
+
+@pytest.mark.asyncio
+async def test_reconnect_resets_warm_flag_and_restarts_warmup(monkeypatch):
+    monkeypatch.setattr("data_manager.db.database_manager.asyncio.sleep", AsyncMock())
+    manager = DatabaseManager(warm_pools=True)
+    manager.pools_warm = True
+    adapter = Mock()
+    adapter.warm_pools = AsyncMock(return_value=None)
+    with patch("data_manager.db.database_manager.get_adapter", return_value=adapter):
+        await manager._reconnect_mongodb()
+        assert manager._warmup_task is not None
+        await manager._warmup_task
+    adapter.warm_pools.assert_awaited()
+    assert manager.pools_warm is True
+
+
+def test_fail_open_warning_logged_once(caplog):
+    client = _client("timed_out")
+    with caplog.at_level("WARNING"):
+        client.get("/health/readiness")
+        health._readiness_cache = None
+        client.get("/health/readiness")
+    assert sum("readiness fails open" in r.message for r in caplog.records) == 1

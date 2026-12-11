@@ -110,6 +110,20 @@ class DatabaseManager:
             return "timed_out"
         return "warming"
 
+    def _start_warmup(self) -> None:
+        """Start (or restart) the background pool warm-up for a fresh adapter."""
+        if not self._warm_pools:
+            return
+        self.pools_warm = False
+        self._warmup_started_at = time.monotonic()
+        self._warmup_task = asyncio.create_task(self._warm_pools_loop())
+
+    async def _stop_warmup(self) -> None:
+        task, self._warmup_task = self._warmup_task, None
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def initialize(self) -> None:
         """Initialize both database adapters with health monitoring."""
         try:
@@ -125,9 +139,7 @@ class DatabaseManager:
                 warm_pools=self._warm_pools,
             )
             self.mongodb_adapter.connect()
-            if self._warm_pools:
-                self._warmup_started_at = time.monotonic()
-                self._warmup_task = asyncio.create_task(self._warm_pools_loop())
+            self._start_warmup()
             self._stats["mongodb"]["connection_count"] += 1
             self._stats["mongodb"]["last_connected"] = datetime.now(UTC)
             logger.info("MongoDB connection established")
@@ -168,6 +180,7 @@ class DatabaseManager:
 
         except Exception as e:
             logger.error(f"Failed to initialize databases: {e}")
+            await self._stop_warmup()
             await self.shutdown()
             raise
 
@@ -379,6 +392,8 @@ class DatabaseManager:
                 warm_pools=self._warm_pools,
             )
             self.mongodb_adapter.connect()
+            await self._stop_warmup()
+            self._start_warmup()
 
             self._stats["mongodb"]["connection_count"] += 1
             self._stats["mongodb"]["last_connected"] = datetime.now(UTC)
