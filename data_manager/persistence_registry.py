@@ -72,6 +72,8 @@ NO_TTL_COLLECTIONS = frozenset(
         "funding_rates_bak_1056",
         "funding_rates_full_bak_1056",
         "funding_rates_quarantine_1056",
+        "funding_rates_pre_1056",
+        "funding_rates_manifest_1056",
     }
 )
 

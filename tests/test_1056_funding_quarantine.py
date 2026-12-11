@@ -203,8 +203,11 @@ def _rollback_db():
             {"_id": "B", "symbol": sym, "timestamp": T_IN},
             {"_id": "C", "symbol": sym, "timestamp": T_IN},
             {"_id": "D", "symbol": sym, "timestamp": T_OLD},
+            # written by the live funding job inside the window, not by the backfill
+            {"_id": "L", "symbol": sym, "timestamp": T_IN},
         ]
     )
+    db[m.M_MANIFEST] = FakeColl([{"_id": "B"}, {"_id": "C"}])
     db[m.M_FULL_BAK] = FakeColl([{"_id": "A"}, {"_id": "D"}, {"_id": "q1"}])
     db[m.M_QUAR] = FakeColl(
         [{"_id": "q1", "symbol": m.BAD}, {"_id": "q2", "symbol": m.BAD}]
@@ -223,7 +226,7 @@ def _rb_engine(candidates=2):
     )
 
 
-KW = {"confirmed": True, "until": UNTIL, "started": STARTED, "max_delete": 100}
+KW = {"confirmed": True, "max_delete": 100}
 
 
 @pytest.mark.asyncio
@@ -231,7 +234,13 @@ async def test_rollback_restores_exactly_and_deletes_only_absent_rows():
     db, engine = _rollback_db(), _rb_engine()
     res = await m.step_rollback(db, engine, apply=True, **KW)
     assert res["removed_mongo"] == 2
-    assert set(db[m.M_LIVE].docs) == {"A", "D", "q1", "q2"}
+    assert set(db[m.M_LIVE].docs) == {
+        "A",
+        "D",
+        "L",
+        "q1",
+        "q2",
+    }  # live-job row L survives
     inserts = [
         s for s in engine.sql if "INSERT IGNORE INTO petrosa_crypto.funding_rates " in s
     ]
@@ -239,7 +248,7 @@ async def test_rollback_restores_exactly_and_deletes_only_absent_rows():
     delete_sql = [s for s in engine.sql if s.lstrip().upper().startswith("DELETE")]
     assert len(delete_sql) == 1
     assert "b.id IS NULL" in delete_sql[0]
-    assert "extracted_at>=" in delete_sql[0]
+    assert "funding_rates_manifest_1056" in delete_sql[0]
 
 
 @pytest.mark.asyncio
@@ -250,7 +259,7 @@ async def test_rollback_dry_run_shows_counts_and_writes_nothing():
     assert res["mongo_to_delete"] == 2
     assert res["mysql_to_delete"] == 2
     assert engine.writes() == []
-    assert len(db[m.M_LIVE].docs) == 4
+    assert len(db[m.M_LIVE].docs) == 5
 
 
 @pytest.mark.asyncio
@@ -298,3 +307,38 @@ async def test_ttl_coverage_adds_no_ttl_index_to_side_collections():
             *coll.create_indexes.await_args_list,
         ]:
             assert "expireAfterSeconds" not in str(call)
+
+
+@pytest.mark.asyncio
+async def test_rollback_refuses_without_manifest():
+    db = _rollback_db()
+    db[m.M_MANIFEST] = FakeColl()
+    engine = _rb_engine()
+    res = await m.step_rollback(db, engine, apply=True, **KW)
+    assert "no backfill manifest" in res["stopped"]
+    assert engine.writes() == []
+    assert len(db[m.M_LIVE].docs) == 5
+
+
+@pytest.mark.asyncio
+async def test_manifest_records_only_rows_new_since_snapshot():
+    db = _rollback_db()
+    db[m.M_MANIFEST] = FakeColl()
+    db[m.M_PRE] = FakeColl([{"_id": "A"}, {"_id": "D"}, {"_id": "L"}])
+    res = await m.step_manifest(db, _rb_engine(), True)
+    assert res["manifest_mongo"] == 2
+    assert set(db[m.M_MANIFEST].docs) == {"B", "C"}
+
+
+@pytest.mark.asyncio
+async def test_manifest_needs_a_snapshot_and_dry_run_writes_nothing():
+    db = _rollback_db()
+    res = await m.step_manifest(db, _rb_engine(), True)
+    assert "stopped" in res
+    db[m.M_PRE] = FakeColl([{"_id": "A"}])
+    db[m.M_MANIFEST] = FakeColl()
+    engine = _rb_engine()
+    res = await m.step_manifest(db, engine, False)
+    assert res["dry_run"] is True
+    assert engine.writes() == []
+    assert db[m.M_MANIFEST].docs == {}

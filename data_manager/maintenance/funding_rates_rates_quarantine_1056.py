@@ -12,10 +12,15 @@ Steps (``python -m data_manager.maintenance.funding_rates_rates_quarantine_1056 
   quarantine  copy 'rates' rows to *_quarantine_1056, check every row landed,
               then delete only those copied ids from the live store
   verify      per symbol: records, per-day rate, max gap (hours), 'rates' left
+  snapshot    right before the refetch Job: record every real-symbol row
+  manifest    right after the Job: record the rows that were not in the snapshot
   rollback    merge quarantine and backup 'rates' rows back (insert missing
-              only) and remove backfill rows that are absent from the full
-              backup. Needs --until and --backfill-start; --apply also needs
+              only) and delete only the rows listed in the manifest. Refuses
+              without a manifest or full backup; --apply also needs
               --confirm-rollback; refuses above --max-delete rows.
+
+Shortcut: a live-job row that is new during the Job window lands in the manifest;
+keep the Job away from the :05 run and the 00/08/16 funding times.
 
 The side collections are listed in ``persistence_registry.NO_TTL_COLLECTIONS``
 so no TTL index lands on them. A later step drops all side tables by hand.
@@ -57,11 +62,15 @@ SCHEMA = "petrosa_crypto"
 LIVE = f"{SCHEMA}.funding_rates"
 BAK = f"{SCHEMA}.funding_rates_bak_1056"
 FULL_BAK = f"{SCHEMA}.funding_rates_full_bak_1056"
+PRE = f"{SCHEMA}.funding_rates_pre_1056"
+MANIFEST = f"{SCHEMA}.funding_rates_manifest_1056"
 QUAR = f"{SCHEMA}.funding_rates_quarantine_1056"
 M_LIVE = "funding_rates"
 M_BAD_BAK = "funding_rates_bak_1056"
 M_FULL_BAK = "funding_rates_full_bak_1056"
 M_QUAR = "funding_rates_quarantine_1056"
+M_PRE = "funding_rates_pre_1056"
+M_MANIFEST = "funding_rates_manifest_1056"
 TOLERANCE = 0.05
 EXPECT_MONGO = 900
 EXPECT_MYSQL = 524
@@ -292,12 +301,69 @@ def step_verify(engine: Any, since: datetime) -> dict[str, Any]:
     return out
 
 
-_ROLLBACK_MYSQL_WHERE = (
-    f"FROM {LIVE} l LEFT JOIN {FULL_BAK} b ON l.id=b.id "  # noqa: S608
-    f"WHERE b.id IS NULL AND l.symbol IN ({_SYM_LIST}) "
-    "AND l.timestamp>:lo AND l.timestamp<=:hi "
-    "AND l.extracted_at>=:started AND l.extracted_at<=:hi_x"
-)
+async def step_snapshot(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
+    """Run right before the refetch Job: record every real-symbol row that exists now."""
+    real = {"symbol": {"$in": list(SYMBOLS)}}
+    plan = {
+        "mongo_real_rows": await db[M_LIVE].count_documents(real),
+        "mysql_real_rows": _scalar(
+            engine,
+            f"SELECT COUNT(*) FROM {LIVE} WHERE symbol IN ({_SYM_LIST})",  # noqa: S608
+        ),
+    }
+    if not apply:
+        return {"dry_run": True, **plan}
+    await _mongo_copy(db[M_LIVE], db[M_PRE], real, overwrite=True)
+    _mysql_copy(engine, LIVE, PRE, f"symbol IN ({_SYM_LIST})")
+    return {
+        **plan,
+        "pre_mongo": await db[M_PRE].count_documents({}),
+        "pre_mysql": _scalar(engine, f"SELECT COUNT(*) FROM {PRE}"),  # noqa: S608
+    }
+
+
+async def step_manifest(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
+    """Run after the refetch Job: record the rows that were not there at snapshot time."""
+    if not _table_exists(engine, PRE) or await db[M_PRE].count_documents({}) == 0:
+        return {"stopped": "no pre-refetch snapshot; run snapshot before the Job"}
+    pre_ids = set(await _ids(db[M_PRE], {}))
+    new_ids = [
+        i
+        for i in await _ids(
+            db[M_LIVE],
+            {"symbol": {"$in": list(SYMBOLS)}, "timestamp": {"$gt": LAST_OLD_RECORD}},
+        )
+        if i not in pre_ids
+    ]
+    new_mysql = _scalar(
+        engine,
+        f"SELECT COUNT(*) FROM {LIVE} l LEFT JOIN {PRE} p ON l.id=p.id "  # noqa: S608
+        f"WHERE p.id IS NULL AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo",
+        lo=_naive(LAST_OLD_RECORD),
+    )
+    plan = {"manifest_mongo": len(new_ids), "manifest_mysql": new_mysql}
+    if not apply:
+        return {"dry_run": True, **plan}
+    for i in range(0, len(new_ids), CHUNK):
+        await _mongo_copy(
+            db[M_LIVE],
+            db[M_MANIFEST],
+            {"_id": {"$in": new_ids[i : i + CHUNK]}},
+            overwrite=True,
+        )
+    _sql(engine, f"CREATE TABLE IF NOT EXISTS {MANIFEST} LIKE {LIVE}")  # noqa: S608
+    _sql(
+        engine,
+        f"INSERT IGNORE INTO {MANIFEST} SELECT l.* FROM {LIVE} l "  # noqa: S608
+        f"LEFT JOIN {PRE} p ON l.id=p.id WHERE p.id IS NULL "
+        f"AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo",
+        lo=_naive(LAST_OLD_RECORD),
+    )
+    return {
+        **plan,
+        "recorded_mongo": await db[M_MANIFEST].count_documents({}),
+        "recorded_mysql": _scalar(engine, f"SELECT COUNT(*) FROM {MANIFEST}"),  # noqa: S608
+    }
 
 
 async def step_rollback(
@@ -306,36 +372,27 @@ async def step_rollback(
     *,
     apply: bool,
     confirmed: bool,
-    until: datetime,
-    started: datetime,
     max_delete: int,
 ) -> dict[str, Any]:
-    """Restore quarantined/backup rows; remove only backfill rows absent from the full backup."""
+    """Restore quarantined/backup rows; remove only rows listed in the backfill manifest."""
     if not (
         _table_exists(engine, FULL_BAK)
         and await db[M_FULL_BAK].count_documents({}) > 0
         and _scalar(engine, f"SELECT COUNT(*) FROM {FULL_BAK}") > 0  # noqa: S608
     ):
         return {"stopped": "full backup missing or empty; rollback refused"}
-    params = {
-        "lo": _naive(LAST_OLD_RECORD),
-        "hi": _naive(until),
-        "started": _naive(started),
-        "hi_x": _naive(until),
-    }
+    if (
+        not _table_exists(engine, MANIFEST)
+        or await db[M_MANIFEST].count_documents({}) == 0
+    ):
+        return {"stopped": "no backfill manifest; rollback refused"}
     full_ids = set(await _ids(db[M_FULL_BAK], {}))
-    mongo_cand = [
-        i
-        for i in await _ids(
-            db[M_LIVE],
-            {
-                "symbol": {"$in": list(SYMBOLS)},
-                "timestamp": {"$gt": LAST_OLD_RECORD, "$lte": until},
-            },
-        )
-        if i not in full_ids
-    ]
-    mysql_cand = _scalar(engine, f"SELECT COUNT(*) {_ROLLBACK_MYSQL_WHERE}", **params)  # noqa: S608
+    mongo_cand = [i for i in await _ids(db[M_MANIFEST], {}) if i not in full_ids]
+    mysql_cand = _scalar(
+        engine,
+        f"SELECT COUNT(*) FROM {LIVE} l JOIN {MANIFEST} m ON l.id=m.id "  # noqa: S608
+        f"LEFT JOIN {FULL_BAK} b ON l.id=b.id WHERE b.id IS NULL",
+    )
     plan = {
         "mongo_quarantine_to_restore": await db[M_QUAR].count_documents({}),
         "mysql_quarantine_to_restore": _scalar(engine, f"SELECT COUNT(*) FROM {QUAR}")  # noqa: S608
@@ -358,25 +415,28 @@ async def step_rollback(
     removed_mongo = await _delete_ids(db[M_LIVE], mongo_cand, {})
     removed_mysql = _sql(
         engine,
-        f"DELETE l {_ROLLBACK_MYSQL_WHERE}",  # noqa: S608
-        **params,
+        f"DELETE l FROM {LIVE} l JOIN {MANIFEST} m ON l.id=m.id "  # noqa: S608
+        f"LEFT JOIN {FULL_BAK} b ON l.id=b.id WHERE b.id IS NULL",
     ).rowcount
-    return {
-        **plan,
-        "removed_mongo": removed_mongo,
-        "removed_mysql": removed_mysql,
-    }
+    return {**plan, "removed_mongo": removed_mongo, "removed_mysql": removed_mysql}
 
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "step", choices=["backup", "counts", "quarantine", "verify", "rollback"]
+        "step",
+        choices=[
+            "backup",
+            "counts",
+            "quarantine",
+            "snapshot",
+            "manifest",
+            "verify",
+            "rollback",
+        ],
     )
     p.add_argument("--apply", action="store_true", help="write; default is dry-run")
     p.add_argument("--since", default=DEFAULT_SINCE)
-    p.add_argument("--until", help="rollback: end of the backfill window")
-    p.add_argument("--backfill-start", help="rollback: when the refetch Job started")
     p.add_argument("--confirm-rollback", action="store_true")
     p.add_argument("--max-delete", type=int, default=5000)
     return p
@@ -386,9 +446,6 @@ async def _main(args: argparse.Namespace) -> int:
     uri = os.getenv("MYSQL_URI")
     if not uri:
         logger.error("MYSQL_URI is not set")
-        return 2
-    if args.step == "rollback" and not (args.until and args.backfill_start):
-        logger.error("rollback needs --until and --backfill-start")
         return 2
     engine = build_engine(uri, role="adhoc")
     configure_utc_session(engine)
@@ -402,6 +459,10 @@ async def _main(args: argparse.Namespace) -> int:
             res = await step_backup(db, engine, args.apply)
         elif args.step == "quarantine":
             res = await step_quarantine(db, engine, args.apply)
+        elif args.step == "snapshot":
+            res = await step_snapshot(db, engine, args.apply)
+        elif args.step == "manifest":
+            res = await step_manifest(db, engine, args.apply)
         elif args.step == "verify":
             res = step_verify(engine, since)
         else:
@@ -410,8 +471,6 @@ async def _main(args: argparse.Namespace) -> int:
                 engine,
                 apply=args.apply,
                 confirmed=args.confirm_rollback,
-                until=_ts(args.until),
-                started=_ts(args.backfill_start),
                 max_delete=args.max_delete,
             )
     finally:
