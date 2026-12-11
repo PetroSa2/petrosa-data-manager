@@ -174,13 +174,26 @@ class PendingWriteRepository(BaseRepository):
     async def open_counts(self, limit: int) -> tuple[dict[str, int], bool]:
         """Open rows (pending or claimed) per position, and whether the list was cut at ``limit`` positions.
 
-        The truth the tradeengine checks before it lets a live write go ahead of queued ones (te#931).
-        Rows parked at the attempt cap are settled first, so they do not count as open.
+        Read-only. A claimed row whose lease ran out at the attempt cap counts as closed, the same answer
+        the claim path gives once it parks that row; the parking itself stays with the claim path (te#931).
         """
-        await self._park_exhausted()
+        now = datetime.now(UTC)
         cursor = self._collection().aggregate(
             [
-                {"$match": {"status": {"$in": list(OPEN_STATUSES)}}},
+                {
+                    "$match": {
+                        "$or": [
+                            {"status": "pending"},
+                            {
+                                "status": "claimed",
+                                "$or": [
+                                    {"attempts": {"$lt": MAX_ATTEMPTS}},
+                                    {"lease_expires_at": {"$gte": now}},
+                                ],
+                            },
+                        ]
+                    }
+                },
                 {"$group": {"_id": "$position_id", "open": {"$sum": 1}}},
                 {"$sort": {"_id": 1}},
                 {"$limit": limit + 1},

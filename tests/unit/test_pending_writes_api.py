@@ -369,3 +369,44 @@ async def test_open_counts_report_truncation(stack, monkeypatch):
     body = stack.client.get(f"{BASE}/open").json()
     assert body["truncated"] is True
     assert len(body["positions"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_open_counts_get_writes_nothing(stack):
+    for seq in (1, 2):
+        stack.client.post(BASE, json=_body("p1", seq))
+    head = _key(_body("p1", 1))
+    await stack.db["pending_writes"].update_one(
+        {"idempotency_key": head},
+        {
+            "$set": {
+                "status": "claimed",
+                "attempts": MAX_ATTEMPTS,
+                "lease_expires_at": datetime.now(UTC) - timedelta(seconds=1),
+            }
+        },
+    )
+    before = [doc async for doc in stack.db["pending_writes"].find({}).sort("seq", 1)]
+    body = stack.client.get(f"{BASE}/open").json()
+    after = [doc async for doc in stack.db["pending_writes"].find({}).sort("seq", 1)]
+    assert (
+        after == before
+    )  # no row changed: the exhausted head is still claimed, not parked
+    assert after[0]["status"] == "claimed"
+    assert body["positions"] == {"p1": 1}  # but it is not counted as open
+
+
+@pytest.mark.asyncio
+async def test_open_counts_keep_a_capped_row_whose_lease_is_still_live(stack):
+    stack.client.post(BASE, json=_body("p1", 1))
+    await stack.db["pending_writes"].update_one(
+        {"idempotency_key": _key(_body("p1", 1))},
+        {
+            "$set": {
+                "status": "claimed",
+                "attempts": MAX_ATTEMPTS,
+                "lease_expires_at": datetime.now(UTC) + timedelta(seconds=30),
+            }
+        },
+    )
+    assert stack.client.get(f"{BASE}/open").json()["positions"] == {"p1": 1}
