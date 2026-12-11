@@ -449,7 +449,7 @@ async def _main(args: argparse.Namespace) -> int:
         return 2
     engine = build_engine(uri, role="adhoc")
     configure_utc_session(engine)
-    client = AsyncIOMotorClient(constants.MONGODB_URL)
+    client: Any = AsyncIOMotorClient(constants.MONGODB_URL)
     db = client[constants.CANDLE_MONGO_DATABASE]
     since = _ts(args.since)
     try:

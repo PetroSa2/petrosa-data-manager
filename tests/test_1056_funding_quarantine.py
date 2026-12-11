@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -226,7 +227,7 @@ def _rb_engine(candidates=2):
     )
 
 
-KW = {"confirmed": True, "max_delete": 100}
+KW: dict[str, Any] = {"confirmed": True, "max_delete": 100}
 
 
 @pytest.mark.asyncio
@@ -282,7 +283,7 @@ async def test_ttl_coverage_adds_no_ttl_index_to_side_collections():
 
     from data_manager.db.mongodb_adapter import MongoDBAdapter
 
-    adapter = MongoDBAdapter("mongodb://localhost:27017/test_db")
+    adapter: Any = MongoDBAdapter("mongodb://localhost:27017/test_db")
     adapter._connected = True
     collections = {}
     for name in sorted(NO_TTL_COLLECTIONS):
