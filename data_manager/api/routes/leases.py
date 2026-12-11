@@ -58,6 +58,8 @@ _lease_get_lock = asyncio.Lock()
 class LeaseRequest(BaseModel):
     owner: str = Field(..., min_length=1)
     ttl_seconds: int = Field(..., ge=1, le=300)
+    # Optional on renew: when given, only that generation of the lease is renewed.
+    fencing_token: int | None = Field(default=None, ge=0)
 
 
 class ReleaseRequest(BaseModel):
@@ -292,12 +294,12 @@ def _query_diagnostics(
 
 
 async def _hedged(op: str, action, hedge):
-    """Run an idempotent lease read or renew; hedge it once if it stalls.
+    """Run a lease read; hedge it once if it stalls.
 
     ``action`` starts first. If it has not answered after the hedge delay,
     ``hedge`` starts a second attempt, and the first success wins. The loser
-    is cancelled. Only get and renew may be hedged: both can run twice with
-    the same outcome. Acquire bumps the fencing token and must not.
+    is cancelled. Only get may be hedged. Renew, acquire and release write,
+    and cancelling a loser cannot undo a write Mongo already committed.
     """
     first = asyncio.ensure_future(action())
     done, _ = await asyncio.wait({first}, timeout=_LEASE_HEDGE_AFTER_SECONDS)
@@ -438,9 +440,10 @@ async def renew(
     lease = await _run(
         http_request,
         "renew",
-        lambda: _repo().renew(name, request.owner, request.ttl_seconds),
+        lambda: _repo().renew(
+            name, request.owner, request.ttl_seconds, request.fencing_token
+        ),
         lambda result: "renew_failed" if result is None else None,
-        hedge=lambda: _repo().renew(name, request.owner, request.ttl_seconds),
     )
     _invalidate_get_cache(name)
     if lease is None:
