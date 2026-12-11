@@ -171,6 +171,37 @@ class PendingWriteRepository(BaseRepository):
             claimed.append(self._public(doc) or {})
         return claimed
 
+    async def open_counts(self, limit: int) -> tuple[dict[str, int], bool]:
+        """Open rows (pending or claimed) per position, and whether the list was cut at ``limit`` positions.
+
+        Read-only. A claimed row whose lease ran out at the attempt cap counts as closed, the same answer
+        the claim path gives once it parks that row; the parking itself stays with the claim path (te#931).
+        """
+        now = datetime.now(UTC)
+        cursor = self._collection().aggregate(
+            [
+                {
+                    "$match": {
+                        "$or": [
+                            {"status": "pending"},
+                            {
+                                "status": "claimed",
+                                "$or": [
+                                    {"attempts": {"$lt": MAX_ATTEMPTS}},
+                                    {"lease_expires_at": {"$gte": now}},
+                                ],
+                            },
+                        ]
+                    }
+                },
+                {"$group": {"_id": "$position_id", "open": {"$sum": 1}}},
+                {"$sort": {"_id": 1}},
+                {"$limit": limit + 1},
+            ]
+        )
+        rows = [row async for row in cursor]
+        return {str(r["_id"]): int(r["open"]) for r in rows[:limit]}, len(rows) > limit
+
     async def _park_exhausted(self) -> None:
         """Park rows whose last allowed claim expired without an ack (the worker crashed), so they reach TTL."""
         while True:
