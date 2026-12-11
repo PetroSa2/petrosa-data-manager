@@ -6,8 +6,11 @@ Based on petrosa-binance-data-extractor patterns.
 
 import hashlib
 import logging
+import re
 import threading
+import time
 import uuid
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -55,6 +58,40 @@ from data_manager.utils.circuit_breaker import DatabaseCircuitBreaker
 from data_manager.utils.retry import is_permanent_data_error, retry_transient
 
 logger = logging.getLogger(__name__)
+
+_WARNING_LOG_COLLECTIONS = frozenset({"cio_decisions", "intents"})
+_WARNING_LOG_INTERVAL_S = 60.0
+_WARNING_LOG_LOCK = threading.Lock()
+_WARNING_LAST_LOGGED: dict[tuple[str, int], float] = {}
+_WARNING_SUPPRESSED: dict[tuple[str, int], int] = {}
+# Only a plain identifier counts as a column name, so a value can never match.
+_WARNING_COLUMN_RE = re.compile(r"for column '(\w{1,64})' at row \d+$")
+
+
+def _log_insert_warning(collection: str, code: int, message: str) -> None:
+    """Log code and column only, once per 60 s per (collection, code).
+
+    The message text is never logged: it can hold a row value. Calls inside the
+    window only add to a suppressed count that the next logged line reports.
+    """
+    key = (collection, code)
+    now = time.monotonic()
+    with _WARNING_LOG_LOCK:
+        last = _WARNING_LAST_LOGGED.get(key)
+        if last is not None and now - last < _WARNING_LOG_INTERVAL_S:
+            _WARNING_SUPPRESSED[key] = _WARNING_SUPPRESSED.get(key, 0) + 1
+            return
+        _WARNING_LAST_LOGGED[key] = now
+        suppressed = _WARNING_SUPPRESSED.pop(key, 0)
+    match = _WARNING_COLUMN_RE.search(message)
+    logger.warning(
+        "MYSQL_WRITE_WARNING collection=%s code=%d column=%s suppressed=%d",
+        collection,
+        code,
+        match.group(1) if match else "-",
+        suppressed,
+    )
+
 
 _IGNORED_FIELD_WARNINGS: set[tuple[str, str]] = set()
 _IGNORED_FIELD_WARNINGS_LOCK = threading.Lock()
@@ -755,17 +792,33 @@ class MySQLAdapter(BaseAdapter):
         return parsed
 
     def _count_insert_warnings(self, conn: Any, collection: str) -> None:
-        """Count SHOW WARNINGS rows after INSERT IGNORE (coerced values); never raise."""
+        """Count SHOW WARNINGS rows after INSERT IGNORE (coerced values); never raise.
+
+        The reason=warning counter keeps its total. A second counter splits the
+        non-1062 warnings by MySQL code, and two collections also log them.
+        """
         try:
             rows = conn.execute(sa.text("SHOW WARNINGS")).fetchall()
             # Code 1062 is a plain duplicate, already counted by _record_ignored_insert.
-            count = sum(1 for r in rows if int(r[1]) != 1062)
-            if count:
-                from data_manager.api.middleware import metrics as _metrics
+            kept = [r for r in rows if int(r[1]) != 1062]
+            if not kept:
+                return
+            from data_manager.api.middleware import metrics as _metrics
 
-                _metrics.MYSQL_WRITE_IGNORED.labels(
-                    collection=collection, reason="warning"
-                ).inc(count)
+            _metrics.MYSQL_WRITE_IGNORED.labels(
+                collection=collection, reason="warning"
+            ).inc(len(kept))
+            by_code = Counter(int(r[1]) for r in kept)
+            for code, n in by_code.items():
+                _metrics.MYSQL_WRITE_WARNINGS.labels(
+                    collection=collection, code=str(code)
+                ).inc(n)
+            if collection in _WARNING_LOG_COLLECTIONS:
+                first_message: dict[int, str] = {}
+                for r in kept:
+                    first_message.setdefault(int(r[1]), str(r[2]))
+                for code, message in first_message.items():
+                    _log_insert_warning(collection, code, message)
         except Exception:  # pragma: no cover - metrics must never break writes
             logger.debug("SHOW WARNINGS count failed", exc_info=True)
 
