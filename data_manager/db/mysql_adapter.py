@@ -65,7 +65,7 @@ _WARNING_LOG_LOCK = threading.Lock()
 _WARNING_LAST_LOGGED: dict[tuple[str, int], float] = {}
 _WARNING_SUPPRESSED: dict[tuple[str, int], int] = {}
 # Only a plain identifier counts as a column name, so a value can never match.
-_WARNING_COLUMN_RE = re.compile(r"for column '(\w{1,64})' at row \d+")
+_WARNING_COLUMN_RE = re.compile(r"for column '(\w{1,64})' at row \d+$")
 
 
 def _log_insert_warning(collection: str, code: int, message: str) -> None:

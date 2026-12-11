@@ -486,6 +486,24 @@ def test_warning_log_never_leaks_value_with_apostrophe_or_cut_message(caplog):
     assert text.count("column=-") == 2
 
 
+def test_warning_log_column_comes_from_message_end_not_row_value(caplog):
+    value = "x for column 'fake_col' at row 1 y"
+    with caplog.at_level("WARNING"):
+        _run_warnings(
+            "intents",
+            [
+                (
+                    "Warning",
+                    1292,
+                    f"Incorrect datetime value: '{value}' for column 'real_col' at row 1",
+                )
+            ],
+        )
+    assert _warning_lines(caplog) == [
+        "MYSQL_WRITE_WARNING collection=intents code=1292 column=real_col suppressed=0"
+    ]
+
+
 def test_warning_log_rate_limited_per_collection_and_code(caplog, monkeypatch):
     from data_manager.db import mysql_adapter
 
