@@ -109,12 +109,14 @@ class TradingStateRepository(BaseRepository):
             raise TradingStateConflictError("newer trading state write; retry")
         return changed
 
-    async def get_position_version(self, position_id: str) -> int:
-        """Durable write version of a position (0 when it has none yet)."""
-        doc = await self._collection("positions").find_one(
-            {"position_id": position_id}, {"_mysql_copy_version": 1}
-        )
-        return int((doc or {}).get("_mysql_copy_version") or 0)
+    async def get_position_with_version(
+        self, position_id: str
+    ) -> tuple[dict[str, Any], int] | None:
+        """The public document and its durable write version from ONE read, so the pair is consistent (te#931)."""
+        doc = await self._collection("positions").find_one({"position_id": position_id})
+        if not doc:
+            return None
+        return self._public(doc), int(doc.get("_mysql_copy_version") or 0)
 
     async def patch_open_position(
         self,
@@ -123,7 +125,22 @@ class TradingStateRepository(BaseRepository):
         *,
         expected_version: int | None = None,
     ) -> bool:
-        """Update a position only while it is open; False when closed or missing.
+        """Update a position only while it is open; False when closed or missing (see patch_open_position_cas)."""
+        matched, _ = await self.patch_open_position_cas(
+            position_id, data, expected_version=expected_version
+        )
+        return matched
+
+    async def patch_open_position_cas(
+        self,
+        position_id: str,
+        data: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> tuple[bool, int | None]:
+        """Update a position only while it is open; (False, None) when closed or missing.
+
+        On success the second item is the version THIS write set (None when the MySQL copy is off).
 
         The status filter is part of the update_one query, so the check and the
         write are one atomic step. The write must carry the next MySQL-copy
@@ -144,9 +161,8 @@ class TradingStateRepository(BaseRepository):
             query["_mysql_copy_version"] = (
                 expected_version if expected_version > 0 else {"$exists": False}
             )
-            query.pop(
-                "$or", None
-            )  # the exact-version guard replaces "older than the new version"
+            # The "older than the new version" guard in query["$or"] stays: a lagging sequence can never write a
+            # lower version than the one stored.
         positions = self._collection("positions")
         try:
             result = await positions.update_one(query, update)
@@ -154,13 +170,13 @@ class TradingStateRepository(BaseRepository):
             await self._undo_sequence("positions", position_id, update)
             raise TradingStateConflictError("newer trading state write; retry") from exc
         if result.matched_count:
-            return True
+            return True, update["$set"].get("_mysql_copy_version")
         await self._undo_sequence("positions", position_id, update)
         if await positions.find_one(
             {"position_id": position_id, "status": {"$in": OPEN_STATUSES}}
         ):
             raise TradingStateConflictError("newer trading state write; retry")
-        return False
+        return False, None
 
     async def _undo_sequence(
         self, table: str, key: str, update: dict[str, Any]
