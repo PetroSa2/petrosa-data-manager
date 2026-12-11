@@ -141,6 +141,18 @@ LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 5000
 QUANTITY_TOLERANCE = Decimal("0.000000001")
 
 
+def _naive_utc(value: datetime | str) -> datetime:
+    """Naive UTC for DATETIME binds, which MySQL strict mode requires.
+
+    An ISO string ('Z' or an offset) is parsed first, keeping the UTC instant.
+    """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
 class LedgerRepository(BaseRepository):
     """Persist ledger revisions without update or delete methods."""
 
@@ -183,7 +195,7 @@ class LedgerRepository(BaseRepository):
         return int(result)
 
     def insert_day(
-        self, payload: dict[str, Any], received_at: datetime
+        self, payload: dict[str, Any], received_at: datetime | str
     ) -> dict[str, Any]:
         day = payload["day"]
         payload_hash = self.economic_hash(payload)
@@ -218,7 +230,7 @@ class LedgerRepository(BaseRepository):
                 "last_income_time_ms": payload.get("last_income_time_ms"),
                 "payload_hash": payload_hash,
                 "source_run_id": payload["source_run_id"],
-                "received_at": received_at,
+                "received_at": _naive_utc(received_at),
             },
         )
         columns = (
@@ -276,7 +288,7 @@ class LedgerRepository(BaseRepository):
         }
 
     def put_positions(
-        self, payload: dict[str, Any], received_at: datetime
+        self, payload: dict[str, Any], received_at: datetime | str
     ) -> dict[str, Any]:
         content = {"rows": payload["rows"]}
         digest = hashlib.sha256(
@@ -305,7 +317,7 @@ class LedgerRepository(BaseRepository):
                 "position_count": len(payload["rows"]),
                 "source_run_id": payload["source_run_id"],
                 "payload_hash": digest,
-                "received_at": received_at,
+                "received_at": _naive_utc(received_at),
             },
         )
         for row in payload["rows"]:
