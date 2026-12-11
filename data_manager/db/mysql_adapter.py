@@ -6,8 +6,10 @@ Based on petrosa-binance-data-extractor patterns.
 
 import hashlib
 import logging
+import re
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -55,6 +57,20 @@ from data_manager.utils.circuit_breaker import DatabaseCircuitBreaker
 from data_manager.utils.retry import is_permanent_data_error, retry_transient
 
 logger = logging.getLogger(__name__)
+
+_WARNING_LOG_COLLECTIONS = frozenset({"cio_decisions", "intents"})
+_QUOTED_VALUE_RE = re.compile(r"'[^']*'")
+
+
+def _mask_warning_message(message: str) -> str:
+    """Replace quoted values in a MySQL warning message, keeping column names."""
+    out = []
+    for part in re.split(r"(column '[^']*')", message[:300]):
+        out.append(
+            part if part.startswith("column '") else _QUOTED_VALUE_RE.sub("'?'", part)
+        )
+    return "".join(out)
+
 
 _IGNORED_FIELD_WARNINGS: set[tuple[str, str]] = set()
 _IGNORED_FIELD_WARNINGS_LOCK = threading.Lock()
@@ -755,17 +771,40 @@ class MySQLAdapter(BaseAdapter):
         return parsed
 
     def _count_insert_warnings(self, conn: Any, collection: str) -> None:
-        """Count SHOW WARNINGS rows after INSERT IGNORE (coerced values); never raise."""
+        """Count SHOW WARNINGS rows after INSERT IGNORE (coerced values); never raise.
+
+        The reason=warning counter keeps its total. A second counter splits the
+        non-1062 warnings by MySQL code, and two collections also log them.
+        """
         try:
             rows = conn.execute(sa.text("SHOW WARNINGS")).fetchall()
             # Code 1062 is a plain duplicate, already counted by _record_ignored_insert.
-            count = sum(1 for r in rows if int(r[1]) != 1062)
-            if count:
-                from data_manager.api.middleware import metrics as _metrics
+            kept = [r for r in rows if int(r[1]) != 1062]
+            if not kept:
+                return
+            from data_manager.api.middleware import metrics as _metrics
 
-                _metrics.MYSQL_WRITE_IGNORED.labels(
-                    collection=collection, reason="warning"
-                ).inc(count)
+            _metrics.MYSQL_WRITE_IGNORED.labels(
+                collection=collection, reason="warning"
+            ).inc(len(kept))
+            by_code = Counter(int(r[1]) for r in kept)
+            for code, n in by_code.items():
+                _metrics.MYSQL_WRITE_WARNINGS.labels(
+                    collection=collection, code=str(code)
+                ).inc(n)
+            if collection in _WARNING_LOG_COLLECTIONS:
+                # MySQL quotes the rejected value in the message; keep only the
+                # column name so no row data reaches the log.
+                sample = [
+                    (str(r[0]), int(r[1]), _mask_warning_message(str(r[2])))
+                    for r in kept[:5]
+                ]
+                logger.warning(
+                    "MYSQL_WRITE_WARNING collection=%s count=%d rows=%s",
+                    collection,
+                    len(kept),
+                    sample,
+                )
         except Exception:  # pragma: no cover - metrics must never break writes
             logger.debug("SHOW WARNINGS count failed", exc_info=True)
 

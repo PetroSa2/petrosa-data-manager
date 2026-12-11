@@ -391,3 +391,70 @@ def test_verify_hash_chain_accepts_naive_datetime_and_legacy_z_rows():
     assert not repo.verify_hash_chain(
         [{**row, "applied_at": NAIVE + timedelta(seconds=1)}]
     )
+
+
+def _code_value(collection: str, code: str) -> float:
+    from data_manager.api.middleware import metrics
+
+    return float(
+        metrics.MYSQL_WRITE_WARNINGS.labels(
+            collection=collection, code=code
+        )._value.get()
+    )
+
+
+def _run_warnings(collection: str, rows):
+    conn = StrictConnection(rows=rows)
+    probe = MySQLAdapter("mysql+pymysql://unused/unused", role="serving")
+    adapter = _adapter(conn, _plain_table(probe.metadata))
+    adapter._count_insert_warnings(conn, collection)
+
+
+def test_warning_codes_counted_separately_and_1062_has_no_series():
+    from data_manager.api.middleware import metrics
+
+    before = _code_value("code_t", "1292")
+    total_before = _counter_value("code_t")
+    _run_warnings(
+        "code_t",
+        [
+            ("Warning", 1292, "Incorrect datetime value"),
+            ("Warning", 1292, "Incorrect datetime value"),
+            ("Note", 1062, "Duplicate entry"),
+        ],
+    )
+    assert _code_value("code_t", "1292") - before == 2
+    assert _counter_value("code_t") - total_before == 2
+    series = {
+        tuple(s.labels.items())
+        for m in metrics.MYSQL_WRITE_WARNINGS.collect()
+        for s in m.samples
+        if s.labels.get("collection") == "code_t"
+    }
+    assert not any(("code", "1062") in lab for lab in series)
+
+
+def test_warning_log_for_intents_has_code_column_and_no_value(caplog):
+    secret = "2026-12-11T09:00:00+00:00"
+    with caplog.at_level("WARNING"):
+        _run_warnings(
+            "intents",
+            [
+                (
+                    "Warning",
+                    1292,
+                    f"Incorrect datetime value: '{secret}' for column 'entry_time' at row 1",
+                )
+            ],
+        )
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "MYSQL_WRITE_WARNING collection=intents count=1" in text
+    assert "1292" in text
+    assert "entry_time" in text
+    assert secret not in text
+
+
+def test_warning_log_skipped_for_other_collections(caplog):
+    with caplog.at_level("WARNING"):
+        _run_warnings("other_t", [("Warning", 1265, "Data truncated")])
+    assert "MYSQL_WRITE_WARNING" not in caplog.text
