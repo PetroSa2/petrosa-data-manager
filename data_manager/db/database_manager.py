@@ -51,11 +51,11 @@ class DatabaseManager:
         self._initialized = False
 
         # Connection metrics
-        self._connection_start_time = None
+        self._connection_start_time: float | None = None
         self._mysql_reconnect_attempts = 0
         self._mongodb_reconnect_attempts = 0
-        self._last_health_check = None
-        self._health_check_task = None
+        self._last_health_check: datetime | None = None
+        self._health_check_task: asyncio.Task | None = None
         self._shutdown_event = asyncio.Event()
 
         # Connection statistics
@@ -83,7 +83,7 @@ class DatabaseManager:
         delay = 1.0
         while not self.pools_warm:
             try:
-                await self.mongodb_adapter.warm_pools(
+                await cast(MongoDBAdapter, self.mongodb_adapter).warm_pools(
                     constants.MONGODB_POOL_WARMUP_PINGS,
                     constants.MONGODB_POOL_WARMUP_ATTEMPT_TIMEOUT_SECONDS,
                 )

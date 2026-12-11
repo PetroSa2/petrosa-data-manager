@@ -1,6 +1,7 @@
 """dm#1067: warm Mongo pools on the API server only; readiness waits, then fails open."""
 
 import time
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -22,7 +23,7 @@ def reset_cache():
 
 
 def _connect(warm: bool) -> dict:
-    kwargs = {"warm_pools": True} if warm else {}
+    kwargs: dict[str, Any] = {"warm_pools": True} if warm else {}
     adapter = MongoDBAdapter("mongodb://localhost:27017/x", **kwargs)
     with patch(
         "data_manager.db.mongodb_adapter.motor_asyncio.AsyncIOMotorClient"
@@ -48,13 +49,14 @@ def test_no_min_pool_size_for_jobs():
 @pytest.mark.asyncio
 async def test_adapter_warm_pools_pings_both_pools():
     adapter = MongoDBAdapter("mongodb://localhost:27017/x")
-    adapter.db = Mock()
-    adapter.db.command = AsyncMock(return_value={"ok": 1})
-    adapter.lease_db = Mock()
-    adapter.lease_db.command = AsyncMock(return_value={"ok": 1})
+    primary, lease = Mock(), Mock()
+    primary.command = AsyncMock(return_value={"ok": 1})
+    lease.command = AsyncMock(return_value={"ok": 1})
+    cast(Any, adapter).db = primary
+    cast(Any, adapter).lease_db = lease
     await adapter.warm_pools(4, 5)
-    assert adapter.db.command.await_count == 4
-    assert adapter.lease_db.command.await_count == 4
+    assert primary.command.await_count == 4
+    assert lease.command.await_count == 4
 
 
 @pytest.mark.asyncio

@@ -126,7 +126,7 @@ class MongoDBAdapter(BaseAdapter):
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)
 
-    def _min_pool_kwargs(self, size: int) -> dict[str, int]:
+    def _min_pool_kwargs(self, size: int) -> dict[str, Any]:
         """minPoolSize only when the owner asked for warm pools (API server only)."""
         if self.connection_params.get("warm_pools"):
             return {"minPoolSize": size}
