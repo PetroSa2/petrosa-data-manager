@@ -68,6 +68,12 @@ MYSQL_WRITE_IGNORED = Counter(
     ["collection", "reason"],
 )
 
+MYSQL_WRITE_WARNINGS = Counter(
+    "data_manager_mysql_write_warnings_total",
+    "Non-duplicate MySQL warnings after INSERT IGNORE, by MySQL warning code",
+    ["collection", "code"],
+)
+
 MYSQL_READ_FAILURES = Counter(
     "data_manager_mysql_read_failures_total",
     "MySQL read failures that did not return rows",

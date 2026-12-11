@@ -38,6 +38,51 @@ def s(value: Decimal | None) -> str | None:
     return format(value.normalize() if value != 0 else Decimal(0), "f")
 
 
+# petrosa-data-manager#987: a round losing more than this multiple of its planned loss is flagged.
+LOSS_PLAN_MULTIPLE = Decimal(2)
+
+
+def plan_fields(
+    net: Decimal, entry_notional: Decimal, stop_fraction: Decimal | None
+) -> dict[str, Any]:
+    """The loss-vs-plan flag of one closed round (petrosa-data-manager#987).
+
+    Planned loss = entry notional x stop distance. ``loss_exceeds_plan`` is True when the net loss is above
+    LOSS_PLAN_MULTIPLE x the planned loss, False at or below it or on a profit, and None (with
+    ``planned_stop_unknown`` True) when no stop is stored, so an unknown stop is never flagged.
+    """
+    planned = entry_notional * stop_fraction if stop_fraction is not None else None
+    if planned is None or planned <= 0:
+        return {
+            "loss_exceeds_plan": None,
+            "planned_stop_unknown": True,
+            "planned_loss": None,
+            "loss_plan_ratio": None,
+        }
+    return {
+        "loss_exceeds_plan": -net > LOSS_PLAN_MULTIPLE * planned,
+        "planned_stop_unknown": False,
+        "planned_loss": s(planned),
+        "loss_plan_ratio": s(max(ZERO, -net) / planned),
+    }
+
+
+def resolve_stop(
+    position_ids: tuple[str, ...],
+    decision_ids: tuple[str, ...],
+    stops: Mapping[str, Decimal],
+    decisions: Mapping[str, Mapping[str, Any]],
+) -> Decimal | None:
+    """The stop a round carried: its position's, else its first decision's."""
+    stop = next((stops[p] for p in position_ids if p in stops), None)
+    if stop is None:
+        for decision_id in decision_ids:
+            decision = decisions.get(decision_id)
+            if decision:
+                return decision.get("stop_fraction")
+    return stop
+
+
 @dataclass
 class ScoredRound:
     strategy_id: str
@@ -60,6 +105,7 @@ class ScoredRound:
     log: tuple[FillEntry, ...] = ()
     net: Decimal = field(init=False)
     net_r: Decimal | None = field(init=False)
+    planned_loss: Decimal | None = field(init=False)
 
     def __post_init__(self) -> None:
         self.net = self.gross - self.fees - self.funding
@@ -69,6 +115,22 @@ class ScoredRound:
             else None
         )
         self.net_r = self.net / risk if risk and risk > 0 else None
+        self.planned_loss = risk if risk and risk > 0 else None
+
+    @property
+    def loss_exceeds_plan(self) -> bool | None:
+        """True when the net loss is above LOSS_PLAN_MULTIPLE x the planned loss (entry notional x stop
+        distance); False at or below it or on a profit; None (``planned_stop_unknown``) with no stored stop."""
+        if self.planned_loss is None:
+            return None
+        return -self.net > LOSS_PLAN_MULTIPLE * self.planned_loss
+
+    @property
+    def loss_plan_ratio(self) -> Decimal | None:
+        """Net loss over planned loss (0 on a profit); None when the stop is unknown."""
+        if self.planned_loss is None:
+            return None
+        return max(ZERO, -self.net) / self.planned_loss
 
 
 def stop_fraction_of(entry_price: Any, stop_price: Any) -> Decimal | None:
@@ -259,6 +321,10 @@ def metrics(rounds: list[ScoredRound], minimum: int | None) -> dict[str, Any]:
             "rounds_without_risk": n - len(r_values),
         },
         "fee_unknown_fills": sum(r.fee_unknown_fills for r in rounds),
+        "loss_exceeds_plan_rounds": sum(1 for r in rounds if r.loss_exceeds_plan),
+        "planned_stop_unknown_rounds": sum(
+            1 for r in rounds if r.loss_exceeds_plan is None
+        ),
     }
 
 
@@ -304,6 +370,21 @@ def strategy_net_r(rounds: list[ScoredRound]) -> dict[str, Any]:
             "closed_rounds": len(rs),
             "rounds_without_risk": sum(1 for r in rs if r.net_r is None),
             "fee_unknown_fills": sum(r.fee_unknown_fills for r in rs),
+            "loss_exceeds_plan_rounds": sum(1 for r in rs if r.loss_exceeds_plan),
+            "planned_stop_unknown_rounds": sum(
+                1 for r in rs if r.loss_exceeds_plan is None
+            ),
+            "oversized_loss_rounds": [
+                {
+                    "symbol": r.symbol,
+                    "closed_at": r.closed_at.isoformat(),
+                    "loss_exceeds_plan": True,
+                    "planned_loss": s(r.planned_loss),
+                    "loss_plan_ratio": s(r.loss_plan_ratio),
+                }
+                for r in rs
+                if r.loss_exceeds_plan
+            ],
         }
     return {"strategies": out}
 
