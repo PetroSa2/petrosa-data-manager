@@ -466,13 +466,28 @@ async def replace_position(position_id: str, body: TradingDocument):
 
 @router.patch("/positions/{position_id}")
 @_database_errors_as_503
-async def patch_position(position_id: str, body: TradingDocument):
+async def patch_position(
+    position_id: str, body: TradingDocument, expected_version: int | None = None
+):
+    """Patch an open position. With expected_version (te#931 replay) the write is a compare-and-set:
+    a stale version is a 409 and nothing is written. Without it the behaviour is unchanged."""
+    if expected_version is not None and expected_version < 0:
+        raise HTTPException(status_code=422, detail="expected_version must be >= 0")
     repo = _repo()
     data = body.model_dump(exclude_none=True)
-    if not await repo.patch_open_position(position_id, data):
+    if expected_version is None:
+        if not await repo.patch_open_position(position_id, data):
+            raise HTTPException(status_code=404, detail="open position not found")
+        _schedule_mysql_copy()
+        return {"position_id": position_id, **data}
+    matched, version = await repo.patch_open_position_cas(
+        position_id, data, expected_version=expected_version
+    )
+    if not matched:
         raise HTTPException(status_code=404, detail="open position not found")
     _schedule_mysql_copy()
-    return {"position_id": position_id, **data}
+    # The version this write set, not a re-read that could return a later writer's version.
+    return {"position_id": position_id, "version": version, **data}
 
 
 @router.post("/positions/{position_id}/close")
@@ -508,8 +523,15 @@ async def close_by_side(body: TradingDocument):
 
 @router.get("/positions/{position_id}")
 @_database_errors_as_503
-async def get_position(position_id: str):
-    doc = await _repo().get_position(position_id)
+async def get_position(position_id: str, include_version: bool = False):
+    repo = _repo()
+    if include_version:
+        # One read, so the document and the version a PATCH ?expected_version= compares against agree (te#931).
+        found = await repo.get_position_with_version(position_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="position not found")
+        return {**found[0], "version": found[1]}
+    doc = await repo.get_position(position_id)
     if not doc:
         raise HTTPException(status_code=404, detail="position not found")
     return doc

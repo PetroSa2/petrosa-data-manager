@@ -121,7 +121,7 @@ async def test_renew_non_owner_returns_none_and_release_filters_owner():
         update_one=AsyncMock(return_value=SimpleNamespace(modified_count=1)),
     )
     repo = _repo(collection)
-    assert await repo.renew("x", "pod-b", 10) is None
+    assert await repo.renew("x", "pod-b", 10, 1) is None
     assert await repo.release("x", "pod-b") is True
     assert collection.update_one.call_args.args[0] == {"name": "x", "owner": "pod-b"}
     assert collection.update_one.call_args.args[1]["$set"]["owner"] is None
@@ -147,7 +147,6 @@ async def test_renew_with_old_fencing_token_is_refused():
 
 
 @pytest.mark.asyncio
-async def test_renew_without_token_does_not_filter_on_it():
-    collection = SimpleNamespace(find_one_and_update=AsyncMock(return_value=None))
-    await _repo(collection).renew("x", "pod-a", 10)
-    assert "fencing_token" not in collection.find_one_and_update.call_args.args[0]
+async def test_renew_requires_fencing_token():
+    with pytest.raises(TypeError):
+        await _repo(SimpleNamespace()).renew("x", "pod-a", 10)

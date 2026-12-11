@@ -114,19 +114,45 @@ class PendingWriteRepository(BaseRepository):
             return self._public(existing) or {}, False
 
     async def claim(self, owner: str, limit: int) -> list[dict[str, Any]]:
-        """Lease up to ``limit`` rows for 60 s, oldest first. Each claim bumps the row's fencing token."""
+        """Lease up to ``limit`` rows for 60 s, oldest first. Each claim bumps the row's fencing token.
+
+        Per position, only the head row (lowest seq among its open rows) can be claimed, and only one row per
+        position at a time, so a later write never overtakes an earlier one that is retrying, leased or waiting.
+        """
         await self._park_exhausted()
         claimed: list[dict[str, Any]] = []
-        for _ in range(limit):
+        blocked: list[str] = []
+        for _ in range(
+            limit * 20
+        ):  # bound: every pass either claims a row or blocks a position
+            if len(claimed) >= limit:
+                break
             now = datetime.now(UTC)
-            doc = await self._collection().find_one_and_update(
+            eligible = {
+                "$or": [
+                    {"status": "pending"},
+                    {"status": "claimed", "lease_expires_at": {"$lt": now}},
+                ],
+                "attempts": {"$lt": MAX_ATTEMPTS},
+                "position_id": {"$nin": blocked},
+            }
+            candidate = await self._collection().find_one(
+                eligible, sort=[("created_at", ASCENDING)]
+            )
+            if candidate is None:
+                break
+            earlier = await self._collection().count_documents(
                 {
-                    "$or": [
-                        {"status": "pending"},
-                        {"status": "claimed", "lease_expires_at": {"$lt": now}},
-                    ],
-                    "attempts": {"$lt": MAX_ATTEMPTS},
-                },
+                    "position_id": candidate["position_id"],
+                    "status": {"$in": list(OPEN_STATUSES)},
+                    "seq": {"$lt": candidate["seq"]},
+                }
+            )
+            if earlier:
+                blocked.append(candidate["position_id"])
+                continue
+            doc = await self._collection().find_one_and_update(
+                {**eligible, "idempotency_key": candidate["idempotency_key"]},
                 {
                     "$set": {
                         "status": "claimed",
@@ -136,13 +162,45 @@ class PendingWriteRepository(BaseRepository):
                     },
                     "$inc": {"fencing_token": 1, "attempts": 1},
                 },
-                sort=[("created_at", ASCENDING)],
                 return_document=ReturnDocument.AFTER,
             )
             if doc is None:
-                break
+                continue  # another claimer took it first
+            # One row per position per claim: its later rows wait for this one to be acked or failed.
+            blocked.append(doc["position_id"])
             claimed.append(self._public(doc) or {})
         return claimed
+
+    async def open_counts(self, limit: int) -> tuple[dict[str, int], bool]:
+        """Open rows (pending or claimed) per position, and whether the list was cut at ``limit`` positions.
+
+        Read-only. A claimed row whose lease ran out at the attempt cap counts as closed, the same answer
+        the claim path gives once it parks that row; the parking itself stays with the claim path (te#931).
+        """
+        now = datetime.now(UTC)
+        cursor = self._collection().aggregate(
+            [
+                {
+                    "$match": {
+                        "$or": [
+                            {"status": "pending"},
+                            {
+                                "status": "claimed",
+                                "$or": [
+                                    {"attempts": {"$lt": MAX_ATTEMPTS}},
+                                    {"lease_expires_at": {"$gte": now}},
+                                ],
+                            },
+                        ]
+                    }
+                },
+                {"$group": {"_id": "$position_id", "open": {"$sum": 1}}},
+                {"$sort": {"_id": 1}},
+                {"$limit": limit + 1},
+            ]
+        )
+        rows = [row async for row in cursor]
+        return {str(r["_id"]): int(r["open"]) for r in rows[:limit]}, len(rows) > limit
 
     async def _park_exhausted(self) -> None:
         """Park rows whose last allowed claim expired without an ack (the worker crashed), so they reach TTL."""
