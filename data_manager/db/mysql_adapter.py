@@ -754,6 +754,21 @@ class MySQLAdapter(BaseAdapter):
             parsed = parsed.astimezone(UTC).replace(tzinfo=None)
         return parsed
 
+    def _count_insert_warnings(self, conn: Any, collection: str) -> None:
+        """Count SHOW WARNINGS rows after INSERT IGNORE (coerced values); never raise."""
+        try:
+            rows = conn.execute(sa.text("SHOW WARNINGS")).fetchall()
+            # Code 1062 is a plain duplicate, already counted by _record_ignored_insert.
+            count = sum(1 for r in rows if int(r[1]) != 1062)
+            if count:
+                from data_manager.api.middleware import metrics as _metrics
+
+                _metrics.MYSQL_WRITE_IGNORED.labels(
+                    collection=collection, reason="warning"
+                ).inc(count)
+        except Exception:  # pragma: no cover - metrics must never break writes
+            logger.debug("SHOW WARNINGS count failed", exc_info=True)
+
     def _record_ignored_insert(self, collection: str, count: int) -> None:
         """Record rows skipped by INSERT IGNORE without affecting the write."""
         if count <= 0:
@@ -929,6 +944,11 @@ class MySQLAdapter(BaseAdapter):
                     else:
                         stmt = table.insert().prefix_with("IGNORE")
                     result = conn.execute(stmt, records)
+                    if (
+                        not (uses_on_dup_key or insert_only)
+                        and conn.dialect.name == "mysql"
+                    ):
+                        self._count_insert_warnings(conn, collection)
                     trans.commit()
                     return int(result.rowcount or 0)
                 except Exception:
@@ -1173,8 +1193,9 @@ class MySQLAdapter(BaseAdapter):
                     elif "id" in table.c and "id" not in inserted:
                         inserted["id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, copy_key))
                     if collection == "daily_pnl":
-                        inserted.setdefault("created_at", datetime.now(UTC))
-                        inserted.setdefault("updated_at", datetime.now(UTC))
+                        now = datetime.now(UTC).replace(tzinfo=None)
+                        inserted.setdefault("created_at", now)
+                        inserted.setdefault("updated_at", now)
                     conn.execute(table.insert().values(**inserted))
                 conn.execute(
                     versions.update()

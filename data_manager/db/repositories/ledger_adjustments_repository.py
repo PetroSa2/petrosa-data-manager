@@ -126,7 +126,10 @@ class LedgerAdjustmentsRepository(BaseRepository):
         for row in rows:
             payload = {
                 "adjustment_id": row["adjustment_id"],
-                "applied_at": row["applied_at"],
+                # The column stores naive UTC; the hash covers the canonical 'Z' string.
+                "applied_at": LedgerAdjustmentsRepository._as_utc_string(
+                    row["applied_at"]
+                ),
                 "applied_by": row["applied_by"],
                 "approved_by": row["approved_by"],
                 "target_table": row["target_table"],
@@ -174,6 +177,18 @@ class LedgerAdjustmentsRepository(BaseRepository):
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _as_naive_utc(value: Any) -> datetime:
+        """Naive UTC datetime for a DATETIME(6) bind (strict-mode safe)."""
+        parsed = datetime.fromisoformat(
+            value.isoformat()
+            if isinstance(value, datetime)
+            else str(value).replace("Z", "+00:00")
+        )
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+        return parsed
 
     def _validate_apply_reference(
         self,
@@ -296,6 +311,8 @@ class LedgerAdjustmentsRepository(BaseRepository):
             ),
             {
                 **row_payload,
+                # The hashed string stays as is; only the bound value is naive UTC.
+                "applied_at": self._as_naive_utc(applied_at),
                 "before": before_json,
                 "after": after_json,
                 "row_hash": row_hash,
