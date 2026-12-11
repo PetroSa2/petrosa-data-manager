@@ -146,6 +146,14 @@ def test_adjustment_aware_and_z_store_equal_value_and_hash():
     assert ha == hz  # row_hash still hashes the 'Z' string, so the chain is unchanged
 
 
+def test_adjustment_z_and_offset_strings_store_equal_value_and_hash():
+    (z, hz, _), _ = _store(Z_STRING)
+    (o, ho, _), _ = _store("2026-11-13T09:30:45.123456-03:00")
+    (a, ha, _), _ = _store(AWARE_OFFSET)
+    assert str(z) == str(o) == str(a)
+    assert hz == ho == ha
+
+
 def test_adjustment_hash_matches_canonical_z_string():
     engine = _engine()
     _create_schema(engine)
@@ -197,7 +205,10 @@ def _day():
     }
 
 
-@pytest.mark.parametrize("received_at", [AWARE_UTC, AWARE_OFFSET, NAIVE])
+@pytest.mark.parametrize(
+    "received_at",
+    [AWARE_UTC, AWARE_OFFSET, Z_STRING, "2026-11-13T09:30:45.123456-03:00", NAIVE],
+)
 def test_insert_day_binds_naive_received_at(received_at):
     repo = RecordingLedger()
     repo.insert_day(_day(), received_at)
@@ -206,12 +217,42 @@ def test_insert_day_binds_naive_received_at(received_at):
     assert repo.conn.bound  # 0 strict violations: reject_1292 would have raised
 
 
-def test_put_positions_binds_naive_received_at():
+@pytest.mark.parametrize(
+    "received_at",
+    [AWARE_UTC, AWARE_OFFSET, Z_STRING, "2026-11-13T09:30:45.123456-03:00", NAIVE],
+)
+def test_put_positions_binds_naive_received_at(received_at):
     repo = RecordingLedger()
     payload = {"rows": [], "as_of_ms": 5, "source_run_id": "r1"}
-    repo.put_positions(payload, AWARE_OFFSET)
+    repo.put_positions(payload, received_at)
     bound = [p["received_at"] for p in repo.conn.bound if "received_at" in p]
     assert bound == [NAIVE]
+
+
+def _ledger_binds(received_at):
+    repo = RecordingLedger()
+    repo.insert_day(_day(), received_at)
+    repo.put_positions({"rows": [], "as_of_ms": 5, "source_run_id": "r1"}, received_at)
+    return [
+        (p.get("received_at"), p.get("payload_hash"))
+        for p in repo.conn.bound
+        if "received_at" in p
+    ]
+
+
+def test_ledger_z_string_and_aware_store_equal_values_and_hashes():
+    z = _ledger_binds(Z_STRING)
+    aware = _ledger_binds(AWARE_UTC)
+    assert z == aware
+    assert [value for value, _ in z] == [NAIVE, NAIVE]
+    assert all(digest for _, digest in z)
+
+
+def test_ledger_bad_received_at_raises():
+    repo = RecordingLedger()
+    with pytest.raises(ValueError):
+        repo.insert_day(_day(), "not-a-date")
+    assert not [p for p in repo.conn.bound if "received_at" in p]
 
 
 def test_ledger_hash_is_independent_of_received_at():

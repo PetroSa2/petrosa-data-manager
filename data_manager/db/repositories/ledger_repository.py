@@ -141,8 +141,13 @@ LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 5000
 QUANTITY_TOLERANCE = Decimal("0.000000001")
 
 
-def _naive_utc(value: datetime) -> datetime:
-    """Naive UTC for DATETIME binds, which MySQL strict mode requires."""
+def _naive_utc(value: datetime | str) -> datetime:
+    """Naive UTC for DATETIME binds, which MySQL strict mode requires.
+
+    An ISO string ('Z' or an offset) is parsed first, keeping the UTC instant.
+    """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if value.tzinfo is None:
         return value
     return value.astimezone(UTC).replace(tzinfo=None)
@@ -190,7 +195,7 @@ class LedgerRepository(BaseRepository):
         return int(result)
 
     def insert_day(
-        self, payload: dict[str, Any], received_at: datetime
+        self, payload: dict[str, Any], received_at: datetime | str
     ) -> dict[str, Any]:
         day = payload["day"]
         payload_hash = self.economic_hash(payload)
@@ -283,7 +288,7 @@ class LedgerRepository(BaseRepository):
         }
 
     def put_positions(
-        self, payload: dict[str, Any], received_at: datetime
+        self, payload: dict[str, Any], received_at: datetime | str
     ) -> dict[str, Any]:
         content = {"rows": payload["rows"]}
         digest = hashlib.sha256(
