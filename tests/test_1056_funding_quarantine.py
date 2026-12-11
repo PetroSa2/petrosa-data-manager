@@ -1,5 +1,6 @@
 """dm#1056: quarantine script, registry TTL guard, dry-run, count stop and rollback."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -84,10 +85,14 @@ class _Conn:
         for needle, scalar, rowcount in self.engine.rules:
             if needle in text:
                 return SimpleNamespace(
-                    scalar=lambda s=scalar: s, rowcount=rowcount, fetchall=lambda: []
+                    scalar=lambda s=scalar: s,
+                    rowcount=rowcount,
+                    fetchall=lambda: self.engine.rows,
                 )
         return SimpleNamespace(
-            scalar=lambda: self.engine.default, rowcount=0, fetchall=lambda: []
+            scalar=lambda: self.engine.default,
+            rowcount=0,
+            fetchall=lambda: self.engine.rows,
         )
 
 
@@ -95,6 +100,7 @@ class FakeEngine:
     def __init__(self, rules=(), default=524):
         self.rules = list(rules)
         self.default = default
+        self.rows = []
         self.sql = []
 
     def connect(self):
@@ -343,3 +349,100 @@ async def test_manifest_needs_a_snapshot_and_dry_run_writes_nothing():
     assert res["dry_run"] is True
     assert engine.writes() == []
     assert db[m.M_MANIFEST].docs == {}
+
+
+@pytest.mark.asyncio
+async def test_backup_apply_copies_everything_and_checks_counts():
+    db, engine = _rates_db(), FakeEngine()
+    res = await m.step_backup(db, engine, True)
+    assert "stopped" not in res
+    assert res["bak_mongo_rates"] == 900
+    assert res["bak_mongo_full"] == 900
+    assert any("CREATE TABLE" in s and m.FULL_BAK in s for s in engine.sql)
+    assert len(db[m.M_LIVE].docs) == 900  # backup never removes anything
+
+
+@pytest.mark.asyncio
+async def test_backup_stops_when_a_copy_is_short():
+    db, engine = _rates_db(), FakeEngine()
+    db[m.M_FULL_BAK] = _NoWriteColl()
+    res = await m.step_backup(db, engine, True)
+    assert res["stopped"] == "backup counts below live counts"
+
+
+class _NoWriteColl(FakeColl):
+    async def replace_one(self, flt, doc, upsert=False):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_quarantine_stops_when_a_backup_is_missing():
+    db, engine = _rates_db(), FakeEngine(rules=[("information_schema", 1, 0)])
+    res = await m.step_quarantine(db, engine, True)
+    assert "mongo backup misses" in res["stopped"]
+    db[m.M_BAD_BAK] = FakeColl(db[m.M_LIVE].docs.values())
+    engine = FakeEngine(rules=[("information_schema", 0, 0)])
+    res = await m.step_quarantine(db, engine, True)
+    assert "mysql backup misses" in res["stopped"]
+    assert engine.writes() == []
+    assert len(db[m.M_LIVE].docs) == 900
+
+
+def test_verify_reports_per_symbol_gaps():
+    engine = FakeEngine(default=0)
+    t = datetime(2026, 9, 1, tzinfo=UTC)
+    engine.rows = [(t,), (t + timedelta(hours=8),), (t + timedelta(hours=20),)]
+    res = m.step_verify(engine, datetime(2026, 8, 21, tzinfo=UTC))
+    assert res["rates_left_mysql"] == 0
+    assert res[m.SYMBOLS[0]]["records"] == 3
+    assert res[m.SYMBOLS[0]]["max_gap_h"] == 12.0
+    assert res[m.SYMBOLS[0]]["ok"] is False
+    engine.rows = [(t,), (t + timedelta(hours=8),)]
+    assert m.step_verify(engine, datetime(2026, 8, 21, tzinfo=UTC))[m.SYMBOLS[1]]["ok"]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_dry_run_and_apply():
+    db, engine = _rollback_db(), _rb_engine()
+    res = await m.step_snapshot(db, engine, False)
+    assert res["dry_run"] is True
+    assert engine.writes() == []
+    assert m.M_PRE not in db
+    res = await m.step_snapshot(db, engine, True)
+    assert res["pre_mongo"] == 5
+    assert any(m.PRE in s for s in engine.sql if "INSERT" in s)
+
+
+class _Client:
+    def __init__(self, db):
+        self.db = db
+
+    def __getitem__(self, name):
+        return self.db
+
+    def close(self):
+        pass
+
+
+def _run_main(monkeypatch, argv, db, engine, uri="mysql://x"):
+    if uri:
+        monkeypatch.setenv("MYSQL_URI", uri)
+    else:
+        monkeypatch.delenv("MYSQL_URI", raising=False)
+    monkeypatch.setattr(m, "build_engine", lambda *a, **k: engine)
+    monkeypatch.setattr(m, "configure_utc_session", lambda e: None)
+    monkeypatch.setattr(m, "mark_engine_closing", lambda e: None)
+    monkeypatch.setattr(m, "AsyncIOMotorClient", lambda url: _Client(db))
+    return asyncio.run(m._main(m._parser().parse_args(argv)))
+
+
+def test_main_runs_each_step_and_exit_codes(monkeypatch, capsys):
+    assert _run_main(monkeypatch, ["counts"], _rates_db(), FakeEngine()) == 0
+    assert "mongo_rates: 900" in capsys.readouterr().out
+    assert _run_main(monkeypatch, ["backup"], _rates_db(100), FakeEngine()) == 3
+    assert _run_main(monkeypatch, ["verify"], _rates_db(), FakeEngine(default=0)) == 0
+    assert _run_main(monkeypatch, ["snapshot"], _rollback_db(), _rb_engine()) == 0
+    assert _run_main(monkeypatch, ["manifest"], _rollback_db(), _rb_engine()) == 3
+    assert _run_main(monkeypatch, ["quarantine"], _rates_db(), FakeEngine()) == 0
+    assert _run_main(monkeypatch, ["rollback"], _rollback_db(), _rb_engine()) == 0
+    assert _run_main(monkeypatch, ["counts"], _rates_db(), FakeEngine(), uri="") == 2
