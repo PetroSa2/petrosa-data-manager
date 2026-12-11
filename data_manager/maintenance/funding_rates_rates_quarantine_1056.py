@@ -1,19 +1,24 @@
 """Back up and quarantine funding_rates rows stored under symbol='rates' (dm#1056).
 
 Run inside a data-manager pod or Job (uses MONGODB_URL and MYSQL_URI). Every
-step is dry-run unless --apply is given. Rows are copied before they are
-removed, and the removal only happens when the copy counts match.
+step is dry-run unless --apply is given; dry-run prints the counts and writes
+nothing. Rows are copied before they are removed, and only the exact rows that
+were copied are removed.
 
 Steps (``python -m data_manager.maintenance.funding_rates_rates_quarantine_1056 STEP``):
-  backup      copy 'rates' docs/rows and a full Mongo dump to *_bak_1056
   counts      print counts and the per-symbol baseline since --since
-  quarantine  copy 'rates' rows to *_quarantine_1056, compare, then remove them
+  backup      Mongo: 'rates' docs plus a full dump; MySQL: 'rates' rows plus a
+              full copy of funding_rates. All into *_1056 side tables
+  quarantine  copy 'rates' rows to *_quarantine_1056, check every row landed,
+              then delete only those copied ids from the live store
   verify      per symbol: records, per-day rate, max gap (hours), 'rates' left
-  rollback    merge quarantine back, restore backup rows, remove backfill rows
-              of the real symbols later than --since up to --until (required)
+  rollback    merge quarantine and backup 'rates' rows back (insert missing
+              only) and remove backfill rows that are absent from the full
+              backup. Needs --until and --backfill-start; --apply also needs
+              --confirm-rollback; refuses above --max-delete rows.
 
-Side tables stay in place; a later step drops them. Real-symbol rows are never
-touched except by ``rollback`` (rows after the backfill window start only).
+The side collections are listed in ``persistence_registry.NO_TTL_COLLECTIONS``
+so no TTL index lands on them. A later step drops all side tables by hand.
 """
 
 from __future__ import annotations
@@ -51,6 +56,7 @@ SYMBOLS = (
 SCHEMA = "petrosa_crypto"
 LIVE = f"{SCHEMA}.funding_rates"
 BAK = f"{SCHEMA}.funding_rates_bak_1056"
+FULL_BAK = f"{SCHEMA}.funding_rates_full_bak_1056"
 QUAR = f"{SCHEMA}.funding_rates_quarantine_1056"
 M_LIVE = "funding_rates"
 M_BAD_BAK = "funding_rates_bak_1056"
@@ -60,6 +66,9 @@ TOLERANCE = 0.05
 EXPECT_MONGO = 900
 EXPECT_MYSQL = 524
 DEFAULT_SINCE = "2026-08-21T00:00:00+00:00"
+LAST_OLD_RECORD = datetime(2026, 8, 21, 16, 5, 11, tzinfo=UTC)
+CHUNK = 500
+_SYM_LIST = ",".join(f"'{s}'" for s in SYMBOLS)  # constants only, no user input
 
 
 def within_tolerance(actual: int, expected: int, tol: float = TOLERANCE) -> bool:
@@ -77,29 +86,62 @@ def max_gap_hours(times: list[datetime]) -> float:
     return max(gaps, default=0.0)
 
 
-def _since(value: str) -> datetime:
+def _ts(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-async def _mongo_copy(src: Any, dst: Any, query: dict[str, Any]) -> int:
-    """Insert missing docs (same _id) from src to dst; return dst count for query."""
+def _naive(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+# ---- Mongo helpers -------------------------------------------------------
+
+
+async def _mongo_copy(
+    src: Any, dst: Any, query: dict[str, Any], *, overwrite: bool
+) -> None:
+    """Copy docs matching query from src to dst by _id (insert-missing unless overwrite)."""
     async for doc in src.find(query):
-        await dst.replace_one({"_id": doc["_id"]}, doc, upsert=True)
-    return await dst.count_documents(query)
+        if overwrite:
+            await dst.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        elif await dst.count_documents({"_id": doc["_id"]}) == 0:
+            await dst.insert_one(doc)
 
 
-def _sql(engine: sa.engine.Engine, text: str, **params: Any) -> Any:
+async def _ids(coll: Any, query: dict[str, Any]) -> list[Any]:
+    return [d["_id"] async for d in coll.find(query, {"_id": 1})]
+
+
+async def _count_in(coll: Any, ids: list[Any]) -> int:
+    total = 0
+    for i in range(0, len(ids), CHUNK):
+        total += await coll.count_documents({"_id": {"$in": ids[i : i + CHUNK]}})
+    return total
+
+
+async def _delete_ids(coll: Any, ids: list[Any], extra: dict[str, Any]) -> int:
+    deleted = 0
+    for i in range(0, len(ids), CHUNK):
+        res = await coll.delete_many({**extra, "_id": {"$in": ids[i : i + CHUNK]}})
+        deleted += res.deleted_count
+    return deleted
+
+
+# ---- MySQL helpers -------------------------------------------------------
+
+
+def _sql(engine: Any, text: str, **params: Any) -> Any:
     with engine.begin() as conn:
         return conn.execute(sa.text(text), params)
 
 
-def _scalar(engine: sa.engine.Engine, text: str, **params: Any) -> int:
+def _scalar(engine: Any, text: str, **params: Any) -> int:
     with engine.connect() as conn:
         return int(conn.execute(sa.text(text), params).scalar() or 0)
 
 
-def _table_exists(engine: sa.engine.Engine, table: str) -> bool:
+def _table_exists(engine: Any, table: str) -> bool:
     schema, name = table.split(".")
     return (
         _scalar(
@@ -113,15 +155,21 @@ def _table_exists(engine: sa.engine.Engine, table: str) -> bool:
     )
 
 
-def _mysql_copy(engine: sa.engine.Engine, src: str, dst: str, where: str) -> int:
+def _mysql_copy(engine: Any, src: str, dst: str, where: str) -> None:
     _sql(engine, f"CREATE TABLE IF NOT EXISTS {dst} LIKE {LIVE}")  # noqa: S608
     _sql(engine, f"INSERT IGNORE INTO {dst} SELECT * FROM {src} WHERE {where}")  # noqa: S608
-    return _scalar(engine, f"SELECT COUNT(*) FROM {dst} WHERE {where}")  # noqa: S608
+
+
+def _mysql_bad(engine: Any, table: str = LIVE) -> int:
+    return _scalar(engine, f"SELECT COUNT(*) FROM {table} WHERE symbol=:s", s=BAD)  # noqa: S608
+
+
+# ---- steps ---------------------------------------------------------------
 
 
 async def step_counts(db: Any, engine: Any, since: datetime) -> dict[str, Any]:
     mongo_bad = await db[M_LIVE].count_documents({"symbol": BAD})
-    mysql_bad = _scalar(engine, f"SELECT COUNT(*) FROM {LIVE} WHERE symbol=:s", s=BAD)  # noqa: S608
+    mysql_bad = _mysql_bad(engine)
     out: dict[str, Any] = {
         "mongo_rates": mongo_bad,
         "mysql_rates": mysql_bad,
@@ -140,7 +188,7 @@ async def step_counts(db: Any, engine: Any, since: datetime) -> dict[str, Any]:
                 engine,
                 f"SELECT COUNT(*) FROM {LIVE} WHERE symbol=:s AND timestamp>=:t",  # noqa: S608
                 s=sym,
-                t=since.replace(tzinfo=None),
+                t=_naive(since),
             ),
         }
     out["baseline_since"] = base
@@ -148,46 +196,71 @@ async def step_counts(db: Any, engine: Any, since: datetime) -> dict[str, Any]:
 
 
 async def step_backup(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
-    c = await step_counts(db, engine, _since(DEFAULT_SINCE))
+    c = await step_counts(db, engine, _ts(DEFAULT_SINCE))
     if not (c["mongo_ok"] and c["mysql_ok"]):
         return {"stopped": "counts more than 5% off expectation", **c}
     if not apply:
         return {"dry_run": True, **c}
-    mongo_bad = await _mongo_copy(db[M_LIVE], db[M_BAD_BAK], {"symbol": BAD})
-    mongo_full = await _mongo_copy(db[M_LIVE], db[M_FULL_BAK], {})
-    mysql_bad = _mysql_copy(engine, LIVE, BAK, f"symbol='{BAD}'")
-    return {
+    await _mongo_copy(db[M_LIVE], db[M_BAD_BAK], {"symbol": BAD}, overwrite=True)
+    await _mongo_copy(db[M_LIVE], db[M_FULL_BAK], {}, overwrite=True)
+    _mysql_copy(engine, LIVE, BAK, f"symbol='{BAD}'")
+    _mysql_copy(engine, LIVE, FULL_BAK, "1=1")
+    res = {
         **c,
-        "bak_mongo_rates": mongo_bad,
-        "bak_mongo_full": mongo_full,
-        "bak_mysql_rates": mysql_bad,
+        "bak_mongo_rates": await db[M_BAD_BAK].count_documents({"symbol": BAD}),
+        "bak_mongo_full": await db[M_FULL_BAK].count_documents({}),
+        "bak_mysql_rates": _mysql_bad(engine, BAK),
+        "bak_mysql_full": _scalar(engine, f"SELECT COUNT(*) FROM {FULL_BAK}"),  # noqa: S608
     }
+    if (
+        res["bak_mongo_rates"] < c["mongo_rates"]
+        or res["bak_mongo_full"] < c["mongo_total"]
+        or res["bak_mysql_rates"] < c["mysql_rates"]
+        or res["bak_mysql_full"] < c["mysql_total"]
+    ):
+        res["stopped"] = "backup counts below live counts"
+    return res
 
 
 async def step_quarantine(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
-    c = await step_counts(db, engine, _since(DEFAULT_SINCE))
+    c = await step_counts(db, engine, _ts(DEFAULT_SINCE))
     if not (c["mongo_ok"] and c["mysql_ok"]):
         return {"stopped": "counts more than 5% off expectation", **c}
     if not apply:
         return {"dry_run": True, **c}
-    # Backup must already match the live 'rates' rows.
-    if await db[M_BAD_BAK].count_documents({"symbol": BAD}) < c["mongo_rates"]:
-        return {"stopped": "mongo backup incomplete; run backup first", **c}
-    if (
-        not _table_exists(engine, BAK)
-        or _scalar(
-            engine,
-            f"SELECT COUNT(*) FROM {BAK} WHERE symbol='{BAD}'",  # noqa: S608
-        )
-        < c["mysql_rates"]
+    live = db[M_LIVE]
+    mongo_ids = await _ids(live, {"symbol": BAD})
+    if await _count_in(db[M_BAD_BAK], mongo_ids) != len(mongo_ids):
+        return {"stopped": "mongo backup misses some 'rates' ids; run backup", **c}
+    if not _table_exists(engine, BAK) or _scalar(
+        engine,
+        f"SELECT COUNT(*) FROM {LIVE} l LEFT JOIN {BAK} b ON l.id=b.id "  # noqa: S608
+        "WHERE l.symbol=:s AND b.id IS NULL",
+        s=BAD,
     ):
-        return {"stopped": "mysql backup incomplete; run backup first", **c}
-    q_mongo = await _mongo_copy(db[M_LIVE], db[M_QUAR], {"symbol": BAD})
-    q_mysql = _mysql_copy(engine, LIVE, QUAR, f"symbol='{BAD}'")
-    if q_mongo != c["mongo_rates"] or q_mysql != c["mysql_rates"]:
-        return {"stopped": "quarantine counts differ; nothing removed", **c}
-    removed_mongo = (await db[M_LIVE].delete_many({"symbol": BAD})).deleted_count
-    removed_mysql = _sql(engine, f"DELETE FROM {LIVE} WHERE symbol=:s", s=BAD).rowcount  # noqa: S608
+        return {"stopped": "mysql backup misses some 'rates' rows; run backup", **c}
+    await _mongo_copy(live, db[M_QUAR], {"_id": {"$in": mongo_ids}}, overwrite=True)
+    _mysql_copy(engine, LIVE, QUAR, f"symbol='{BAD}'")
+    q_mongo = await _count_in(db[M_QUAR], mongo_ids)
+    q_mysql = _scalar(
+        engine,
+        f"SELECT COUNT(*) FROM {LIVE} l JOIN {QUAR} q ON l.id=q.id WHERE l.symbol=:s",  # noqa: S608
+        s=BAD,
+    )
+    live_mysql = _mysql_bad(engine)
+    if q_mongo != len(mongo_ids) or q_mysql != live_mysql:
+        return {
+            "stopped": "quarantine counts differ; nothing removed",
+            "quarantined_mongo": q_mongo,
+            "quarantined_mysql": q_mysql,
+            **c,
+        }
+    removed_mongo = await _delete_ids(live, mongo_ids, {"symbol": BAD})
+    removed_mysql = _sql(
+        engine,
+        f"DELETE l FROM {LIVE} l JOIN {QUAR} q ON l.id=q.id WHERE l.symbol=:s",  # noqa: S608
+        s=BAD,
+    ).rowcount
     return {
         **c,
         "quarantined_mongo": q_mongo,
@@ -198,11 +271,7 @@ async def step_quarantine(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
 
 
 def step_verify(engine: Any, since: datetime) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "rates_left_mysql": _scalar(
-            engine, f"SELECT COUNT(*) FROM {LIVE} WHERE symbol=:s", s=BAD
-        )
-    }  # noqa: S608
+    out: dict[str, Any] = {"rates_left_mysql": _mysql_bad(engine)}
     days = max((datetime.now(UTC) - since).total_seconds() / 86400, 1e-9)
     for sym in SYMBOLS:
         with engine.connect() as conn:
@@ -210,7 +279,7 @@ def step_verify(engine: Any, since: datetime) -> dict[str, Any]:
                 sa.text(
                     f"SELECT timestamp FROM {LIVE} WHERE symbol=:s AND timestamp>=:t"  # noqa: S608
                 ),
-                {"s": sym, "t": since.replace(tzinfo=None)},
+                {"s": sym, "t": _naive(since)},
             ).fetchall()
         times = [r[0] for r in rows]
         gap = max_gap_hours(times)
@@ -223,40 +292,80 @@ def step_verify(engine: Any, since: datetime) -> dict[str, Any]:
     return out
 
 
+_ROLLBACK_MYSQL_WHERE = (
+    f"FROM {LIVE} l LEFT JOIN {FULL_BAK} b ON l.id=b.id "  # noqa: S608
+    f"WHERE b.id IS NULL AND l.symbol IN ({_SYM_LIST}) "
+    "AND l.timestamp>:lo AND l.timestamp<=:hi "
+    "AND l.extracted_at>=:started AND l.extracted_at<=:hi_x"
+)
+
+
 async def step_rollback(
-    db: Any, engine: Any, apply: bool, since: datetime, until: datetime
+    db: Any,
+    engine: Any,
+    *,
+    apply: bool,
+    confirmed: bool,
+    until: datetime,
+    started: datetime,
+    max_delete: int,
 ) -> dict[str, Any]:
+    """Restore quarantined/backup rows; remove only backfill rows absent from the full backup."""
+    if not (
+        _table_exists(engine, FULL_BAK)
+        and await db[M_FULL_BAK].count_documents({}) > 0
+        and _scalar(engine, f"SELECT COUNT(*) FROM {FULL_BAK}") > 0  # noqa: S608
+    ):
+        return {"stopped": "full backup missing or empty; rollback refused"}
+    params = {
+        "lo": _naive(LAST_OLD_RECORD),
+        "hi": _naive(until),
+        "started": _naive(started),
+        "hi_x": _naive(until),
+    }
+    full_ids = set(await _ids(db[M_FULL_BAK], {}))
+    mongo_cand = [
+        i
+        for i in await _ids(
+            db[M_LIVE],
+            {
+                "symbol": {"$in": list(SYMBOLS)},
+                "timestamp": {"$gt": LAST_OLD_RECORD, "$lte": until},
+            },
+        )
+        if i not in full_ids
+    ]
+    mysql_cand = _scalar(engine, f"SELECT COUNT(*) {_ROLLBACK_MYSQL_WHERE}", **params)  # noqa: S608
     plan = {
-        "mongo_to_merge": await db[M_QUAR].count_documents({}),
-        "mysql_to_merge": _scalar(engine, f"SELECT COUNT(*) FROM {QUAR}")  # noqa: S608
+        "mongo_quarantine_to_restore": await db[M_QUAR].count_documents({}),
+        "mysql_quarantine_to_restore": _scalar(engine, f"SELECT COUNT(*) FROM {QUAR}")  # noqa: S608
         if _table_exists(engine, QUAR)
         else 0,
+        "mongo_to_delete": len(mongo_cand),
+        "mysql_to_delete": mysql_cand,
     }
+    if len(mongo_cand) > max_delete or mysql_cand > max_delete:
+        return {"stopped": f"delete plan above --max-delete {max_delete}", **plan}
     if not apply:
         return {"dry_run": True, **plan}
-    await _mongo_copy(db[M_QUAR], db[M_LIVE], {})
-    await _mongo_copy(db[M_BAD_BAK], db[M_LIVE], {})
-    if _table_exists(engine, QUAR):
-        _sql(engine, f"INSERT IGNORE INTO {LIVE} SELECT * FROM {QUAR}")  # noqa: S608
-    if _table_exists(engine, BAK):
-        _sql(engine, f"INSERT IGNORE INTO {LIVE} SELECT * FROM {BAK}")  # noqa: S608
-    # Backfill rows: only the ten real symbols, after the old last record.
-    cut = datetime(2026, 8, 21, 16, 5, 11, tzinfo=UTC)
-    lo = max(since, cut)
-    m_del = (
-        await db[M_LIVE].delete_many(
-            {"symbol": {"$in": list(SYMBOLS)}, "timestamp": {"$gte": lo, "$lte": until}}
-        )
-    ).deleted_count
-    in_list = ",".join(f"'{s}'" for s in SYMBOLS)  # constants only
-    s_del = _sql(
+    if not confirmed:
+        return {"stopped": "--confirm-rollback missing", **plan}
+    await _mongo_copy(db[M_QUAR], db[M_LIVE], {}, overwrite=False)
+    await _mongo_copy(db[M_BAD_BAK], db[M_LIVE], {}, overwrite=False)
+    for table in (QUAR, BAK):
+        if _table_exists(engine, table):
+            _sql(engine, f"INSERT IGNORE INTO {LIVE} SELECT * FROM {table}")  # noqa: S608
+    removed_mongo = await _delete_ids(db[M_LIVE], mongo_cand, {})
+    removed_mysql = _sql(
         engine,
-        f"DELETE FROM {LIVE} WHERE symbol IN ({in_list}) "  # noqa: S608
-        "AND timestamp>=:lo AND timestamp<=:hi",
-        lo=lo.replace(tzinfo=None),
-        hi=until.replace(tzinfo=None),
+        f"DELETE l {_ROLLBACK_MYSQL_WHERE}",  # noqa: S608
+        **params,
     ).rowcount
-    return {**plan, "backfill_removed_mongo": m_del, "backfill_removed_mysql": s_del}
+    return {
+        **plan,
+        "removed_mongo": removed_mongo,
+        "removed_mysql": removed_mysql,
+    }
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -266,7 +375,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--apply", action="store_true", help="write; default is dry-run")
     p.add_argument("--since", default=DEFAULT_SINCE)
-    p.add_argument("--until", default=None, help="rollback: end of backfill window")
+    p.add_argument("--until", help="rollback: end of the backfill window")
+    p.add_argument("--backfill-start", help="rollback: when the refetch Job started")
+    p.add_argument("--confirm-rollback", action="store_true")
+    p.add_argument("--max-delete", type=int, default=5000)
     return p
 
 
@@ -275,11 +387,14 @@ async def _main(args: argparse.Namespace) -> int:
     if not uri:
         logger.error("MYSQL_URI is not set")
         return 2
+    if args.step == "rollback" and not (args.until and args.backfill_start):
+        logger.error("rollback needs --until and --backfill-start")
+        return 2
     engine = build_engine(uri, role="adhoc")
     configure_utc_session(engine)
     client = AsyncIOMotorClient(constants.MONGODB_URL)
     db = client[constants.CANDLE_MONGO_DATABASE]
-    since = _since(args.since)
+    since = _ts(args.since)
     try:
         if args.step == "counts":
             res = await step_counts(db, engine, since)
@@ -290,10 +405,15 @@ async def _main(args: argparse.Namespace) -> int:
         elif args.step == "verify":
             res = step_verify(engine, since)
         else:
-            if not args.until:
-                logger.error("rollback needs --until")
-                return 2
-            res = await step_rollback(db, engine, args.apply, since, _since(args.until))
+            res = await step_rollback(
+                db,
+                engine,
+                apply=args.apply,
+                confirmed=args.confirm_rollback,
+                until=_ts(args.until),
+                started=_ts(args.backfill_start),
+                max_delete=args.max_delete,
+            )
     finally:
         client.close()
         mark_engine_closing(engine)
