@@ -65,7 +65,8 @@ async def test_bad_name_and_renew_loss_are_rejected():
     assert bad_name.value.status_code == 422
     with pytest.raises(HTTPException) as lost:
         await leases.renew(
-            "leader:data-manager", leases.LeaseRequest(owner="pod-b", ttl_seconds=30)
+            "leader:data-manager",
+            leases.LeaseRequest(owner="pod-b", ttl_seconds=30, fencing_token=1),
         )
     assert lost.value.status_code == 409
     assert any(
@@ -290,7 +291,7 @@ async def test_lease_get_and_renew_are_not_blocked_by_heavy_analytics(monkeypatc
             leases.get("leader:data-manager"),
             leases.renew(
                 "leader:data-manager",
-                leases.LeaseRequest(owner="pod-a", ttl_seconds=30),
+                leases.LeaseRequest(owner="pod-a", ttl_seconds=30, fencing_token=1),
             ),
         )
         assert perf_counter() - started < 1
@@ -317,7 +318,8 @@ async def test_failed_renew_does_not_issue_compensating_get(monkeypatch):
     monkeypatch.setattr(leases, "_repo", lambda: Repository())
     with pytest.raises(HTTPException) as raised:
         await leases.renew(
-            "leader:data-manager", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+            "leader:data-manager",
+            leases.LeaseRequest(owner="pod-a", ttl_seconds=30, fencing_token=1),
         )
 
     assert raised.value.status_code == 409
@@ -490,3 +492,48 @@ async def test_stalled_renew_is_never_hedged_and_passes_token(monkeypatch):
     assert repo.calls == 1
     assert repo.token_seen == 7
     task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_renew_without_token_is_refused_before_touching_the_repo(monkeypatch):
+    calls = []
+
+    class Repository:
+        async def renew(self, *args):
+            calls.append(args)
+            return {"expires_at": datetime.now(UTC), "fencing_token": 1}
+
+    monkeypatch.setattr(leases, "_repo", lambda: Repository())
+    with pytest.raises(HTTPException) as raised:
+        await leases.renew(
+            "tradeengine-leader", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+        )
+
+    assert raised.value.status_code == 422
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_renew_stale_token_refused_and_current_token_renews(monkeypatch):
+    class Repository:
+        async def renew(self, name, owner, ttl, fencing_token):
+            if fencing_token != 5:
+                return None
+            return {
+                "expires_at": datetime.now(UTC) + timedelta(seconds=ttl),
+                "fencing_token": 5,
+            }
+
+    monkeypatch.setattr(leases, "_repo", lambda: Repository())
+    with pytest.raises(HTTPException) as stale:
+        await leases.renew(
+            "tradeengine-leader",
+            leases.LeaseRequest(owner="pod-a", ttl_seconds=30, fencing_token=4),
+        )
+    assert stale.value.status_code == 409
+    ok = await leases.renew(
+        "tradeengine-leader",
+        leases.LeaseRequest(owner="pod-a", ttl_seconds=30, fencing_token=5),
+    )
+    assert ok["renewed"] is True
+    assert ok["fencing_token"] == 5
