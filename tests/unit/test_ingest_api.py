@@ -109,7 +109,12 @@ def test_ingest_funding_builds_models(monkeypatch):
             )
         )
     )
-    assert result == {"symbol": "BTCUSDT", "received": 2, "inserted": 2}
+    assert result == {
+        "symbol": "BTCUSDT",
+        "received": 2,
+        "inserted": 2,
+        "by_symbol": {"BTCUSDT": 2},
+    }
     assert inserted.await_count == 1
     assert len(inserted.await_args.args[0]) == 2
 
