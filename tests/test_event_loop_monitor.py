@@ -217,6 +217,9 @@ async def test_start_runs_monitor_during_database_init_and_stop_cancels_it(
     seen: dict[str, bool] = {}
 
     class FakeDatabaseManager:
+        def __init__(self, **kwargs) -> None:
+            pass
+
         async def initialize(self) -> None:
             task = app.loop_lag_monitor_task
             seen["monitor_running"] = task is not None and not task.done()

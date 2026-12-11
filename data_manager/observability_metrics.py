@@ -35,6 +35,10 @@ LEDGER_OPEN_POSITION_VARIANCE = _meter.create_gauge(
     "ledger_open_positions_variance",
     description="Ledger rows without exchange positions",
 )
+MONGO_POOL_WARMUP_FAIL_OPEN = _meter.create_counter(
+    "mongo_pool_warmup_fail_open_total",
+    description="Readiness passed without a finished Mongo pool warm-up (fail open)",
+)
 TRADING_STATE_MYSQL_COPY_FAILED = _meter.create_counter(
     "trading_state_mysql_copy_failed_total",
     description="Trading state MySQL copy failures",
