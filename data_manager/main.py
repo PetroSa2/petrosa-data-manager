@@ -491,7 +491,9 @@ class DataManagerApp:
         # Initialize database connections. A transient startup outage must not
         # permanently leave the API's shared manager unset.
         try:
-            self.db_manager = DatabaseManager()
+            self.db_manager = DatabaseManager(
+                warm_pools=constants.MONGODB_POOL_WARMUP_ENABLED
+            )
             await self.db_manager.initialize()
             db_init_attempts_total.labels(result="success").inc()
             logger.info("Database connections initialized successfully")
@@ -972,7 +974,9 @@ class DataManagerApp:
                 await asyncio.sleep(delay)
                 if self._shutdown_event.is_set():
                     return
-                manager = DatabaseManager()
+                manager = DatabaseManager(
+                    warm_pools=constants.MONGODB_POOL_WARMUP_ENABLED
+                )
                 await manager.initialize()
                 db_init_attempts_total.labels(result="success").inc()
                 # Components waiting in _wait_for_database start only after leader

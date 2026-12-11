@@ -35,8 +35,16 @@ class DatabaseManager:
     Enhanced with health monitoring, auto-reconnection, and connection metrics.
     """
 
-    def __init__(self):
-        """Initialize database manager."""
+    def __init__(self, warm_pools: bool = False):
+        """Initialize database manager.
+
+        ``warm_pools`` is set only by the API server process (dm#1067): it asks
+        for minPoolSize and a background pool warm-up. Jobs leave it off.
+        """
+        self._warm_pools = warm_pools
+        self.pools_warm = False
+        self._warmup_started_at: float | None = None
+        self._warmup_task: asyncio.Task | None = None
         self.mysql_adapter: MySQLAdapter | None = None
         self.mongodb_adapter: MongoDBAdapter | None = None
         self.configuration: ConfigurationRepository | None = None
@@ -70,6 +78,38 @@ class DatabaseManager:
             },
         }
 
+    async def _warm_pools_loop(self) -> None:
+        """Warm the pools in the background; retry with backoff until it works."""
+        delay = 1.0
+        while not self.pools_warm:
+            try:
+                await self.mongodb_adapter.warm_pools(
+                    constants.MONGODB_POOL_WARMUP_PINGS,
+                    constants.MONGODB_POOL_WARMUP_ATTEMPT_TIMEOUT_SECONDS,
+                )
+                self.pools_warm = True
+                logger.info("mongo_pools_warm")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "mongo_pool_warmup_attempt_failed",
+                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 10.0)
+
+    def warmup_state(self) -> str:
+        """off, warm, warming, or timed_out (past the fail-open window, still cold)."""
+        if self._warmup_started_at is None:
+            return "off"
+        if self.pools_warm:
+            return "warm"
+        waited = time.monotonic() - self._warmup_started_at
+        if waited >= constants.MONGODB_POOL_WARMUP_FAIL_OPEN_SECONDS:
+            return "timed_out"
+        return "warming"
+
     async def initialize(self) -> None:
         """Initialize both database adapters with health monitoring."""
         try:
@@ -82,8 +122,12 @@ class DatabaseManager:
                 "mongodb",
                 constants.MONGODB_URL,
                 database_name=constants.MONGODB_DB,
+                warm_pools=self._warm_pools,
             )
             self.mongodb_adapter.connect()
+            if self._warm_pools:
+                self._warmup_started_at = time.monotonic()
+                self._warmup_task = asyncio.create_task(self._warm_pools_loop())
             self._stats["mongodb"]["connection_count"] += 1
             self._stats["mongodb"]["last_connected"] = datetime.now(UTC)
             logger.info("MongoDB connection established")
@@ -327,6 +371,7 @@ class DatabaseManager:
                 "mongodb",
                 constants.MONGODB_URL,
                 database_name=constants.MONGODB_DB,
+                warm_pools=self._warm_pools,
             )
             self.mongodb_adapter.connect()
 

@@ -4,6 +4,7 @@ MongoDB adapter implementation for Data Manager.
 Handles time series data storage in MongoDB.
 """
 
+import asyncio
 import inspect
 import logging
 import re
@@ -125,6 +126,27 @@ class MongoDBAdapter(BaseAdapter):
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)
 
+    def _min_pool_kwargs(self, size: int) -> dict[str, int]:
+        """minPoolSize only when the owner asked for warm pools (API server only)."""
+        if self.connection_params.get("warm_pools"):
+            return {"minPoolSize": size}
+        return {}
+
+    async def warm_pools(self, pings: int, attempt_timeout: float) -> None:
+        """Open the primary and lease pool connections with concurrent pings.
+
+        Raises on any failure or timeout, so the caller can retry.
+        """
+        if self.db is None or self.lease_db is None:
+            raise DatabaseError("MongoDB pools are not connected")
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(self.db.command("ping") for _ in range(pings)),
+                *(self.lease_db.command("ping") for _ in range(pings)),
+            ),
+            attempt_timeout,
+        )
+
     def connect(self) -> None:
         """Establish connection to MongoDB."""
         try:
@@ -137,6 +159,7 @@ class MongoDBAdapter(BaseAdapter):
                 event_listeners=[AtlasCommandListener("primary")],
                 tz_aware=True,
                 maxPoolSize=constants.MONGODB_PRIMARY_MAX_POOL_SIZE,
+                **self._min_pool_kwargs(constants.MONGODB_PRIMARY_MIN_POOL_SIZE),
                 serverSelectionTimeoutMS=timeout_ms,
                 connectTimeoutMS=timeout_ms,
                 socketTimeoutMS=timeout_ms,
@@ -157,6 +180,7 @@ class MongoDBAdapter(BaseAdapter):
                 event_listeners=[AtlasCommandListener("lease")],
                 tz_aware=True,
                 maxPoolSize=constants.MONGODB_LEASE_MAX_POOL_SIZE,
+                **self._min_pool_kwargs(constants.MONGODB_LEASE_MIN_POOL_SIZE),
                 serverSelectionTimeoutMS=timeout_ms,
                 connectTimeoutMS=timeout_ms,
                 socketTimeoutMS=timeout_ms,
