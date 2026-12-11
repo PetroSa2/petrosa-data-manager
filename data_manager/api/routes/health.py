@@ -14,6 +14,8 @@ except ImportError:
 
     UTC = timezone.utc  # noqa: UP017
 
+from typing import Any
+
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -21,6 +23,7 @@ from pydantic import BaseModel
 import constants
 import data_manager.api.app as api_module
 from data_manager.db.repositories import HealthRepository
+from data_manager.observability_metrics import MONGO_POOL_WARMUP_FAIL_OPEN
 from data_manager.utils.event_loop_monitor import event_loop_snapshot
 
 logger = logging.getLogger(__name__)
@@ -29,9 +32,17 @@ logger = logging.getLogger(__name__)
 # within _READINESS_CACHE_SECONDS reuse it, so they never pile up pings.
 _READINESS_CACHE_SECONDS = 5.0
 _readiness_cache: tuple[float, bool, dict] | None = None
+_warmup_fail_open_logged_for: object = None  # warm-up window already reported
 _readiness_lock = asyncio.Lock()
 
 router = APIRouter()
+
+
+def _warmup_state(manager: Any) -> str:
+    """The manager's pool warm-up state; anything unexpected counts as off."""
+    state_fn = getattr(manager, "warmup_state", None)
+    state = state_fn() if callable(state_fn) else "off"
+    return state if state in ("warm", "warming", "timed_out") else "off"
 
 
 def readiness_snapshot() -> dict[str, str]:
@@ -159,6 +170,23 @@ async def readiness() -> ReadinessStatus | JSONResponse:
                         )
                         components["mongodb"] = "healthy"
                         ready = True
+                        warmup = _warmup_state(manager)
+                        if warmup == "warming":
+                            components["mongo_pools"] = "warming"
+                            ready = False
+                        elif warmup == "timed_out":
+                            components["mongo_pools"] = "cold"
+                            global _warmup_fail_open_logged_for
+                            window = getattr(manager, "_warmup_started_at", None)
+                            if _warmup_fail_open_logged_for is None or (
+                                window != _warmup_fail_open_logged_for
+                            ):
+                                _warmup_fail_open_logged_for = window or object()
+                                MONGO_POOL_WARMUP_FAIL_OPEN.add(1)
+                                logger.warning(
+                                    "Mongo pool warm-up unfinished after %.0fs; readiness fails open",
+                                    constants.MONGODB_POOL_WARMUP_FAIL_OPEN_SECONDS,
+                                )
                     except Exception:
                         logger.warning("MongoDB readiness ping failed", exc_info=True)
                 loop = event_loop_snapshot()

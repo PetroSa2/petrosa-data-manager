@@ -72,6 +72,25 @@ MONGODB_ANALYTICS_TIMEOUT_MS = int(os.getenv("MONGODB_ANALYTICS_TIMEOUT_MS", "50
 MONGODB_LEASE_TIMEOUT_MS = int(os.getenv("MONGODB_LEASE_TIMEOUT_MS", "5000"))
 MONGODB_READINESS_MAX_POOL_SIZE = int(os.getenv("MONGODB_READINESS_MAX_POOL_SIZE", "1"))
 MONGODB_READINESS_TIMEOUT_MS = int(os.getenv("MONGODB_READINESS_TIMEOUT_MS", "5000"))
+# dm#1067: warm the primary and lease pools on fresh API pods. Applied only to the
+# API server process (DatabaseManager(warm_pools=True)), never to jobs or workers.
+MONGODB_POOL_WARMUP_ENABLED = os.getenv(
+    "MONGODB_POOL_WARMUP_ENABLED", "true"
+).lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MONGODB_PRIMARY_MIN_POOL_SIZE = int(os.getenv("MONGODB_PRIMARY_MIN_POOL_SIZE", "4"))
+MONGODB_LEASE_MIN_POOL_SIZE = int(os.getenv("MONGODB_LEASE_MIN_POOL_SIZE", "4"))
+MONGODB_POOL_WARMUP_PINGS = int(os.getenv("MONGODB_POOL_WARMUP_PINGS", "4"))
+MONGODB_POOL_WARMUP_ATTEMPT_TIMEOUT_SECONDS = float(
+    os.getenv("MONGODB_POOL_WARMUP_ATTEMPT_TIMEOUT_SECONDS", "20")
+)
+# Readiness waits for the warm-up this long after it starts, then fails open.
+MONGODB_POOL_WARMUP_FAIL_OPEN_SECONDS = float(
+    os.getenv("MONGODB_POOL_WARMUP_FAIL_OPEN_SECONDS", "60")
+)
 CANDLE_MONGO_DATABASE = os.getenv("CANDLE_MONGO_DATABASE", "petrosa_data_manager")
 MONGODB_URL = os.getenv(
     "MONGODB_URL",

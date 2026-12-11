@@ -288,7 +288,10 @@ class TestReconnectMongodb:
                     await dm._reconnect_mongodb()
                     assert dm.mongodb_adapter is new_mongo
                     get_adp.assert_called_once_with(
-                        "mongodb", "mongodb://x", database_name="operational_db"
+                        "mongodb",
+                        "mongodb://x",
+                        database_name="operational_db",
+                        warm_pools=False,
                     )
                     assert dm._mongodb_reconnect_attempts == 0
 
