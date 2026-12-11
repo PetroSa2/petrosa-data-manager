@@ -18,7 +18,7 @@ from data_manager.db.mongodb_adapter import MongoDBAdapter
 @pytest.fixture(autouse=True)
 def reset_cache():
     health._readiness_cache = None
-    health._warmup_fail_open_logged = False
+    health._warmup_fail_open_logged_for = None
     yield
     health._readiness_cache = None
     api_module.db_manager = None
@@ -166,3 +166,31 @@ def test_fail_open_warning_logged_once(caplog):
         health._readiness_cache = None
         client.get("/health/readiness")
     assert sum("readiness fails open" in r.message for r in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnect_restarts_the_60s_window_and_log_window(monkeypatch):
+    monkeypatch.setattr("data_manager.db.database_manager.asyncio.sleep", AsyncMock())
+    manager = DatabaseManager(warm_pools=True)
+    manager._warmup_started_at = time.monotonic() - 61
+    assert manager.warmup_state() == "timed_out"
+    first_window = manager._warmup_started_at
+    adapter = Mock()
+    adapter.warm_pools = AsyncMock(side_effect=lambda *a, **k: asyncio.sleep(3600))
+    with patch("data_manager.db.database_manager.get_adapter", return_value=adapter):
+        await manager._reconnect_mongodb()
+    assert manager.warmup_state() == "warming"
+    assert manager._warmup_started_at != first_window
+    await manager._stop_warmup()
+
+
+def test_fail_open_logged_again_for_a_new_window(caplog):
+    client = _client("timed_out")
+    manager = api_module.db_manager
+    manager._warmup_started_at = 100.0
+    with caplog.at_level("WARNING"):
+        client.get("/health/readiness")
+        health._readiness_cache = None
+        manager._warmup_started_at = 200.0
+        client.get("/health/readiness")
+    assert sum("readiness fails open" in r.message for r in caplog.records) == 2
