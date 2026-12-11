@@ -323,3 +323,49 @@ async def test_expired_head_lease_is_reclaimed_before_its_followers(stack):
     head = (await _claim(stack))[0]
     await _expire(stack, head["idempotency_key"])
     assert [w["seq"] for w in await _claim(stack, "b")] == [1]
+
+
+@pytest.mark.asyncio
+async def test_open_counts_per_position_follow_the_row_lifecycle(stack):
+    for pid, seq in (("p1", 1), ("p1", 2), ("p2", 1)):
+        stack.client.post(BASE, json=_body(pid, seq))
+    assert stack.client.get(f"{BASE}/open").json() == {
+        "positions": {"p1": 2, "p2": 1},
+        "truncated": False,
+    }
+    claim = {"owner": "a", "limit": 10}
+    rows = stack.client.post(f"{BASE}/claim", json=claim).json()[
+        "writes"
+    ]  # leased rows are still open
+    assert stack.client.get(f"{BASE}/open").json()["positions"] == {"p1": 2, "p2": 1}
+    p2 = next(w for w in rows if w["position_id"] == "p2")
+    ack = {"owner": "a", "fencing_token": p2["fencing_token"]}
+    stack.client.post(f"{BASE}/{p2['idempotency_key']}/ack", json=ack)
+    assert stack.client.get(f"{BASE}/open").json()["positions"] == {"p1": 2}
+
+
+@pytest.mark.asyncio
+async def test_open_counts_drop_rows_parked_at_the_attempt_cap(stack):
+    stack.client.post(BASE, json=_body("p1", 1))
+    key = _key(_body("p1", 1))
+    await stack.db["pending_writes"].update_one(
+        {"idempotency_key": key},
+        {
+            "$set": {
+                "status": "claimed",
+                "attempts": MAX_ATTEMPTS,
+                "lease_expires_at": datetime.now(UTC) - timedelta(seconds=1),
+            }
+        },
+    )
+    assert stack.client.get(f"{BASE}/open").json()["positions"] == {}
+
+
+@pytest.mark.asyncio
+async def test_open_counts_report_truncation(stack, monkeypatch):
+    monkeypatch.setattr(routes, "MAX_OPEN_POSITIONS", 1)
+    for pid in ("p1", "p2"):
+        stack.client.post(BASE, json=_body(pid, 1))
+    body = stack.client.get(f"{BASE}/open").json()
+    assert body["truncated"] is True
+    assert len(body["positions"]) == 1

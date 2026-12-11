@@ -171,6 +171,24 @@ class PendingWriteRepository(BaseRepository):
             claimed.append(self._public(doc) or {})
         return claimed
 
+    async def open_counts(self, limit: int) -> tuple[dict[str, int], bool]:
+        """Open rows (pending or claimed) per position, and whether the list was cut at ``limit`` positions.
+
+        The truth the tradeengine checks before it lets a live write go ahead of queued ones (te#931).
+        Rows parked at the attempt cap are settled first, so they do not count as open.
+        """
+        await self._park_exhausted()
+        cursor = self._collection().aggregate(
+            [
+                {"$match": {"status": {"$in": list(OPEN_STATUSES)}}},
+                {"$group": {"_id": "$position_id", "open": {"$sum": 1}}},
+                {"$sort": {"_id": 1}},
+                {"$limit": limit + 1},
+            ]
+        )
+        rows = [row async for row in cursor]
+        return {str(r["_id"]): int(r["open"]) for r in rows[:limit]}, len(rows) > limit
+
     async def _park_exhausted(self) -> None:
         """Park rows whose last allowed claim expired without an ack (the worker crashed), so they reach TTL."""
         while True:

@@ -101,6 +101,16 @@ async def create_pending_write(
     return jsonable_encoder({"created": created, "write": row})
 
 
+MAX_OPEN_POSITIONS = 5000
+
+
+@router.get("/open")
+async def open_pending_writes():
+    """Open (pending or claimed) rows per position. ``truncated`` is true when more positions exist."""
+    counts, truncated = await _guard(_repo().open_counts(MAX_OPEN_POSITIONS))
+    return {"positions": counts, "truncated": truncated}
+
+
 @router.post("/claim")
 async def claim_pending_writes(body: ClaimRequest = Body(...)):
     rows = await _guard(_repo().claim(body.owner, body.limit))
