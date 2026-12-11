@@ -35,6 +35,42 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/ingest", tags=["Ingest"])
 db_manager: Any = None
 
+ingest_rejected_total = Counter(
+    "ingest_rejected_total",
+    "Ingest requests rejected before any write",
+    ["route", "reason"],
+)
+
+
+def tracked_symbols() -> set[str]:
+    """Uppercase tracked symbols, the same list the execution consumer uses."""
+    return {p.strip().upper() for p in constants.SUPPORTED_PAIRS if p.strip()}
+
+
+def _reject_funding(reason: str, detail: str) -> HTTPException:
+    ingest_rejected_total.labels(route="funding", reason=reason).inc()
+    return HTTPException(status_code=422, detail=detail)
+
+
+def _funding_symbol(
+    raw_symbol: Any, request_symbol: str | None, tracked: set[str]
+) -> str:
+    if raw_symbol is not None and not isinstance(raw_symbol, str):
+        raise _reject_funding("invalid_symbol", "symbol must be a string")
+    req = (request_symbol or "").strip().upper()
+    sym = (raw_symbol or request_symbol or "").strip().upper()
+    if not sym:
+        raise _reject_funding("missing_symbol", "funding record has no symbol")
+    if sym == "RATES":
+        raise _reject_funding("placeholder_symbol", "symbol 'rates' is not a market")
+    if req and sym != req:
+        raise _reject_funding(
+            "symbol_mismatch", f"record symbol {sym} differs from request {req}"
+        )
+    if sym not in tracked:
+        raise _reject_funding("untracked_symbol", f"symbol {sym} is not tracked")
+    return sym
+
 
 class KlinesRequest(BaseModel):
     symbol: str
@@ -45,7 +81,7 @@ class KlinesRequest(BaseModel):
 
 
 class FundingRequest(BaseModel):
-    symbol: str
+    symbol: str | None = None
     rates: list[dict[str, Any]]
 
 
@@ -191,14 +227,18 @@ async def ingest_funding(request: FundingRequest) -> dict[str, Any]:
     if mongo is None:
         raise HTTPException(status_code=503, detail="MongoDB is unavailable")
     rates = []
+    by_symbol: dict[str, int] = {}
+    tracked = tracked_symbols()
     for raw in request.rates:
+        sym = _funding_symbol(raw.get("symbol"), request.symbol, tracked)
+        by_symbol[sym] = by_symbol.get(sym, 0) + 1
         try:
             timestamp = raw.get("timestamp", raw.get("funding_time"))
             if timestamp is None:
                 raise ValueError("funding timestamp is required")
             rates.append(
                 FundingRate(
-                    symbol=request.symbol,
+                    symbol=sym,
                     timestamp=_parse_timestamp(timestamp),
                     funding_rate=Decimal(str(raw["funding_rate"])),
                     mark_price=Decimal(str(raw["mark_price"]))
@@ -209,4 +249,9 @@ async def ingest_funding(request: FundingRequest) -> dict[str, Any]:
         except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     inserted = await FundingRepository(mysql, mongo).insert_batch(rates)
-    return {"symbol": request.symbol, "received": len(rates), "inserted": inserted}
+    return {
+        "symbol": request.symbol,
+        "received": len(rates),
+        "inserted": inserted,
+        "by_symbol": by_symbol,
+    }
