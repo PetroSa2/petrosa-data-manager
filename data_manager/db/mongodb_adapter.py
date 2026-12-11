@@ -1125,6 +1125,18 @@ class MongoDBAdapter(BaseAdapter):
                     ),
                     IndexModel([("status", ASCENDING), ("created_at", ASCENDING)]),
                 ]
+            elif collection == "pending_writes":
+                indexes = [
+                    IndexModel(
+                        [("idempotency_key", ASCENDING)],
+                        unique=True,
+                        name="idempotency_key_unique",
+                    ),
+                    IndexModel(
+                        [("status", ASCENDING), ("created_at", ASCENDING)],
+                        name="status_created_at",
+                    ),
+                ]
             elif collection == "config_rate_limits":
                 indexes = [
                     IndexModel([("changed_by", ASCENDING), ("timestamp", DESCENDING)]),

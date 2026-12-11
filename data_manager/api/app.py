@@ -44,6 +44,7 @@ from data_manager.api.routes import (
     lifecycle,
     llm_usage,
     pending_entries,
+    pending_writes,
     pnl,
     portfolio_state,
     position_corrections,
@@ -427,6 +428,7 @@ def create_app() -> FastAPI:
     app.include_router(llm_usage.router)
     app.include_router(trading_state.router, tags=["Trading State"])
     app.include_router(pending_entries.router, tags=["Pending Entries"])
+    app.include_router(pending_writes.router, tags=["Pending Writes"])
     app.include_router(ingest.router)
     app.include_router(signals.router, tags=["Signals"])
     app.include_router(generic.router, tags=["Generic CRUD"])
