@@ -34,6 +34,11 @@ _MONGODB_CREDENTIALS_RE = re.compile(r"(mongodb(?:\+srv)?://)[^/@]+@")
 lease_op_seconds = Histogram(
     "data_manager_lease_op_seconds", "Lease operation latency", ["op"]
 )
+lease_hedges_total = Counter(
+    "data_manager_lease_hedges_total",
+    "Lease calls that sent a hedge request, by which attempt answered first",
+    ["op", "winner"],
+)
 lease_ops_total = Counter(
     "data_manager_lease_ops_total", "Lease operation outcomes", ["op", "result"]
 )
@@ -41,6 +46,10 @@ _LEASE_DIAGNOSTIC_WINDOW_SECONDS = 3 * 60 * 60
 _LEASE_DIAGNOSTIC_MAX_RECORDS = 20_000
 _lease_diagnostics: deque[dict[str, Any]] = deque(maxlen=_LEASE_DIAGNOSTIC_MAX_RECORDS)
 _LEASE_GET_CACHE_SECONDS = 0.25
+# te#875: p50 is ~145 ms and p95 ~175 ms, but about 1 call in 70 stalls for
+# 250 ms to 1.3 s inside the MongoDB wait (loop healthy, queue wait ~3 ms).
+# Past this point one duplicate call goes out on another pooled connection.
+_LEASE_HEDGE_AFTER_SECONDS = 0.35
 _lease_get_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _lease_get_inflight: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
 _lease_get_lock = asyncio.Lock()
@@ -49,6 +58,8 @@ _lease_get_lock = asyncio.Lock()
 class LeaseRequest(BaseModel):
     owner: str = Field(..., min_length=1)
     ttl_seconds: int = Field(..., ge=1, le=300)
+    # Optional on renew: when given, only that generation of the lease is renewed.
+    fencing_token: int | None = Field(default=None, ge=0)
 
 
 class ReleaseRequest(BaseModel):
@@ -282,14 +293,49 @@ def _query_diagnostics(
     ]
 
 
-async def _run(request: Request | None, op: str, action, result_error_class=None):
+async def _hedged(op: str, action, hedge):
+    """Run a lease read; hedge it once if it stalls.
+
+    ``action`` starts first. If it has not answered after the hedge delay,
+    ``hedge`` starts a second attempt, and the first success wins. The loser
+    is cancelled. Only get may be hedged. Renew, acquire and release write,
+    and cancelling a loser cannot undo a write Mongo already committed.
+    """
+    first = asyncio.ensure_future(action())
+    done, _ = await asyncio.wait({first}, timeout=_LEASE_HEDGE_AFTER_SECONDS)
+    if done:
+        return first.result()
+    second = asyncio.ensure_future(hedge())
+    pending = {first, second}
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                if task.exception() is None:
+                    lease_hedges_total.labels(
+                        op=op, winner="first" if task is first else "hedge"
+                    ).inc()
+                    return task.result()
+                failure = task.exception()
+        raise cast(BaseException, failure)
+    finally:
+        for task in (first, second):
+            if not task.done():
+                task.cancel()
+
+
+async def _run(
+    request: Request | None, op: str, action, result_error_class=None, hedge=None
+):
     started = perf_counter()
     received_at = getattr(getattr(request, "state", None), "received_at", started)
     queue_wait = started - received_at
     mongo_started = perf_counter()
     error: BaseException | None = None
     try:
-        result = await action()
+        result = await (_hedged(op, action, hedge) if hedge else action())
     except HTTPException:
         raise
     except Exception as exc:
@@ -394,7 +440,9 @@ async def renew(
     lease = await _run(
         http_request,
         "renew",
-        lambda: _repo().renew(name, request.owner, request.ttl_seconds),
+        lambda: _repo().renew(
+            name, request.owner, request.ttl_seconds, request.fencing_token
+        ),
         lambda result: "renew_failed" if result is None else None,
     )
     _invalidate_get_cache(name)
@@ -429,7 +477,12 @@ async def get(
     name: str = Path(...), http_request: Request = cast(Request, None)
 ) -> dict[str, Any]:
     name = _validate_name(name)
-    lease = await _run(http_request, "get", lambda: _cached_get(name))
+    lease = await _run(
+        http_request,
+        "get",
+        lambda: _cached_get(name),
+        hedge=lambda: _repo().get(name),
+    )
     if lease is None:
         raise HTTPException(status_code=404, detail="lease not found")
     held = lease["expires_at"] >= datetime.now(UTC)
