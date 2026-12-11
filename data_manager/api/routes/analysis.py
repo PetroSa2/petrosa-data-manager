@@ -2108,6 +2108,36 @@ def _slice_round_report(report: dict[str, Any], strategy_id: str) -> dict[str, A
     return report
 
 
+async def _flag_round_rows(report: dict[str, Any]) -> None:
+    """Add the loss-vs-plan flag to each round row (petrosa-data-manager#987). Read-only.
+
+    The stop comes from the round's position row, else its decision. When the stop reads fail, every row
+    says ``planned_stop_unknown`` rather than failing the report.
+    """
+    from data_manager.services.scorecard import plan_fields, resolve_stop
+
+    inputs = report.pop("round_plan_inputs", None)
+    rows = report.get("round_rows")
+    if not rows or inputs is None:
+        return
+    stops: dict[str, Decimal] = {}
+    decisions: dict[str, dict[str, Any]] = {}
+    try:
+        from data_manager.api.routes import strategy_net_r
+
+        stops = await strategy_net_r._load_stops(
+            sorted({p for i in inputs for p in i["position_ids"]})
+        )
+        decisions = await strategy_net_r._load_decisions(
+            sorted({d for i in inputs for d in i["decision_ids"]})
+        )
+    except Exception as exc:
+        logger.warning("rounds: planned-stop read failed: %s", exc)
+    for row, i in zip(rows, inputs, strict=True):
+        stop = resolve_stop(i["position_ids"], i["decision_ids"], stops, decisions)
+        row.update(plan_fields(i["net"], i["entry_notional"], stop))
+
+
 async def compute_closed_rounds(
     db_manager: Any,
     strategy_id: str | None = None,
@@ -2454,7 +2484,9 @@ async def compute_closed_rounds(
             apply_overlay=mode == "apply",
             exchange_history=exchange_history,
             round_rows_for=strategy_id,
+            with_plan_inputs=True,
         )
+        await _flag_round_rows(report)
         record_report_stage(
             "rounds",
             "fifo_round_build",

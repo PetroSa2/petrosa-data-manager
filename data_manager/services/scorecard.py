@@ -42,6 +42,47 @@ def s(value: Decimal | None) -> str | None:
 LOSS_PLAN_MULTIPLE = Decimal(2)
 
 
+def plan_fields(
+    net: Decimal, entry_notional: Decimal, stop_fraction: Decimal | None
+) -> dict[str, Any]:
+    """The loss-vs-plan flag of one closed round (petrosa-data-manager#987).
+
+    Planned loss = entry notional x stop distance. ``loss_exceeds_plan`` is True when the net loss is above
+    LOSS_PLAN_MULTIPLE x the planned loss, False at or below it or on a profit, and None (with
+    ``planned_stop_unknown`` True) when no stop is stored, so an unknown stop is never flagged.
+    """
+    planned = entry_notional * stop_fraction if stop_fraction is not None else None
+    if planned is None or planned <= 0:
+        return {
+            "loss_exceeds_plan": None,
+            "planned_stop_unknown": True,
+            "planned_loss": None,
+            "loss_plan_ratio": None,
+        }
+    return {
+        "loss_exceeds_plan": -net > LOSS_PLAN_MULTIPLE * planned,
+        "planned_stop_unknown": False,
+        "planned_loss": s(planned),
+        "loss_plan_ratio": s(max(ZERO, -net) / planned),
+    }
+
+
+def resolve_stop(
+    position_ids: tuple[str, ...],
+    decision_ids: tuple[str, ...],
+    stops: Mapping[str, Decimal],
+    decisions: Mapping[str, Mapping[str, Any]],
+) -> Decimal | None:
+    """The stop a round carried: its position's, else its first decision's."""
+    stop = next((stops[p] for p in position_ids if p in stops), None)
+    if stop is None:
+        for decision_id in decision_ids:
+            decision = decisions.get(decision_id)
+            if decision:
+                return decision.get("stop_fraction")
+    return stop
+
+
 @dataclass
 class ScoredRound:
     strategy_id: str
@@ -80,9 +121,9 @@ class ScoredRound:
     def loss_exceeds_plan(self) -> bool | None:
         """True when the net loss is above LOSS_PLAN_MULTIPLE x the planned loss (entry notional x stop
         distance); False at or below it or on a profit; None (``planned_stop_unknown``) with no stored stop."""
-        if self.planned_loss is None:
-            return None
-        return -self.net > LOSS_PLAN_MULTIPLE * self.planned_loss
+        return plan_fields(self.net, self.entry_notional, self.stop_fraction)[
+            "loss_exceeds_plan"
+        ]
 
     @property
     def loss_plan_ratio(self) -> Decimal | None:

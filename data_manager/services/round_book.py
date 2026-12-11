@@ -869,6 +869,7 @@ class RoundBook:
         closed_entry_orders: set[str] | None = None,
         apply_overlay: bool = False,
         round_rows_for: str | None = None,
+        with_plan_inputs: bool = False,
     ) -> dict[str, Any]:
         """Per-strategy fills, rounds, rate and holding time, plus the unattributed fills and a check."""
         now = now or datetime.now(UTC)
@@ -1044,6 +1045,17 @@ class RoundBook:
             extra["round_rows"] = [r.as_row() for r in ordered[:ROUND_ROWS_CAP]]
             if len(ordered) > ROUND_ROWS_CAP:
                 extra["round_rows_truncated"] = True
+            if with_plan_inputs:
+                # petrosa-data-manager#987: what the loss-vs-plan flag needs, one entry per round row
+                extra["round_plan_inputs"] = [
+                    {
+                        "position_ids": r.position_ids,
+                        "decision_ids": r.decision_ids,
+                        "net": r.realized_dec - r.fees,
+                        "entry_notional": r.entry_notional,
+                    }
+                    for r in ordered[:ROUND_ROWS_CAP]
+                ]
         return {
             "strategies": strategies,
             "unattributed": dict(self.unattributed),
@@ -1228,6 +1240,7 @@ def build_report(
     apply_overlay: bool = False,
     exchange_history: dict[str, Any] | None = None,
     round_rows_for: str | None = None,
+    with_plan_inputs: bool = False,
 ) -> dict[str, Any]:
     """Replay fill rows (any order) and return the per-strategy report.
 
@@ -1242,4 +1255,5 @@ def build_report(
         closed_entry_orders=closed_entry_orders,
         apply_overlay=apply_overlay,
         round_rows_for=round_rows_for,
+        with_plan_inputs=with_plan_inputs,
     )
