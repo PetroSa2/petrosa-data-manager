@@ -946,7 +946,8 @@ class MySQLAdapter(BaseAdapter):
                     result = conn.execute(stmt, records)
                     if (
                         not (uses_on_dup_key or insert_only)
-                        and conn.dialect.name == "mysql"
+                        and getattr(getattr(conn, "dialect", None), "name", "")
+                        == "mysql"
                     ):
                         self._count_insert_warnings(conn, collection)
                     trans.commit()
