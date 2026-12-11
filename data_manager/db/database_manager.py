@@ -184,6 +184,11 @@ class DatabaseManager:
                 pass
             logger.info("Health monitoring stopped")
 
+        if self._warmup_task:
+            self._warmup_task.cancel()
+            await asyncio.gather(self._warmup_task, return_exceptions=True)
+            self._warmup_task = None
+
         mysql_adapter = self.mysql_adapter
         self.mysql_adapter = None
         if mysql_adapter:

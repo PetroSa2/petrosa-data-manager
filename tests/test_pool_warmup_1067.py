@@ -1,5 +1,6 @@
 """dm#1067: warm Mongo pools on the API server only; readiness waits, then fails open."""
 
+import asyncio
 import time
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -68,6 +69,14 @@ async def test_warm_loop_retries_then_sets_flag(monkeypatch):
     await manager._warm_pools_loop()
     assert manager.pools_warm is True
     assert manager.mongodb_adapter.warm_pools.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_warmup_task():
+    manager = DatabaseManager(warm_pools=True)
+    manager._warmup_task = asyncio.create_task(asyncio.sleep(3600))
+    await manager.shutdown()
+    assert manager._warmup_task is None
 
 
 def test_warmup_state_transitions(monkeypatch):
