@@ -343,10 +343,12 @@ OTEL_EXPORTER_OTLP_ENDPOINT = os.getenv(
 )
 OTEL_SERVICE_NAME = SERVICE_NAME
 
-# Supported trading pairs
+# Supported trading pairs.
+# The deployment source of truth is petrosa-common-config in petrosa_k8s; this
+# fallback must list the same symbols (it is used only when the env is unset).
 SUPPORTED_PAIRS = os.getenv(
     "SUPPORTED_PAIRS",
-    "BTCUSDT,ETHUSDT,BNBUSDT,ADAUSDT,SOLUSDT,LINKUSDT,LTCUSDT,XRPUSDT",
+    "BTCUSDT,ETHUSDT,BNBUSDT,ADAUSDT,DOTUSDT,LINKUSDT,LTCUSDT,BCHUSDT,XLMUSDT,XRPUSDT",
 ).split(",")
 
 # Candle Database Configuration
