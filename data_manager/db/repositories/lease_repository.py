@@ -87,12 +87,12 @@ class LeaseRepository(BaseRepository):
         return result
 
     async def renew(
-        self, name: str, owner: str, ttl_s: int, fencing_token: int | None = None
+        self, name: str, owner: str, ttl_s: int, fencing_token: int
     ) -> dict[str, Any] | None:
         """Renew a currently-held lease; return ``None`` when ownership is lost.
 
-        With ``fencing_token`` set, a lease re-acquired since (token bumped) is
-        not renewed, even by the same owner.
+        ``fencing_token`` is required: a lease re-acquired since (token bumped)
+        is not renewed, even by the same owner.
         """
         started = time.monotonic()
         now = datetime.now(UTC)
@@ -100,9 +100,8 @@ class LeaseRepository(BaseRepository):
             "name": name,
             "owner": owner,
             "expires_at": {"$gte": now},
+            "fencing_token": fencing_token,
         }
-        if fencing_token is not None:
-            query["fencing_token"] = fencing_token
         doc = await self._collection().find_one_and_update(
             query,
             {"$set": {"expires_at": now + timedelta(seconds=ttl_s), "renewed_at": now}},
