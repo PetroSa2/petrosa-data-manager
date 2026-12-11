@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -16,6 +17,8 @@ from pymongo import ASCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from data_manager.db.repositories.base_repository import BaseRepository
+
+logger = logging.getLogger(__name__)
 
 PENDING_WRITES_COLLECTION = "pending_writes"
 LEASE_SECONDS = 60
@@ -112,6 +115,7 @@ class PendingWriteRepository(BaseRepository):
 
     async def claim(self, owner: str, limit: int) -> list[dict[str, Any]]:
         """Lease up to ``limit`` rows for 60 s, oldest first. Each claim bumps the row's fencing token."""
+        await self._park_exhausted()
         claimed: list[dict[str, Any]] = []
         for _ in range(limit):
             now = datetime.now(UTC)
@@ -139,6 +143,40 @@ class PendingWriteRepository(BaseRepository):
                 break
             claimed.append(self._public(doc) or {})
         return claimed
+
+    async def _park_exhausted(self) -> None:
+        """Park rows whose last allowed claim expired without an ack (the worker crashed), so they reach TTL."""
+        while True:
+            now = datetime.now(UTC)
+            doc = await self._collection().find_one_and_update(
+                {
+                    "status": "claimed",
+                    "lease_expires_at": {"$lt": now},
+                    "attempts": {"$gte": MAX_ATTEMPTS},
+                },
+                {
+                    "$set": {
+                        "status": "failed",
+                        "owner": None,
+                        "lease_expires_at": None,
+                        "updated_at": now,
+                        "_ttl_done_at": now,
+                        "last_error": "lease expired at the attempt cap",
+                    },
+                    "$inc": {"fencing_token": 1},
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            if doc is None:
+                return
+            # Same alert line as a permanent fail: the position write was never applied.
+            logger.error(
+                "pending_write_failed key=%s op=%s position_id=%s attempts=%s",
+                doc.get("idempotency_key"),
+                doc.get("op"),
+                doc.get("position_id"),
+                doc.get("attempts"),
+            )
 
     async def _finish(
         self,

@@ -184,6 +184,31 @@ async def test_attempt_cap_parks_row_as_failed(stack):
 
 
 @pytest.mark.asyncio
+async def test_worker_crash_at_the_cap_parks_row_on_next_claim(stack, caplog):
+    stack.client.post(BASE, json=BODY)
+    key = _key()
+    await stack.db["pending_writes"].update_one(
+        {"idempotency_key": key}, {"$set": {"attempts": MAX_ATTEMPTS - 1}}
+    )
+    (row,) = await _claim(stack)
+    assert row["attempts"] == MAX_ATTEMPTS
+    assert await _claim(stack, "b") == []  # lease still live: untouched
+    assert (await _raw(stack, key))["status"] == "claimed"
+    await _expire(stack, key)  # the worker crashed: no ack, no fail
+    with caplog.at_level("ERROR"):
+        assert await _claim(stack, "b") == []
+    parked = await _raw(stack, key)
+    assert parked["status"] == "failed"
+    assert "_ttl_done_at" in parked
+    assert parked["fencing_token"] == row["fencing_token"] + 1
+    assert "pending_write_failed" in caplog.text
+    stale = stack.client.post(
+        f"{BASE}/{key}/ack", json={"owner": "a", "fencing_token": row["fencing_token"]}
+    )
+    assert stale.status_code == 409
+
+
+@pytest.mark.asyncio
 async def test_ack_of_unknown_key_is_404(stack):
     resp = stack.client.post(
         f"{BASE}/{'0' * 64}/ack", json={"owner": "a", "fencing_token": 1}
