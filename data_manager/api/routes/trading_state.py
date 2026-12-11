@@ -466,13 +466,28 @@ async def replace_position(position_id: str, body: TradingDocument):
 
 @router.patch("/positions/{position_id}")
 @_database_errors_as_503
-async def patch_position(position_id: str, body: TradingDocument):
+async def patch_position(
+    position_id: str, body: TradingDocument, expected_version: int | None = None
+):
+    """Patch an open position. With expected_version (te#931 replay) the write is a compare-and-set:
+    a stale version is a 409 and nothing is written. Without it the behaviour is unchanged."""
+    if expected_version is not None and expected_version < 0:
+        raise HTTPException(status_code=422, detail="expected_version must be >= 0")
     repo = _repo()
     data = body.model_dump(exclude_none=True)
-    if not await repo.patch_open_position(position_id, data):
+    if expected_version is None:
+        patched = await repo.patch_open_position(position_id, data)
+    else:
+        patched = await repo.patch_open_position(
+            position_id, data, expected_version=expected_version
+        )
+    if not patched:
         raise HTTPException(status_code=404, detail="open position not found")
     _schedule_mysql_copy()
-    return {"position_id": position_id, **data}
+    result = {"position_id": position_id, **data}
+    if expected_version is not None:
+        result["version"] = await repo.get_position_version(position_id)
+    return result
 
 
 @router.post("/positions/{position_id}/close")

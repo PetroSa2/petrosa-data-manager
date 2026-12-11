@@ -1,0 +1,93 @@
+"""te#931: PATCH /positions/{id}?expected_version= is a compare-and-set; without it nothing changes."""
+
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+from mongomock_motor import AsyncMongoMockClient
+
+from data_manager.api.routes import trading_state as module
+from data_manager.db.repositories.trading_state_repository import TradingStateRepository
+
+
+@pytest.fixture
+def db(monkeypatch):
+    monkeypatch.setenv("PETROSA_TRADING_MYSQL_COPY_ENABLED", "true")
+    database = AsyncMongoMockClient().d931
+    mongo = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
+    real = TradingStateRepository(None, mongo)
+    monkeypatch.setattr(module, "_repo", lambda: real)
+    monkeypatch.setattr(module, "_schedule_mysql_copy", lambda *args: None)
+    return database
+
+
+async def _seed(db, status="open"):
+    await db.positions.insert_one({"position_id": "p1", "status": status})
+
+
+async def _row(db):
+    return await db.positions.find_one({"position_id": "p1"})
+
+
+def _doc(**fields):
+    return module.TradingDocument(**fields)
+
+
+@pytest.mark.asyncio
+async def test_cas_applies_once_and_returns_new_version(db):
+    await _seed(db)
+    first = await module.patch_position("p1", _doc(risk_order_id="o1"), 0)
+    assert first["version"] == 1
+    assert (await _row(db))["risk_order_id"] == "o1"
+    with pytest.raises(HTTPException) as error:  # the same replay again
+        await module.patch_position("p1", _doc(risk_order_id="o2"), 0)
+    assert error.value.status_code == 409
+    assert (await _row(db))["risk_order_id"] == "o1"
+
+
+@pytest.mark.asyncio
+async def test_cas_chain_follows_the_version(db):
+    await _seed(db)
+    one = await module.patch_position("p1", _doc(pnl=1.0), 0)
+    two = await module.patch_position("p1", _doc(pnl=2.0), one["version"])
+    assert two["version"] == 2
+    assert (await _row(db))["pnl"] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_stale_version_is_409_and_leaves_sequence(db):
+    await _seed(db)
+    await module.patch_position("p1", _doc(pnl=1.0))  # plain patch: version 1
+    with pytest.raises(HTTPException) as error:
+        await module.patch_position("p1", _doc(pnl=9.0), 0)
+    assert error.value.status_code == 409
+    assert (await _row(db))["pnl"] == 1.0
+    sequence = await db.trading_state_mysql_sequences.find_one({"_id": "positions:p1"})
+    assert sequence["version"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["closed", "missing"])
+async def test_cas_on_closed_or_missing_is_404(db, status):
+    if status == "closed":
+        await _seed(db, "closed")
+    with pytest.raises(HTTPException) as error:
+        await module.patch_position("p1", _doc(pnl=1.0), 0)
+    assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_negative_expected_version_is_422(db):
+    await _seed(db)
+    with pytest.raises(HTTPException) as error:
+        await module.patch_position("p1", _doc(pnl=1.0), -1)
+    assert error.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_without_expected_version_behaviour_is_unchanged(db):
+    await _seed(db)
+    result = await module.patch_position("p1", _doc(pnl=1.0))
+    assert "version" not in result
+    result = await module.patch_position("p1", _doc(pnl=2.0))
+    assert (await _row(db))["pnl"] == 2.0

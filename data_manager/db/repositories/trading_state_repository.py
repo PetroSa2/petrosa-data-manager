@@ -109,7 +109,20 @@ class TradingStateRepository(BaseRepository):
             raise TradingStateConflictError("newer trading state write; retry")
         return changed
 
-    async def patch_open_position(self, position_id: str, data: dict[str, Any]) -> bool:
+    async def get_position_version(self, position_id: str) -> int:
+        """Durable write version of a position (0 when it has none yet)."""
+        doc = await self._collection("positions").find_one(
+            {"position_id": position_id}, {"_mysql_copy_version": 1}
+        )
+        return int((doc or {}).get("_mysql_copy_version") or 0)
+
+    async def patch_open_position(
+        self,
+        position_id: str,
+        data: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> bool:
         """Update a position only while it is open; False when closed or missing.
 
         The status filter is part of the update_one query, so the check and the
@@ -117,11 +130,23 @@ class TradingStateRepository(BaseRepository):
         version, so the sequence is bumped first; when the guarded update
         matches nothing, the bump is taken back (compare-and-decrement on the
         same version), so a closed, missing or raced position leaves it unmoved.
+
+        expected_version (te#931) makes it a compare-and-set: the write applies only while the stored
+        version still equals it (0 means no version yet), else the open position raises a conflict (409).
+        shortcut: the version lives in the MySQL-copy sequence, so with the copy disabled any
+        expected_version above 0 conflicts; upgrade when the copy can be turned off.
         """
         query, update = await self._update(
             "positions", {"position_id": position_id}, data
         )
         query["status"] = {"$in": OPEN_STATUSES}
+        if expected_version is not None:
+            query["_mysql_copy_version"] = (
+                expected_version if expected_version > 0 else {"$exists": False}
+            )
+            query.pop(
+                "$or", None
+            )  # the exact-version guard replaces "older than the new version"
         positions = self._collection("positions")
         try:
             result = await positions.update_one(query, update)
