@@ -25,6 +25,10 @@ SNAP_LATER = datetime(2026, 9, 2, 1, 30, tzinfo=UTC)
 
 def _match(doc, query):
     for key, cond in query.items():
+        if key == "$expr":  # only the "same number of fields" form used by _exact
+            if len(doc) != cond["$eq"][1]:
+                return False
+            continue
         value = doc.get(key)
         if isinstance(cond, dict):
             if "$in" in cond and value not in cond["$in"]:
@@ -57,8 +61,12 @@ class FakeColl:
         return sum(1 for d in self.docs.values() if _match(d, query))
 
     async def replace_one(self, flt, doc, upsert=False):
+        hit = [k for k, d in self.docs.items() if _match(d, flt)]
+        if not hit and not upsert:
+            return SimpleNamespace(matched_count=0)
         self.writes += 1
-        self.docs[flt["_id"]] = dict(doc)
+        self.docs[hit[0] if hit else flt["_id"]] = dict(doc)
+        return SimpleNamespace(matched_count=len(hit))
 
     async def insert_one(self, doc):
         self.writes += 1
@@ -550,3 +558,37 @@ async def test_manifest_records_rows_changed_in_place():
     res = await m.step_manifest(db, _rb_engine(), True, now=SNAP_NOW)
     assert res["changed_in_place_mongo"] == 1
     assert db[m.M_CHANGED].docs["A"]["funding_rate"] == "REFETCH"
+
+
+def _change_after_read(coll, doc_id, field, value):
+    """Make a live write land right after the script reads the doc (check-then-write race)."""
+    orig = coll.find_one
+
+    async def find_one(query):
+        found = await orig(query)
+        if query.get("_id") == doc_id:
+            coll.docs[doc_id][field] = value
+        return found
+
+    coll.find_one = find_one
+
+
+@pytest.mark.asyncio
+async def test_mongo_rollback_delete_keeps_a_doc_written_between_plan_and_delete():
+    db, engine = _rollback_db(), _rb_engine()
+    _change_after_read(db[m.M_LIVE], "B", "funding_rate", "late-live-write")
+    res = await m.step_rollback(db, engine, apply=True, **KW)
+    assert db[m.M_LIVE].docs["B"]["funding_rate"] == "late-live-write"
+    assert "C" not in db[m.M_LIVE].docs
+    assert res["removed_mongo"] == 1
+    assert res["skipped_changed_since_mongo"] == 1
+
+
+@pytest.mark.asyncio
+async def test_mongo_rollback_restore_keeps_a_doc_written_between_read_and_write():
+    db, engine = _overwrite_db("REFETCH"), _rb_engine()
+    _change_after_read(db[m.M_LIVE], "A", "funding_rate", "late-live-write")
+    res = await m.step_rollback(db, engine, apply=True, **KW)
+    assert db[m.M_LIVE].docs["A"]["funding_rate"] == "late-live-write"
+    assert res["restored_in_place_mongo"] == 0
+    assert res["skipped_in_place_mongo"] == 1

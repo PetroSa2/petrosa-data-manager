@@ -4,7 +4,7 @@ The script's SQL is written to run on MySQL and SQLite (4 dialect helpers), so t
 tests execute the real delete, restore and guard statements.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -202,7 +202,23 @@ async def test_snapshot_rerun_is_refused_unless_forced():
     assert db[m.M_META].docs["snapshot"]["snapshot_at"] == SNAP
     assert db[m.M_PRE].docs == pre_before
     assert _count(engine, m.PRE) == 2
+    _put(engine, 7, BTC, "after-first-snapshot")
     res = await m.step_snapshot(db, engine, True, force=True)
     assert "stopped" not in res
-    assert db[m.M_META].docs["snapshot"]["snapshot_at"] != SNAP
-    assert SNAP_NOW - timedelta(days=1) < SNAP  # keeps SNAP_NOW used and sane
+    assert db[m.M_META].docs["snapshot"]["snapshot_at"] > SNAP  # a new, later time
+    assert _count(engine, m.PRE) == 5  # rows 1-4 and the new row 7
+
+
+@pytest.mark.asyncio
+async def test_quarantine_rerun_stops_when_live_holds_rows_the_copy_lacks():
+    engine = _engine()
+    for i in range(524):
+        _put(engine, i + 1, m.BAD, "x")
+    # a partial quarantine copy: 520 of 524 rows, inside the 5% band
+    m._mysql_copy(engine, m.LIVE, m.QUAR, f"symbol='{m.BAD}' AND id<=520")
+    db = FakeDb()
+    db[m.M_QUAR] = FakeColl({"_id": f"r{i}", "symbol": m.BAD} for i in range(900))
+    res = await m.step_quarantine(db, engine, True)
+    assert "counts more than 5%" in res["stopped"]
+    assert _count(engine, m.LIVE, f"symbol='{m.BAD}'") == 524
+    assert _count(engine, m.QUAR) == 520

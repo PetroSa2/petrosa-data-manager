@@ -147,6 +147,12 @@ async def _mongo_copy(
             await dst.insert_one(doc)
 
 
+def _exact(doc: dict[str, Any]) -> dict[str, Any]:
+    """Filter that matches only a doc equal to ``doc``: every field, and no extra field."""
+    size = {"$size": {"$objectToArray": "$$ROOT"}}
+    return {**doc, "$expr": {"$eq": [size, len(doc)]}}
+
+
 async def _ids(coll: Any, query: dict[str, Any]) -> list[Any]:
     return [d["_id"] async for d in coll.find(query, {"_id": 1})]
 
@@ -561,7 +567,7 @@ async def step_rollback(
         return {"stopped": "no backfill manifest; rollback refused"}
     full_ids = set(await _ids(db[M_FULL_BAK], {}))
     # delete a manifest row only while live still equals the refetch copy
-    mongo_cand: list[Any] = []
+    mongo_cand: list[dict[str, Any]] = []
     skipped_del_mongo = 0
     async for copy in db[M_MANIFEST].find({}):
         if copy["_id"] in full_ids:
@@ -570,7 +576,7 @@ async def step_rollback(
         if live_doc is None:
             continue
         if live_doc == copy:
-            mongo_cand.append(copy["_id"])
+            mongo_cand.append(copy)
         else:
             skipped_del_mongo += 1
     same_m = _equal_cols(engine, "l", "m")
@@ -608,8 +614,12 @@ async def step_rollback(
         live = await db[M_LIVE].find_one({"_id": written["_id"]})
         before = await db[M_PRE].find_one({"_id": written["_id"]})
         if live == written and before is not None:
-            await db[M_LIVE].replace_one({"_id": written["_id"]}, before)
-            restored_mongo += 1
+            # the expected value is in the filter, so a write since the read is not lost
+            res = await db[M_LIVE].replace_one(_exact(written), before)
+            if res.matched_count == 1:
+                restored_mongo += 1
+            else:
+                skipped_mongo += 1
         else:
             skipped_mongo += 1
     skipped_mysql = 0
@@ -626,7 +636,12 @@ async def step_rollback(
             f"REPLACE INTO {LIVE} SELECT p.* FROM {PRE} p "  # noqa: S608
             f"JOIN {LIVE} l ON l.id=p.id JOIN {CHANGED} c ON c.id=p.id WHERE {same}",
         )
-    removed_mongo = await _delete_ids(db[M_LIVE], mongo_cand, {})
+    removed_mongo = 0
+    for copy in mongo_cand:
+        # delete only while the whole doc still equals the refetch copy
+        removed = (await db[M_LIVE].delete_many(_exact(copy))).deleted_count
+        removed_mongo += removed
+        skipped_del_mongo += 1 - removed
     removed_mysql = _sql(
         engine,
         f"DELETE FROM {LIVE} WHERE id IN (SELECT m.id FROM {MANIFEST} m "  # noqa: S608
@@ -636,6 +651,7 @@ async def step_rollback(
     ).rowcount
     return {
         **plan,
+        "skipped_changed_since_mongo": skipped_del_mongo,  # includes writes since plan
         "restored_in_place_mongo": restored_mongo,
         "skipped_in_place_mongo": skipped_mongo,
         "skipped_in_place_mysql": skipped_mysql,
