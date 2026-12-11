@@ -256,6 +256,7 @@ class DataManagerApp:
             "positions",
             "strategy_positions",
             "pending_entries",
+            "pending_writes",
             "daily_pnl",
             "signals",
             "health_metrics",

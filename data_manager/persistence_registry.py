@@ -128,6 +128,10 @@ REGISTRY: dict[str, PersistenceSpec] = {
         reason="entries awaiting protective SL/TP legs, written by tradeengine through the "
         "data-manager API (#915); open rows are live state, done/dropped rows expire after 7 days"
     ),
+    "pending_writes": operational(
+        reason="position writes queued by tradeengine through the data-manager API (#1055); pending and "
+        "claimed rows are live state, acked and failed rows expire after 30 days"
+    ),
     "trading_state_mysql_sequences": operational(
         reason="per-row MySQL copy version counters for trading state; must outlive "
         "the rows they version, so the TTL index never trips"
@@ -416,6 +420,11 @@ def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
     if collection == "pending_entries":
         # Stamped only when a row turns done or dropped, so an open entry never expires (tradeengine#915).
         return TTLPolicy("_ttl_done_at", 7 * 86400, {"_ttl_done_at": {"$exists": True}})
+    if collection == "pending_writes":
+        # Stamped only when a row turns acked or failed, so a pending or leased row never expires (#1055).
+        return TTLPolicy(
+            "_ttl_done_at", 30 * 86400, {"_ttl_done_at": {"$exists": True}}
+        )
     if collection in _STATE_COLLECTIONS or collection.startswith(
         _STATE_COLLECTION_PREFIXES
     ):
