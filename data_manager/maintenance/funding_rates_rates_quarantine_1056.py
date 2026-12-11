@@ -179,8 +179,30 @@ def _scalar(engine: Any, text: str, **params: Any) -> int:
         return int(conn.execute(sa.text(text), params).scalar() or 0)
 
 
+def _mysql(engine: Any) -> bool:
+    """True on MySQL. The tests run the same SQL on SQLite, which differs in 4 spots."""
+    return bool(engine.dialect.name == "mysql")
+
+
+def _insert_ignore(engine: Any) -> str:
+    return "INSERT IGNORE" if _mysql(engine) else "INSERT OR IGNORE"
+
+
+def _null_safe_eq(engine: Any) -> str:
+    return "<=>" if _mysql(engine) else "IS"
+
+
 def _table_exists(engine: Any, table: str) -> bool:
     schema, name = table.split(".")
+    if not _mysql(engine):
+        return (
+            _scalar(
+                engine,
+                f"SELECT COUNT(*) FROM {schema}.sqlite_master WHERE name=:n",  # noqa: S608
+                n=name,
+            )
+            > 0
+        )
     return (
         _scalar(
             engine,
@@ -193,23 +215,50 @@ def _table_exists(engine: Any, table: str) -> bool:
     )
 
 
+def _create_like(engine: Any, dst: str) -> None:
+    if _mysql(engine):
+        _sql(engine, f"CREATE TABLE IF NOT EXISTS {dst} LIKE {LIVE}")  # noqa: S608
+    else:  # SQLite: copy the DDL so the primary key survives and INSERT OR IGNORE dedupes
+        schema, name = LIVE.split(".")
+        with engine.connect() as conn:
+            ddl = conn.execute(
+                sa.text(f"SELECT sql FROM {schema}.sqlite_master WHERE name=:n"),  # noqa: S608
+                {"n": name},
+            ).scalar()
+        _sql(
+            engine,
+            ddl.replace(f"CREATE TABLE {name}", f"CREATE TABLE IF NOT EXISTS {dst}", 1),
+        )
+
+
 def _mysql_copy(engine: Any, src: str, dst: str, where: str) -> None:
-    _sql(engine, f"CREATE TABLE IF NOT EXISTS {dst} LIKE {LIVE}")  # noqa: S608
-    _sql(engine, f"INSERT IGNORE INTO {dst} SELECT * FROM {src} WHERE {where}")  # noqa: S608
+    _create_like(engine, dst)
+    _sql(
+        engine, f"{_insert_ignore(engine)} INTO {dst} SELECT * FROM {src} WHERE {where}"
+    )  # noqa: S608
 
 
 def _equal_cols(engine: Any, a: str, b: str) -> str:
     """SQL condition: every column of table alias a equals alias b (NULL-safe)."""
     schema, name = LIVE.split(".")
     with engine.connect() as conn:
-        rows = conn.execute(
-            sa.text(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema=:s AND table_name=:n ORDER BY ordinal_position"
-            ),
-            {"s": schema, "n": name},
-        ).fetchall()
-    return " AND ".join(f"{a}.`{r[0]}` <=> {b}.`{r[0]}`" for r in rows) or "1=0"
+        if _mysql(engine):
+            rows = conn.execute(
+                sa.text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema=:s AND table_name=:n ORDER BY ordinal_position"
+                ),
+                {"s": schema, "n": name},
+            ).fetchall()
+        else:
+            rows = [
+                (r[1],)
+                for r in conn.execute(
+                    sa.text(f"PRAGMA {schema}.table_info({name})")
+                ).fetchall()
+            ]
+    op = _null_safe_eq(engine)
+    return " AND ".join(f"{a}.`{r[0]}` {op} {b}.`{r[0]}`" for r in rows) or "1=0"
 
 
 def _mysql_bad(engine: Any, table: str = LIVE) -> int:
@@ -274,9 +323,26 @@ async def step_backup(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
     return res
 
 
+async def _quarantine_resumable(db: Any, engine: Any, c: dict[str, Any]) -> bool:
+    """A rerun after a half-finished quarantine: both copies are complete and the live
+    stores hold no 'rates' rows that the copies lack, so the rest can be removed."""
+    if not _table_exists(engine, QUAR):
+        return False
+    q_mongo = await db[M_QUAR].count_documents({"symbol": BAD})
+    q_mysql = _mysql_bad(engine, QUAR)
+    return (
+        within_tolerance(q_mongo, EXPECT_MONGO)
+        and within_tolerance(q_mysql, EXPECT_MYSQL)
+        and c["mongo_rates"] <= q_mongo
+        and c["mysql_rates"] <= q_mysql
+    )
+
+
 async def step_quarantine(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
     c = await step_counts(db, engine, _ts(DEFAULT_SINCE))
-    if not (c["mongo_ok"] and c["mysql_ok"]):
+    if not (c["mongo_ok"] and c["mysql_ok"]) and not await _quarantine_resumable(
+        db, engine, c
+    ):
         return {"stopped": "counts more than 5% off expectation", **c}
     if not apply:
         return {"dry_run": True, **c}
@@ -310,7 +376,8 @@ async def step_quarantine(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
     removed_mongo = await _delete_ids(live, mongo_ids, {"symbol": BAD})
     removed_mysql = _sql(
         engine,
-        f"DELETE l FROM {LIVE} l JOIN {QUAR} q ON l.id=q.id WHERE l.symbol=:s",  # noqa: S608
+        f"DELETE FROM {LIVE} WHERE symbol=:s "  # noqa: S608
+        f"AND id IN (SELECT q.id FROM {QUAR} q)",
         s=BAD,
     ).rowcount
     return {
@@ -344,7 +411,9 @@ def step_verify(engine: Any, since: datetime) -> dict[str, Any]:
     return out
 
 
-async def step_snapshot(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
+async def step_snapshot(
+    db: Any, engine: Any, apply: bool, force: bool = False
+) -> dict[str, Any]:
     """Run right before the refetch Job: record every real-symbol row that exists now."""
     real = {"symbol": {"$in": list(SYMBOLS)}}
     plan = {
@@ -356,6 +425,12 @@ async def step_snapshot(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
     }
     if not apply:
         return {"dry_run": True, **plan}
+    if not force and await db[M_META].find_one({"_id": "snapshot"}):
+        return {
+            "stopped": "a snapshot exists; a rerun would overwrite the pre-refetch "
+            "state and snapshot_at. Pass --force-snapshot to replace it",
+            **plan,
+        }
     snapshot_at = datetime.now(UTC)
     await _mongo_copy(db[M_LIVE], db[M_PRE], real, overwrite=True)
     _mysql_copy(engine, LIVE, PRE, f"symbol IN ({_SYM_LIST})")
@@ -441,16 +516,16 @@ async def step_manifest(
             {"_id": {"$in": changed_ids[i : i + CHUNK]}},
             overwrite=True,
         )
-    _sql(engine, f"CREATE TABLE IF NOT EXISTS {CHANGED} LIKE {LIVE}")  # noqa: S608
+    _create_like(engine, CHANGED)
     _sql(
         engine,
-        f"INSERT IGNORE INTO {CHANGED} SELECT l.* FROM {LIVE} l "  # noqa: S608
+        f"{_insert_ignore(engine)} INTO {CHANGED} SELECT l.* FROM {LIVE} l "  # noqa: S608
         f"JOIN {PRE} p ON l.id=p.id WHERE NOT ({same})",
     )
-    _sql(engine, f"CREATE TABLE IF NOT EXISTS {MANIFEST} LIKE {LIVE}")  # noqa: S608
+    _create_like(engine, MANIFEST)
     _sql(
         engine,
-        f"INSERT IGNORE INTO {MANIFEST} SELECT l.* FROM {LIVE} l "  # noqa: S608
+        f"{_insert_ignore(engine)} INTO {MANIFEST} SELECT l.* FROM {LIVE} l "  # noqa: S608
         f"LEFT JOIN {PRE} p ON l.id=p.id WHERE p.id IS NULL "
         f"AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo AND l.timestamp<=:hi",
         lo=_naive(LAST_OLD_RECORD),
@@ -485,12 +560,26 @@ async def step_rollback(
     ):
         return {"stopped": "no backfill manifest; rollback refused"}
     full_ids = set(await _ids(db[M_FULL_BAK], {}))
-    mongo_cand = [i for i in await _ids(db[M_MANIFEST], {}) if i not in full_ids]
-    mysql_cand = _scalar(
-        engine,
-        f"SELECT COUNT(*) FROM {LIVE} l JOIN {MANIFEST} m ON l.id=m.id "  # noqa: S608
-        f"LEFT JOIN {FULL_BAK} b ON l.id=b.id WHERE b.id IS NULL",
+    # delete a manifest row only while live still equals the refetch copy
+    mongo_cand: list[Any] = []
+    skipped_del_mongo = 0
+    async for copy in db[M_MANIFEST].find({}):
+        if copy["_id"] in full_ids:
+            continue
+        live_doc = await db[M_LIVE].find_one({"_id": copy["_id"]})
+        if live_doc is None:
+            continue
+        if live_doc == copy:
+            mongo_cand.append(copy["_id"])
+        else:
+            skipped_del_mongo += 1
+    same_m = _equal_cols(engine, "l", "m")
+    absent = (
+        f"FROM {LIVE} l JOIN {MANIFEST} m ON l.id=m.id "  # noqa: S608
+        f"LEFT JOIN {FULL_BAK} b ON l.id=b.id WHERE b.id IS NULL"
     )
+    mysql_cand = _scalar(engine, f"SELECT COUNT(*) {absent} AND {same_m}")  # noqa: S608
+    skipped_del_mysql = _scalar(engine, f"SELECT COUNT(*) {absent}") - mysql_cand  # noqa: S608
     plan = {
         "mongo_quarantine_to_restore": await db[M_QUAR].count_documents({}),
         "mysql_quarantine_to_restore": _scalar(engine, f"SELECT COUNT(*) FROM {QUAR}")  # noqa: S608
@@ -498,6 +587,8 @@ async def step_rollback(
         else 0,
         "mongo_to_delete": len(mongo_cand),
         "mysql_to_delete": mysql_cand,
+        "skipped_changed_since_mongo": skipped_del_mongo,
+        "skipped_changed_since_mysql": skipped_del_mysql,
     }
     if len(mongo_cand) > max_delete or mysql_cand > max_delete:
         return {"stopped": f"delete plan above --max-delete {max_delete}", **plan}
@@ -509,7 +600,7 @@ async def step_rollback(
     await _mongo_copy(db[M_BAD_BAK], db[M_LIVE], {}, overwrite=False)
     for table in (QUAR, BAK):
         if _table_exists(engine, table):
-            _sql(engine, f"INSERT IGNORE INTO {LIVE} SELECT * FROM {table}")  # noqa: S608
+            _sql(engine, f"{_insert_ignore(engine)} INTO {LIVE} SELECT * FROM {table}")  # noqa: S608
     # rows the refetch overwrote in place: put the snapshot value back, but only
     # while the live row still equals what the refetch wrote
     restored_mongo = skipped_mongo = 0
@@ -538,8 +629,10 @@ async def step_rollback(
     removed_mongo = await _delete_ids(db[M_LIVE], mongo_cand, {})
     removed_mysql = _sql(
         engine,
-        f"DELETE l FROM {LIVE} l JOIN {MANIFEST} m ON l.id=m.id "  # noqa: S608
-        f"LEFT JOIN {FULL_BAK} b ON l.id=b.id WHERE b.id IS NULL",
+        f"DELETE FROM {LIVE} WHERE id IN (SELECT m.id FROM {MANIFEST} m "  # noqa: S608
+        f"LEFT JOIN {FULL_BAK} b ON m.id=b.id WHERE b.id IS NULL) "
+        f"AND EXISTS (SELECT 1 FROM {MANIFEST} m WHERE m.id={LIVE}.id "
+        f"AND {_equal_cols(engine, LIVE, 'm')})",
     ).rowcount
     return {
         **plan,
@@ -568,6 +661,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--apply", action="store_true", help="write; default is dry-run")
     p.add_argument("--since", default=DEFAULT_SINCE)
     p.add_argument("--confirm-rollback", action="store_true")
+    p.add_argument("--force-snapshot", action="store_true")
     p.add_argument("--max-delete", type=int, default=5000)
     return p
 
@@ -590,7 +684,7 @@ async def _main(args: argparse.Namespace) -> int:
         elif args.step == "quarantine":
             res = await step_quarantine(db, engine, args.apply)
         elif args.step == "snapshot":
-            res = await step_snapshot(db, engine, args.apply)
+            res = await step_snapshot(db, engine, args.apply, args.force_snapshot)
         elif args.step == "manifest":
             res = await step_manifest(db, engine, args.apply)
         elif args.step == "verify":

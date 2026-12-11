@@ -111,6 +111,7 @@ class FakeEngine:
         self.default = default
         self.rows = []
         self.sql = []
+        self.dialect = SimpleNamespace(name="mysql")
 
     def connect(self):
         return _Conn(self)
@@ -207,7 +208,7 @@ async def test_quarantine_deletes_only_copied_ids():
     assert list(db[m.M_LIVE].docs) == ["late"]
     delete_sql = [s for s in engine.sql if s.lstrip().upper().startswith("DELETE")]
     assert len(delete_sql) == 1
-    assert "JOIN" in delete_sql[0]
+    assert "id IN (SELECT q.id FROM" in delete_sql[0]
 
 
 def _rollback_db():
@@ -223,7 +224,7 @@ def _rollback_db():
             {"_id": "L", "symbol": sym, "timestamp": T_IN},
         ]
     )
-    db[m.M_MANIFEST] = FakeColl([{"_id": "B"}, {"_id": "C"}])
+    db[m.M_MANIFEST] = FakeColl([dict(db[m.M_LIVE].docs[k]) for k in ("B", "C")])
     db[m.M_FULL_BAK] = FakeColl([{"_id": "A"}, {"_id": "D"}, {"_id": "q1"}])
     db[m.M_QUAR] = FakeColl(
         [{"_id": "q1", "symbol": m.BAD}, {"_id": "q2", "symbol": m.BAD}]
@@ -265,6 +266,7 @@ async def test_rollback_restores_exactly_and_deletes_only_absent_rows():
     assert len(delete_sql) == 1
     assert "b.id IS NULL" in delete_sql[0]
     assert "funding_rates_manifest_1056" in delete_sql[0]
+    assert "EXISTS" in delete_sql[0]
 
 
 @pytest.mark.asyncio
