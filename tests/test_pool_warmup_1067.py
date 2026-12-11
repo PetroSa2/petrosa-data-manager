@@ -186,7 +186,7 @@ async def test_reconnect_restarts_the_60s_window_and_log_window(monkeypatch):
 
 def test_fail_open_logged_again_for_a_new_window(caplog):
     client = _client("timed_out")
-    manager = api_module.db_manager
+    manager = cast(Any, api_module.db_manager)
     manager._warmup_started_at = 100.0
     with caplog.at_level("WARNING"):
         client.get("/health/readiness")
