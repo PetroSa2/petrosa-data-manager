@@ -92,7 +92,7 @@ class TestConnectDisconnect:
             assert analytics_call.kwargs["socketTimeoutMS"] == 5000
 
             lease_call = Cli.call_args_list[2]
-            assert lease_call.kwargs["maxPoolSize"] == 2
+            assert lease_call.kwargs["maxPoolSize"] == 4
             assert lease_call.kwargs["serverSelectionTimeoutMS"] == 5000
             assert lease_call.kwargs["connectTimeoutMS"] == 5000
             assert lease_call.kwargs["socketTimeoutMS"] == 5000

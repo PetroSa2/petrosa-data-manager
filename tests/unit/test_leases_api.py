@@ -24,7 +24,7 @@ class FakeRepository:
             "fencing_token": 1,
         }
 
-    async def renew(self, name, owner, ttl):
+    async def renew(self, name, owner, ttl, fencing_token=None):
         return None
 
     async def release(self, name, owner):
@@ -264,7 +264,7 @@ async def test_lease_get_and_renew_are_not_blocked_by_heavy_analytics(monkeypatc
         async def get(self, _name):
             return lease
 
-        async def renew(self, _name, _owner, _ttl):
+        async def renew(self, _name, _owner, _ttl, _token=None):
             return lease
 
     monkeypatch.setattr(leases, "_repo", lambda: ResponsiveRepository())
@@ -372,3 +372,121 @@ async def test_lease_get_cache_expires(monkeypatch):
     await leases.get("leader:data-manager")
 
     assert calls == 2
+
+
+class _StallThenFast:
+    """First call stalls; later calls answer at once (te#875)."""
+
+    def __init__(self, fail_first=False):
+        self.calls = 0
+        self.fail_first = fail_first
+
+    async def _answer(self, value):
+        self.calls += 1
+        if self.calls == 1:
+            await asyncio.sleep(5)
+            if self.fail_first:
+                raise RuntimeError("stalled connection")
+        return value
+
+    async def renew(self, name, owner, ttl, fencing_token=None):
+        self.token_seen = fencing_token
+        return await self._answer(
+            {
+                "name": name,
+                "owner": owner,
+                "expires_at": datetime.now(UTC) + timedelta(seconds=ttl),
+                "fencing_token": 7,
+            }
+        )
+
+    async def get(self, name):
+        return await self._answer(
+            {
+                "name": name,
+                "owner": "pod-a",
+                "expires_at": datetime.now(UTC) + timedelta(seconds=30),
+                "fencing_token": 7,
+            }
+        )
+
+    async def acquire(self, name, owner, ttl):
+        return await self._answer(
+            {
+                "acquired": True,
+                "name": name,
+                "owner": owner,
+                "expires_at": datetime.now(UTC) + timedelta(seconds=ttl),
+                "fencing_token": 1,
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_stalled_get_is_hedged_past_the_shared_read(monkeypatch):
+    repo = _StallThenFast()
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    leases._lease_get_cache.clear()
+    started = perf_counter()
+    result = await leases.get("tradeengine-leader")
+    leases._lease_get_cache.clear()
+    assert result["owner"] == "pod-a"
+    assert repo.calls == 2
+    assert perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_acquire_is_never_hedged(monkeypatch):
+    repo = _StallThenFast()
+    repo.calls = 0
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    task = asyncio.ensure_future(
+        leases.acquire(
+            "tradeengine-leader", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert repo.calls == 1
+    task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_fast_get_sends_no_hedge(monkeypatch):
+    repo = _StallThenFast()
+    repo.calls = 1
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    leases._lease_get_cache.clear()
+    result = await leases.get("tradeengine-leader")
+    leases._lease_get_cache.clear()
+    assert result["owner"] == "pod-a"
+    assert repo.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_hedge_survives_failed_first_get(monkeypatch):
+    repo = _StallThenFast(fail_first=True)
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    leases._lease_get_cache.clear()
+    result = await leases.get("tradeengine-leader")
+    leases._lease_get_cache.clear()
+    assert result["fencing_token"] == 7
+
+
+@pytest.mark.asyncio
+async def test_stalled_renew_is_never_hedged_and_passes_token(monkeypatch):
+    repo = _StallThenFast()
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    task = asyncio.ensure_future(
+        leases.renew(
+            "tradeengine-leader",
+            leases.LeaseRequest(owner="pod-a", ttl_seconds=30, fencing_token=7),
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert repo.calls == 1
+    assert repo.token_seen == 7
+    task.cancel()

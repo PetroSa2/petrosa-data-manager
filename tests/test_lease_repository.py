@@ -134,3 +134,20 @@ def test_collection_rejects_missing_isolated_database():
     with pytest.raises(RuntimeError, match="isolated lease database") as raised:
         LeaseRepository(SimpleNamespace(db={"service_leases": object()}))._collection()
     assert "isolated lease database" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_renew_with_old_fencing_token_is_refused():
+    collection = SimpleNamespace(find_one_and_update=AsyncMock(return_value=None))
+    repo = _repo(collection)
+    assert await repo.renew("x", "pod-a", 10, fencing_token=3) is None
+    query = collection.find_one_and_update.call_args.args[0]
+    assert query["fencing_token"] == 3
+    assert query["owner"] == "pod-a"
+
+
+@pytest.mark.asyncio
+async def test_renew_without_token_does_not_filter_on_it():
+    collection = SimpleNamespace(find_one_and_update=AsyncMock(return_value=None))
+    await _repo(collection).renew("x", "pod-a", 10)
+    assert "fencing_token" not in collection.find_one_and_update.call_args.args[0]
