@@ -1,6 +1,7 @@
 """te#931: PATCH /positions/{id}?expected_version= is a compare-and-set; without it nothing changes."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
@@ -13,8 +14,8 @@ from data_manager.db.repositories.trading_state_repository import TradingStateRe
 @pytest.fixture
 def db(monkeypatch):
     monkeypatch.setenv("PETROSA_TRADING_MYSQL_COPY_ENABLED", "true")
-    database = AsyncMongoMockClient().d931
-    mongo = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
+    database: Any = AsyncMongoMockClient().d931
+    mongo: Any = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
     real = TradingStateRepository(None, mongo)
     monkeypatch.setattr(module, "_repo", lambda: real)
     monkeypatch.setattr(module, "_schedule_mysql_copy", lambda *args: None)
