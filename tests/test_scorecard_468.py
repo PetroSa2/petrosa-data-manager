@@ -231,6 +231,37 @@ def test_the_keep_kill_contract():
     assert out["B"]["net_r"] == ["2"]
 
 
+def _plan_round(exit_, **kw):
+    # entry 100, qty 1, stop 10% -> planned loss 10
+    rows = _round_rows("A", 100, exit_, 0, position_id="p1", **kw)
+    return _scored(rows, stops={"p1": D("0.1")})[0][0]
+
+
+def test_loss_above_twice_the_plan_is_flagged_with_planned_loss_and_ratio():
+    r = _plan_round(79)  # loses 21 > 2 x 10
+    assert r.loss_exceeds_plan is True
+    assert r.planned_loss == D("10") and r.loss_plan_ratio == D("2.1")
+    out = strategy_net_r([r])["strategies"]["A"]
+    assert out["loss_exceeds_plan_rounds"] == 1
+    assert out["oversized_loss_rounds"][0]["loss_plan_ratio"] == "2.1"
+    assert metrics([r], 1)["loss_exceeds_plan_rounds"] == 1
+
+
+def test_loss_at_the_2x_boundary_or_below_and_a_profit_are_not_flagged():
+    assert _plan_round(80).loss_exceeds_plan is False  # exactly 2x
+    assert _plan_round(95).loss_exceeds_plan is False
+    win = _plan_round(110)
+    assert win.loss_exceeds_plan is False and win.loss_plan_ratio == D("0")
+
+
+def test_a_round_without_a_stop_is_planned_stop_unknown_never_flagged():
+    scored, _ = _scored(_round_rows("A", 100, 50, 0))
+    assert scored[0].loss_exceeds_plan is None and scored[0].loss_plan_ratio is None
+    out = strategy_net_r(scored)["strategies"]["A"]
+    assert out["loss_exceeds_plan_rounds"] == 0
+    assert out["planned_stop_unknown_rounds"] == 1
+
+
 # --- intervals and evaluation --------------------------------------------------------------------
 
 
