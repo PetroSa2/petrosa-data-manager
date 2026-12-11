@@ -91,3 +91,13 @@ async def test_without_expected_version_behaviour_is_unchanged(db):
     assert "version" not in result
     result = await module.patch_position("p1", _doc(pnl=2.0))
     assert (await _row(db))["pnl"] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_get_with_version_matches_patch_response(db):
+    await _seed(db)
+    assert (await module.get_position("p1", include_version=True))["version"] == 0
+    patched = await module.patch_position("p1", _doc(pnl=1.0), 0)
+    got = await module.get_position("p1", include_version=True)
+    assert got["version"] == patched["version"] == 1
+    assert "version" not in await module.get_position("p1")

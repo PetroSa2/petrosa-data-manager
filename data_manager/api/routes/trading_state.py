@@ -523,10 +523,14 @@ async def close_by_side(body: TradingDocument):
 
 @router.get("/positions/{position_id}")
 @_database_errors_as_503
-async def get_position(position_id: str):
-    doc = await _repo().get_position(position_id)
+async def get_position(position_id: str, include_version: bool = False):
+    repo = _repo()
+    doc = await repo.get_position(position_id)
     if not doc:
         raise HTTPException(status_code=404, detail="position not found")
+    if include_version:
+        # The durable write version a PATCH ?expected_version= compares against (te#931).
+        doc = {**doc, "version": await repo.get_position_version(position_id)}
     return doc
 
 
