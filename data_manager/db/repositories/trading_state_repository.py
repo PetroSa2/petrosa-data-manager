@@ -157,6 +157,63 @@ class TradingStateRepository(BaseRepository):
                 {"_id": sequence_id, "version": version}, {"$inc": {"version": -1}}
             )
 
+    async def get_audit(self, collection: str, audit_id: str) -> dict[str, Any] | None:
+        """One audit record by id (dm#1050); None when absent."""
+        doc = await self._collection(collection).find_one({"_id": audit_id})
+        return dict(doc) if doc else None
+
+    async def insert_audit(self, collection: str, record: dict[str, Any]) -> None:
+        """Insert-only audit record keyed by ``_id``; DuplicateKeyError when it exists (dm#1050)."""
+        await self._collection(collection).insert_one(record)
+
+    async def delete_audit(self, collection: str, audit_id: str) -> None:
+        await self._collection(collection).delete_one({"_id": audit_id})
+
+    async def correct_closed_position(
+        self,
+        position_id: str,
+        data: dict[str, Any],
+        expected_before: dict[str, Any] | None = None,
+    ) -> bool:
+        """Set P&L fields on a closed row whose P&L is still unknown (dm#1050).
+
+        The eligibility rule is in the update_one filter, so the check and the write are one atomic step and a
+        concurrent writer is never overwritten. Same sequence handling as patch_open_position: the bump is taken
+        back when nothing matched. False when the row is no longer eligible.
+        """
+        query, update = await self._update(
+            "positions", {"position_id": position_id}, data
+        )
+        query["status"] = "closed"
+        query["$and"] = [{"$or": [{"pnl_unknown": True}, {"pnl": None}]}]
+        # The row must still hold the values the audit saw, so a later PUT is never overwritten.
+        query.update(expected_before or {})
+        try:
+            result = await self._collection("positions").update_one(query, update)
+        except DuplicateKeyError as exc:
+            await self._undo_sequence("positions", position_id, update)
+            raise TradingStateConflictError("newer trading state write; retry") from exc
+        if result.matched_count:
+            return True
+        await self._undo_sequence("positions", position_id, update)
+        return False
+
+    async def adjust_daily_pnl(
+        self, date: str, expected_current: float, after: float
+    ) -> bool:
+        """Set daily_pnl to ``after`` only while it still equals ``expected_current`` (dm#1050 compare-and-set)."""
+        query, update = await self._update(
+            "daily_pnl",
+            {"date": date},
+            {"daily_pnl": after, "updated_at": datetime.now(UTC)},
+        )
+        query["daily_pnl"] = expected_current
+        result = await self._collection("daily_pnl").update_one(query, update)
+        if result.matched_count:
+            return True
+        await self._undo_sequence("daily_pnl", date, update)
+        return False
+
     async def close_position(self, position_id: str, data: dict[str, Any]) -> bool:
         query, update = await self._update(
             "positions", {"position_id": position_id}, {**data, "status": "closed"}

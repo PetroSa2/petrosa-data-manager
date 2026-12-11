@@ -177,6 +177,12 @@ REGISTRY: dict[str, PersistenceSpec] = {
     "cio_gate_decisions": operational(
         reason="CIO gate decision log (dm#1046); 7-day operational window, no MySQL copy"
     ),
+    "position_corrections": operational(
+        reason="audit of closed-row P&L corrections (dm#1050); no TTL, MySQL copy is a follow-up"
+    ),
+    "daily_pnl_adjustments": operational(
+        reason="audit of past-day daily_pnl adjustments (dm#1050); no TTL, MySQL copy is a follow-up"
+    ),
     "llm_call_records": durable(
         mysql_table="llm_call_records",
         key="request_id+attempt_no",
@@ -330,6 +336,8 @@ _STATE_COLLECTIONS = frozenset(
         "exchange_positions",
         "strategy_positions",
         "position_contributions",
+        "position_corrections",
+        "daily_pnl_adjustments",
     }
 )
 
