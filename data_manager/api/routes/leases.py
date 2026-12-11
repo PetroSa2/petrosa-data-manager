@@ -58,7 +58,8 @@ _lease_get_lock = asyncio.Lock()
 class LeaseRequest(BaseModel):
     owner: str = Field(..., min_length=1)
     ttl_seconds: int = Field(..., ge=1, le=300)
-    # Optional on renew: when given, only that generation of the lease is renewed.
+    # Required on renew (te#934), ignored on acquire: only that generation of
+    # the lease is renewed.
     fencing_token: int | None = Field(default=None, ge=0)
 
 
@@ -437,12 +438,17 @@ async def renew(
     http_request: Request = cast(Request, None),
 ) -> dict[str, Any]:
     name = _validate_name(name)
+    fencing_token = request.fencing_token
+    if fencing_token is None:
+        lease_ops_total.labels(op="renew", result="no_token").inc()
+        raise HTTPException(
+            status_code=422,
+            detail={"renewed": False, "error": "fencing_token is required on renew"},
+        )
     lease = await _run(
         http_request,
         "renew",
-        lambda: _repo().renew(
-            name, request.owner, request.ttl_seconds, request.fencing_token
-        ),
+        lambda: _repo().renew(name, request.owner, request.ttl_seconds, fencing_token),
         lambda result: "renew_failed" if result is None else None,
     )
     _invalidate_get_cache(name)
