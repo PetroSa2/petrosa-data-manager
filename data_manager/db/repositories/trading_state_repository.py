@@ -170,7 +170,10 @@ class TradingStateRepository(BaseRepository):
         await self._collection(collection).delete_one({"_id": audit_id})
 
     async def correct_closed_position(
-        self, position_id: str, data: dict[str, Any]
+        self,
+        position_id: str,
+        data: dict[str, Any],
+        expected_before: dict[str, Any] | None = None,
     ) -> bool:
         """Set P&L fields on a closed row whose P&L is still unknown (dm#1050).
 
@@ -183,6 +186,8 @@ class TradingStateRepository(BaseRepository):
         )
         query["status"] = "closed"
         query["$and"] = [{"$or": [{"pnl_unknown": True}, {"pnl": None}]}]
+        # The row must still hold the values the audit saw, so a later PUT is never overwritten.
+        query.update(expected_before or {})
         try:
             result = await self._collection("positions").update_one(query, update)
         except DuplicateKeyError as exc:

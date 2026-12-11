@@ -152,6 +152,7 @@ async def test_lost_row_write_after_audit_is_finished_by_retry(db, client):
         {
             "_id": "p1:backfill_927",
             "evidence": BODY["evidence"],
+            "before": {"exit_price": None, "pnl": None, "pnl_unknown": True},
             "after": {
                 "exit_price": 101.5,
                 "pnl": -1.5,
@@ -339,3 +340,32 @@ async def test_adjustment_replay_with_other_reason_or_evidence_is_409(
     assert _adjust(client).json()["verdict"] == "applied"
     assert _adjust(client, **change).status_code == 409
     assert await db.daily_pnl_adjustments.count_documents({}) == 1
+
+
+@pytest.mark.asyncio
+async def test_replay_with_row_changed_after_audit_is_409(db, client):
+    """A PUT changed the exit price after the audit was written: the replay must not overwrite it."""
+    await _seed(db, pnl=None, exit_price=None)
+    await db.position_corrections.insert_one(
+        {
+            "_id": "p1:backfill_927",
+            "evidence": BODY["evidence"],
+            "before": {"exit_price": None, "pnl": None, "pnl_unknown": True},
+            "after": {
+                "exit_price": 101.5,
+                "pnl": -1.5,
+                "pnl_after_fees": -1.6,
+                "final_commission": 0.1,
+                "fee_status": "exchange",
+                "fee_asset": "USDT",
+                "pnl_unknown": False,
+            },
+        }
+    )
+    await db.positions.update_one(
+        {"position_id": "p1"}, {"$set": {"exit_price": 99.0, "final_commission": 0.5}}
+    )
+    assert _post(client).status_code == 409
+    row = await _row(db)
+    assert row["exit_price"] == 99.0 and row["pnl_unknown"] is True
+    assert await db.trading_state_mysql_sequences.count_documents({}) == 0

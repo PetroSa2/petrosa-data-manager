@@ -184,10 +184,13 @@ async def correct_position_pnl(
             raise HTTPException(
                 status_code=409, detail="concurrent correction; retry"
             ) from exc
-    if not await repo.correct_closed_position(position_id, after):
+    audited_before = prior["before"] if prior is not None else before
+    if not await repo.correct_closed_position(position_id, after, audited_before):
         if not applied_before:
             await repo.delete_audit(POSITION_AUDIT, audit_id)
-        raise HTTPException(status_code=409, detail="position P&L is already known")
+        raise HTTPException(
+            status_code=409, detail="position changed or P&L is already known"
+        )
     _schedule_mysql_copy()
     _log(
         "position_pnl_correction",
