@@ -472,7 +472,11 @@ def test_job_run_between_sees_the_00_08_16_05_runs():
     assert m.job_run_between(day + timedelta(hours=7), day + timedelta(hours=9))
     assert not m.job_run_between(day + timedelta(hours=1), day + timedelta(hours=2))
     assert not m.job_run_between(
-        day + timedelta(hours=8, minutes=5), day + timedelta(hours=9)
+        day + timedelta(hours=8, minutes=31), day + timedelta(hours=9)
+    )
+    # a late start still counts as busy
+    assert m.job_run_between(
+        day + timedelta(hours=8, minutes=20), day + timedelta(hours=9)
     )
     assert m.job_run_between(
         day + timedelta(hours=20), day + timedelta(days=1, hours=1)
@@ -531,6 +535,7 @@ async def test_rollback_leaves_a_live_update_after_the_refetch_alone():
     res = await m.step_rollback(db, engine, apply=True, **KW)
     assert res["restored_in_place_mongo"] == 0
     assert res["skipped_in_place_mongo"] == 1
+    assert "skipped_in_place_mysql" in res
     assert db[m.M_LIVE].docs["A"]["funding_rate"] == "LIVE-UPDATE"
 
 

@@ -16,7 +16,7 @@ Steps (``python -m data_manager.maintenance.funding_rates_rates_quarantine_1056 
               snapshot_at (print it; pass it as the Job's --end-date)
   manifest    right after the Job: record the rows that are new since the
               snapshot and dated after the last old record up to snapshot_at.
-              Refuses if a 00/08/16:05 funding job run fell after snapshot_at,
+              Refuses if a funding job window (00/08/16, :00 to :30) overlaps the time after snapshot_at,
               because that run could have written rows of its own.
   rollback    merge quarantine and backup 'rates' rows back (insert missing
               only), put rows the refetch overwrote in place back from the
@@ -110,12 +110,15 @@ def max_gap_hours(times: list[datetime]) -> float:
 
 
 def job_run_between(start: datetime, end: datetime) -> bool:
-    """True when a regular funding job run (00/08/16:05 UTC) fell in (start, end]."""
+    """True when [start, end] overlaps a funding job window, (hh:00, hh:30] on 00/08/16 UTC.
+
+    The CronJob fires at hh:05 but can start late or retry, so the whole half hour is busy.
+    """
     day = start.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     while day <= end:
         for hour in JOB_HOURS:
-            fire = day.replace(hour=hour, minute=5)
-            if start < fire <= end:
+            opens = day.replace(hour=hour, minute=0)
+            if start < opens + timedelta(minutes=30) and end > opens:
                 return True
         day += timedelta(days=1)
     return False
@@ -518,8 +521,15 @@ async def step_rollback(
             restored_mongo += 1
         else:
             skipped_mongo += 1
+    skipped_mysql = 0
     if _table_exists(engine, CHANGED):
         same = _equal_cols(engine, "l", "c")
+        matching = _scalar(
+            engine,
+            f"SELECT COUNT(*) FROM {PRE} p JOIN {LIVE} l ON l.id=p.id "  # noqa: S608
+            f"JOIN {CHANGED} c ON c.id=p.id WHERE {same}",
+        )
+        skipped_mysql = _scalar(engine, f"SELECT COUNT(*) FROM {CHANGED}") - matching  # noqa: S608
         _sql(
             engine,
             f"REPLACE INTO {LIVE} SELECT p.* FROM {PRE} p "  # noqa: S608
@@ -535,6 +545,7 @@ async def step_rollback(
         **plan,
         "restored_in_place_mongo": restored_mongo,
         "skipped_in_place_mongo": skipped_mongo,
+        "skipped_in_place_mysql": skipped_mysql,
         "removed_mongo": removed_mongo,
         "removed_mysql": removed_mysql,
     }
