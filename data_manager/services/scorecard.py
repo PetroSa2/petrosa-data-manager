@@ -121,9 +121,9 @@ class ScoredRound:
     def loss_exceeds_plan(self) -> bool | None:
         """True when the net loss is above LOSS_PLAN_MULTIPLE x the planned loss (entry notional x stop
         distance); False at or below it or on a profit; None (``planned_stop_unknown``) with no stored stop."""
-        return plan_fields(self.net, self.entry_notional, self.stop_fraction)[
-            "loss_exceeds_plan"
-        ]
+        if self.planned_loss is None:
+            return None
+        return -self.net > LOSS_PLAN_MULTIPLE * self.planned_loss
 
     @property
     def loss_plan_ratio(self) -> Decimal | None:
