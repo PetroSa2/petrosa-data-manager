@@ -18,6 +18,9 @@ UNTIL = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 STARTED = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
 T_IN = datetime(2026, 9, 1, tzinfo=UTC)
 T_OLD = datetime(2026, 8, 1, tzinfo=UTC)
+SNAP = datetime(2026, 9, 2, 1, 0, tzinfo=UTC)
+SNAP_NOW = datetime(2026, 9, 2, 2, 0, tzinfo=UTC)
+SNAP_LATER = datetime(2026, 9, 2, 1, 30, tzinfo=UTC)
 
 
 def _match(doc, query):
@@ -43,6 +46,12 @@ class FakeColl:
     async def find(self, query, projection=None):
         for doc in [d for d in self.docs.values() if _match(d, query)]:
             yield dict(doc)
+
+    async def find_one(self, query):
+        for doc in self.docs.values():
+            if _match(doc, query):
+                return dict(doc)
+        return None
 
     async def count_documents(self, query):
         return sum(1 for d in self.docs.values() if _match(d, query))
@@ -112,7 +121,7 @@ class FakeEngine:
         return [
             s
             for s in self.sql
-            if s.lstrip().upper().startswith(("CREATE", "INSERT", "DELETE"))
+            if s.lstrip().upper().startswith(("CREATE", "INSERT", "DELETE", "REPLACE"))
         ]
 
 
@@ -332,7 +341,14 @@ async def test_manifest_records_only_rows_new_since_snapshot():
     db = _rollback_db()
     db[m.M_MANIFEST] = FakeColl()
     db[m.M_PRE] = FakeColl([{"_id": "A"}, {"_id": "D"}, {"_id": "L"}])
-    res = await m.step_manifest(db, _rb_engine(), True)
+    db[m.M_META] = FakeColl([{"_id": "snapshot", "snapshot_at": SNAP}])
+    # dated after snapshot_at, so it cannot come from the Job
+    db[m.M_LIVE].docs["N"] = {
+        "_id": "N",
+        "symbol": m.SYMBOLS[0],
+        "timestamp": SNAP_LATER,
+    }
+    res = await m.step_manifest(db, _rb_engine(), True, now=SNAP_NOW)
     assert res["manifest_mongo"] == 2
     assert set(db[m.M_MANIFEST].docs) == {"B", "C"}
 
@@ -343,9 +359,12 @@ async def test_manifest_needs_a_snapshot_and_dry_run_writes_nothing():
     res = await m.step_manifest(db, _rb_engine(), True)
     assert "stopped" in res
     db[m.M_PRE] = FakeColl([{"_id": "A"}])
+    res = await m.step_manifest(db, _rb_engine(), True)
+    assert "snapshot_at not recorded" in res["stopped"]
+    db[m.M_META] = FakeColl([{"_id": "snapshot", "snapshot_at": SNAP}])
     db[m.M_MANIFEST] = FakeColl()
     engine = _rb_engine()
-    res = await m.step_manifest(db, engine, False)
+    res = await m.step_manifest(db, engine, False, now=SNAP_NOW)
     assert res["dry_run"] is True
     assert engine.writes() == []
     assert db[m.M_MANIFEST].docs == {}
@@ -446,3 +465,56 @@ def test_main_runs_each_step_and_exit_codes(monkeypatch, capsys):
     assert _run_main(monkeypatch, ["quarantine"], _rates_db(), FakeEngine()) == 0
     assert _run_main(monkeypatch, ["rollback"], _rollback_db(), _rb_engine()) == 0
     assert _run_main(monkeypatch, ["counts"], _rates_db(), FakeEngine(), uri="") == 2
+
+
+def test_job_run_between_sees_the_00_08_16_05_runs():
+    day = datetime(2026, 9, 2, tzinfo=UTC)
+    assert m.job_run_between(day + timedelta(hours=7), day + timedelta(hours=9))
+    assert not m.job_run_between(day + timedelta(hours=1), day + timedelta(hours=2))
+    assert not m.job_run_between(
+        day + timedelta(hours=8, minutes=5), day + timedelta(hours=9)
+    )
+    assert m.job_run_between(
+        day + timedelta(hours=20), day + timedelta(days=1, hours=1)
+    )
+
+
+@pytest.mark.asyncio
+async def test_manifest_refused_when_a_job_run_fell_after_snapshot():
+    db = _rollback_db()
+    db[m.M_MANIFEST] = FakeColl()
+    db[m.M_PRE] = FakeColl([{"_id": "A"}])
+    db[m.M_META] = FakeColl([{"_id": "snapshot", "snapshot_at": SNAP}])
+    engine = _rb_engine()
+    res = await m.step_manifest(db, engine, True, now=SNAP + timedelta(hours=8))
+    assert "funding job run" in res["stopped"]
+    assert db[m.M_MANIFEST].docs == {}
+    assert engine.writes() == []
+
+
+@pytest.mark.asyncio
+async def test_snapshot_apply_records_snapshot_at():
+    db = _rollback_db()
+    res = await m.step_snapshot(db, _rb_engine(), True)
+    assert (
+        db[m.M_META].docs["snapshot"]["snapshot_at"].isoformat() == res["snapshot_at"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_rows_the_refetch_overwrote_in_place():
+    db, engine = _rollback_db(), _rb_engine()
+    sym = m.SYMBOLS[0]
+    db[m.M_LIVE].docs["A"]["funding_rate"] = "NEW"
+    db[m.M_FULL_BAK].docs["A"] = {
+        "_id": "A",
+        "symbol": sym,
+        "timestamp": T_IN,
+        "funding_rate": "OLD",
+    }
+    db[m.M_LIVE].docs["A"]["timestamp"] = T_IN
+    res = await m.step_rollback(db, engine, apply=True, **KW)
+    assert res["restored_in_place_mongo"] == 1
+    assert db[m.M_LIVE].docs["A"]["funding_rate"] == "OLD"
+    assert "L" in db[m.M_LIVE].docs
+    assert any(s.lstrip().startswith("REPLACE INTO") for s in engine.sql)

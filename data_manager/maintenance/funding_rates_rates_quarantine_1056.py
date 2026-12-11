@@ -12,15 +12,23 @@ Steps (``python -m data_manager.maintenance.funding_rates_rates_quarantine_1056 
   quarantine  copy 'rates' rows to *_quarantine_1056, check every row landed,
               then delete only those copied ids from the live store
   verify      per symbol: records, per-day rate, max gap (hours), 'rates' left
-  snapshot    right before the refetch Job: record every real-symbol row
-  manifest    right after the Job: record the rows that were not in the snapshot
+  snapshot    right before the refetch Job: record every real-symbol row and
+              snapshot_at (print it; pass it as the Job's --end-date)
+  manifest    right after the Job: record the rows that are new since the
+              snapshot and dated after the last old record up to snapshot_at.
+              Refuses if a 00/08/16:05 funding job run fell after snapshot_at,
+              because that run could have written rows of its own.
   rollback    merge quarantine and backup 'rates' rows back (insert missing
-              only) and delete only the rows listed in the manifest. Refuses
-              without a manifest or full backup; --apply also needs
-              --confirm-rollback; refuses above --max-delete rows.
+              only), restore rows the refetch overwrote in place from the full
+              backup, and delete only manifest rows absent from the full
+              backup. Refuses without a manifest or full backup; --apply also
+              needs --confirm-rollback; refuses above --max-delete rows.
 
-Shortcut: a live-job row that is new during the Job window lands in the manifest;
-keep the Job away from the :05 run and the 00/08/16 funding times.
+Proof for the manifest: the Job runs with --end-date = snapshot_at, so every row
+it writes is dated at or before snapshot_at. With no live run after snapshot_at,
+a new row in (last old record, snapshot_at] can only come from the refetch.
+Rows the refetch overwrote in place were already in the snapshot and so are not
+in the manifest; rollback puts them back from the full backup.
 
 The side collections are listed in ``persistence_registry.NO_TTL_COLLECTIONS``
 so no TTL index lands on them. A later step drops all side tables by hand.
@@ -33,7 +41,7 @@ import asyncio
 import logging
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
@@ -71,6 +79,8 @@ M_FULL_BAK = "funding_rates_full_bak_1056"
 M_QUAR = "funding_rates_quarantine_1056"
 M_PRE = "funding_rates_pre_1056"
 M_MANIFEST = "funding_rates_manifest_1056"
+M_META = "funding_rates_meta_1056"
+JOB_HOURS = (0, 8, 16)  # the regular funding job fires at hh:05 on these hours
 TOLERANCE = 0.05
 EXPECT_MONGO = 900
 EXPECT_MYSQL = 524
@@ -93,6 +103,18 @@ def max_gap_hours(times: list[datetime]) -> float:
         for a, b in zip(ordered, ordered[1:], strict=False)
     ]
     return max(gaps, default=0.0)
+
+
+def job_run_between(start: datetime, end: datetime) -> bool:
+    """True when a regular funding job run (00/08/16:05 UTC) fell in (start, end]."""
+    day = start.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= end:
+        for hour in JOB_HOURS:
+            fire = day.replace(hour=hour, minute=5)
+            if start < fire <= end:
+                return True
+        day += timedelta(days=1)
+    return False
 
 
 def _ts(value: str) -> datetime:
@@ -313,33 +335,57 @@ async def step_snapshot(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
     }
     if not apply:
         return {"dry_run": True, **plan}
+    snapshot_at = datetime.now(UTC)
     await _mongo_copy(db[M_LIVE], db[M_PRE], real, overwrite=True)
     _mysql_copy(engine, LIVE, PRE, f"symbol IN ({_SYM_LIST})")
+    await db[M_META].replace_one(
+        {"_id": "snapshot"},
+        {"_id": "snapshot", "snapshot_at": snapshot_at},
+        upsert=True,
+    )
     return {
         **plan,
+        "snapshot_at": snapshot_at.isoformat(),
         "pre_mongo": await db[M_PRE].count_documents({}),
         "pre_mysql": _scalar(engine, f"SELECT COUNT(*) FROM {PRE}"),  # noqa: S608
     }
 
 
-async def step_manifest(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
+async def step_manifest(
+    db: Any, engine: Any, apply: bool, now: datetime | None = None
+) -> dict[str, Any]:
     """Run after the refetch Job: record the rows that were not there at snapshot time."""
     if not _table_exists(engine, PRE) or await db[M_PRE].count_documents({}) == 0:
         return {"stopped": "no pre-refetch snapshot; run snapshot before the Job"}
+    meta = await db[M_META].find_one({"_id": "snapshot"})
+    if not meta:
+        return {"stopped": "snapshot_at not recorded; run snapshot before the Job"}
+    snapshot_at = meta["snapshot_at"]
+    if snapshot_at.tzinfo is None:
+        snapshot_at = snapshot_at.replace(tzinfo=UTC)
+    if job_run_between(snapshot_at, now or datetime.now(UTC)):
+        return {
+            "stopped": "a funding job run fell after snapshot_at; manifest not built",
+            "snapshot_at": snapshot_at.isoformat(),
+        }
     pre_ids = set(await _ids(db[M_PRE], {}))
     new_ids = [
         i
         for i in await _ids(
             db[M_LIVE],
-            {"symbol": {"$in": list(SYMBOLS)}, "timestamp": {"$gt": LAST_OLD_RECORD}},
+            {
+                "symbol": {"$in": list(SYMBOLS)},
+                "timestamp": {"$gt": LAST_OLD_RECORD, "$lte": snapshot_at},
+            },
         )
         if i not in pre_ids
     ]
     new_mysql = _scalar(
         engine,
         f"SELECT COUNT(*) FROM {LIVE} l LEFT JOIN {PRE} p ON l.id=p.id "  # noqa: S608
-        f"WHERE p.id IS NULL AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo",
+        f"WHERE p.id IS NULL AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo AND l.timestamp<=:hi",
         lo=_naive(LAST_OLD_RECORD),
+        hi=_naive(snapshot_at),
     )
     plan = {"manifest_mongo": len(new_ids), "manifest_mysql": new_mysql}
     if not apply:
@@ -356,8 +402,9 @@ async def step_manifest(db: Any, engine: Any, apply: bool) -> dict[str, Any]:
         engine,
         f"INSERT IGNORE INTO {MANIFEST} SELECT l.* FROM {LIVE} l "  # noqa: S608
         f"LEFT JOIN {PRE} p ON l.id=p.id WHERE p.id IS NULL "
-        f"AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo",
+        f"AND l.symbol IN ({_SYM_LIST}) AND l.timestamp>:lo AND l.timestamp<=:hi",
         lo=_naive(LAST_OLD_RECORD),
+        hi=_naive(snapshot_at),
     )
     return {
         **plan,
@@ -412,13 +459,30 @@ async def step_rollback(
     for table in (QUAR, BAK):
         if _table_exists(engine, table):
             _sql(engine, f"INSERT IGNORE INTO {LIVE} SELECT * FROM {table}")  # noqa: S608
+    # rows the refetch overwrote in place: put the backed-up values back
+    restored_mongo = 0
+    async for doc in db[M_FULL_BAK].find({"symbol": {"$in": list(SYMBOLS)}}):
+        current = await db[M_LIVE].find_one({"_id": doc["_id"]})
+        if current is not None and current != doc:
+            await db[M_LIVE].replace_one({"_id": doc["_id"]}, doc)
+            restored_mongo += 1
+    _sql(
+        engine,
+        f"REPLACE INTO {LIVE} SELECT b.* FROM {FULL_BAK} b "  # noqa: S608
+        f"JOIN {LIVE} l ON l.id=b.id WHERE b.symbol IN ({_SYM_LIST})",
+    )
     removed_mongo = await _delete_ids(db[M_LIVE], mongo_cand, {})
     removed_mysql = _sql(
         engine,
         f"DELETE l FROM {LIVE} l JOIN {MANIFEST} m ON l.id=m.id "  # noqa: S608
         f"LEFT JOIN {FULL_BAK} b ON l.id=b.id WHERE b.id IS NULL",
     ).rowcount
-    return {**plan, "removed_mongo": removed_mongo, "removed_mysql": removed_mysql}
+    return {
+        **plan,
+        "restored_in_place_mongo": restored_mongo,
+        "removed_mongo": removed_mongo,
+        "removed_mysql": removed_mysql,
+    }
 
 
 def _parser() -> argparse.ArgumentParser:
