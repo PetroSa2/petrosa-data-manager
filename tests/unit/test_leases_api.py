@@ -372,3 +372,117 @@ async def test_lease_get_cache_expires(monkeypatch):
     await leases.get("leader:data-manager")
 
     assert calls == 2
+
+
+class _StallThenFast:
+    """First call stalls; later calls answer at once (te#875)."""
+
+    def __init__(self, fail_first=False):
+        self.calls = 0
+        self.fail_first = fail_first
+
+    async def _answer(self, value):
+        self.calls += 1
+        if self.calls == 1:
+            await asyncio.sleep(5)
+            if self.fail_first:
+                raise RuntimeError("stalled connection")
+        return value
+
+    async def renew(self, name, owner, ttl):
+        return await self._answer(
+            {
+                "name": name,
+                "owner": owner,
+                "expires_at": datetime.now(UTC) + timedelta(seconds=ttl),
+                "fencing_token": 7,
+            }
+        )
+
+    async def get(self, name):
+        return await self._answer(
+            {
+                "name": name,
+                "owner": "pod-a",
+                "expires_at": datetime.now(UTC) + timedelta(seconds=30),
+                "fencing_token": 7,
+            }
+        )
+
+    async def acquire(self, name, owner, ttl):
+        return await self._answer(
+            {
+                "acquired": True,
+                "name": name,
+                "owner": owner,
+                "expires_at": datetime.now(UTC) + timedelta(seconds=ttl),
+                "fencing_token": 1,
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_stalled_renew_is_hedged_and_answers_fast(monkeypatch):
+    repo = _StallThenFast()
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    started = perf_counter()
+    result = await leases.renew(
+        "tradeengine-leader", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+    )
+    assert result["renewed"] is True
+    assert repo.calls == 2
+    assert perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_stalled_get_is_hedged_past_the_shared_read(monkeypatch):
+    repo = _StallThenFast()
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    leases._lease_get_cache.clear()
+    started = perf_counter()
+    result = await leases.get("tradeengine-leader")
+    leases._lease_get_cache.clear()
+    assert result["owner"] == "pod-a"
+    assert repo.calls == 2
+    assert perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_fast_renew_sends_no_hedge(monkeypatch):
+    repo = _StallThenFast()
+    repo.calls = 1  # first call already used, so this one answers at once
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    result = await leases.renew(
+        "tradeengine-leader", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+    )
+    assert result["renewed"] is True
+    assert repo.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_hedge_survives_failed_first_attempt(monkeypatch):
+    repo = _StallThenFast(fail_first=True)
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    result = await leases.renew(
+        "tradeengine-leader", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+    )
+    assert result["fencing_token"] == 7
+
+
+@pytest.mark.asyncio
+async def test_acquire_is_never_hedged(monkeypatch):
+    repo = _StallThenFast()
+    repo.calls = 0
+    monkeypatch.setattr(leases, "_repo", lambda: repo)
+    monkeypatch.setattr(leases, "_LEASE_HEDGE_AFTER_SECONDS", 0.05)
+    task = asyncio.ensure_future(
+        leases.acquire(
+            "tradeengine-leader", leases.LeaseRequest(owner="pod-a", ttl_seconds=30)
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert repo.calls == 1
+    task.cancel()
