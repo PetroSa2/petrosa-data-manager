@@ -65,7 +65,27 @@ def operational(
     )
 
 
+#: dm#1056: one-off side copies of funding_rates. They must never expire, so the 30-day default
+#: ``_ttl_inserted_at`` index must not land on them. Dropped by hand about 30 days after the backfill.
+NO_TTL_COLLECTIONS = frozenset(
+    {
+        "funding_rates_bak_1056",
+        "funding_rates_full_bak_1056",
+        "funding_rates_quarantine_1056",
+        "funding_rates_pre_1056",
+        "funding_rates_manifest_1056",
+        "funding_rates_meta_1056",
+        "funding_rates_changed_1056",
+    }
+)
+
 REGISTRY: dict[str, PersistenceSpec] = {
+    **{
+        name: operational(
+            reason="dm#1056 one-off funding backup/quarantine copy; no TTL, dropped by hand"
+        )
+        for name in sorted(NO_TTL_COLLECTIONS)
+    },
     "report_cache": transient_only(reason="recomputable CIO report response cache"),
     "signals": durable(
         mysql_table="signals",
@@ -361,6 +381,8 @@ def ttl_policy_for_collection(collection: str) -> TTLPolicy | None:
     """Return the retention contract for a registered application collection."""
 
     if entry_for_collection(collection) is None:
+        return None
+    if collection in NO_TTL_COLLECTIONS:
         return None
     if collection == "intents":
         return TTLPolicy("received_at", constants.INTENTS_TTL_SECONDS)

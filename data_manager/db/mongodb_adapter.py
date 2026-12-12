@@ -33,7 +33,10 @@ import constants
 from data_manager.db.base_adapter import BaseAdapter, DatabaseError
 from data_manager.db.write_result import WriteResult
 from data_manager.observability.mongo_metrics import AtlasCommandListener
-from data_manager.persistence_registry import ttl_policy_for_collection
+from data_manager.persistence_registry import (
+    NO_TTL_COLLECTIONS,
+    ttl_policy_for_collection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1439,6 +1442,8 @@ class MongoDBAdapter(BaseAdapter):
             database = self.client[database_name]
             for collection in await database.list_collection_names():
                 policy = ttl_policy_for_collection(collection)
+                if policy is None and collection in NO_TTL_COLLECTIONS:
+                    continue  # registered on purpose without TTL (dm#1056)
                 if policy is None:
                     # Heal the rest first, then raise below so the component stays
                     # down and the retry continues (#989).
