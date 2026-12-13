@@ -24,7 +24,7 @@ except ImportError:
     UTC = timezone.utc  # noqa: UP017
 
 from fastapi import APIRouter, HTTPException, Query
-from prometheus_client import Gauge, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 from pydantic import BaseModel
 from pymongo.errors import NetworkTimeout, PyMongoError
 
@@ -201,6 +201,51 @@ STRATEGY_PERFORMANCE_DURATION = Histogram(
     "data_manager_strategy_performance_duration_seconds",
     "Strategy performance response duration",
 )
+
+EXCHANGE_HISTORY_READS = Counter(
+    "data_manager_exchange_history_reads_total",
+    "Completed shared exchange history reads by outcome",
+    ["outcome"],
+)
+EXCHANGE_HISTORY_READ_SECONDS = Histogram(
+    "data_manager_exchange_history_read_seconds",
+    "Elapsed time of the shared exchange history read",
+)
+
+
+def _record_shared_read(
+    finished: asyncio.Task[Any], source_id: int, started: float
+) -> None:
+    """Log and count one finished shared read. Never raises (it runs in a done-callback)."""
+    try:
+        elapsed = monotonic() - started
+        snapshots = 0
+        error_type = "none"
+        if finished.cancelled():
+            outcome = "cancelled"
+        else:
+            failure = finished.exception()  # also marks it retrieved
+            if failure is None:
+                outcome = "ok"
+                snapshots = len(finished.result()[1].get("snapshots", []))
+            else:
+                outcome = "error"
+                error_type = type(failure).__name__
+        EXCHANGE_HISTORY_READS.labels(outcome=outcome).inc()
+        EXCHANGE_HISTORY_READ_SECONDS.observe(elapsed)
+        log = logger.warning if outcome == "error" else logger.info
+        log(
+            "exchange_history shared read done outcome=%s elapsed_ms=%d "
+            "source=%s snapshots=%d error_type=%s",
+            outcome,
+            int(elapsed * 1000),
+            source_id,
+            snapshots,
+            error_type,
+        )
+    except Exception:  # noqa: BLE001 - instrumentation must not break the loop
+        pass
+
 
 _REPLAY_BUDGET_ENV = "DATA_MANAGER_CIO_CONTEXT_FETCH_TIMEOUT_S"
 _REPLAY_BUDGET_FRACTION = 0.8
@@ -741,15 +786,7 @@ async def _load_synthetic_exits(
             # only when it ends, so the next request joins it and its result fills the cache (#1074).
             if _EXCHANGE_HISTORY_IN_FLIGHT.get(mysql_source_id) is finished:
                 del _EXCHANGE_HISTORY_IN_FLIGHT[mysql_source_id]
-            if not finished.cancelled():
-                failure = finished.exception()  # also marks it retrieved
-                if failure is not None:
-                    logger.warning(
-                        "performance: exchange_history background read failed "
-                        "exception=%s elapsed=%.3fs",
-                        type(failure).__name__,
-                        monotonic() - read_started,
-                    )
+            _record_shared_read(finished, mysql_source_id, read_started)
 
         history_task.add_done_callback(_forget)
     if fresh is not None:

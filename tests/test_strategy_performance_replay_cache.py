@@ -1080,7 +1080,10 @@ async def test_failed_background_read_is_logged_with_type_and_elapsed(
 
     messages = [r.getMessage() for r in caplog.records]
     assert any(
-        "background read failed exception=RuntimeError elapsed=" in m for m in messages
+        "shared read done outcome=error" in m
+        and "error_type=RuntimeError" in m
+        and "elapsed_ms=" in m
+        for m in messages
     )
 
 
