@@ -31,6 +31,25 @@ OPEN_STATUSES = ("pending", "claimed")
 TERMINAL_STATUSES = ("acked", "failed")
 
 
+def open_filter(now: datetime) -> dict[str, Any]:
+    """Rows that count as open: pending, or claimed unless the lease ran out at the attempt cap.
+
+    The claim path parks that last kind as failed, so it is not stuck. One definition for every open query.
+    """
+    return {
+        "$or": [
+            {"status": "pending"},
+            {
+                "status": "claimed",
+                "$or": [
+                    {"attempts": {"$lt": MAX_ATTEMPTS}},
+                    {"lease_expires_at": {"$gte": now}},
+                ],
+            },
+        ]
+    }
+
+
 def canonical_json(value: Any) -> str:
     """One byte string per value: sorted keys, no spaces, non-ASCII kept."""
     return json.dumps(
@@ -113,6 +132,25 @@ class PendingWriteRepository(BaseRepository):
                 ) from None
             return self._public(existing) or {}, False
 
+    async def oldest_open_created_at(
+        self, now: datetime | None = None
+    ) -> datetime | None:
+        """created_at of the oldest open row, or None when none is open."""
+        doc = await self._collection().find_one(
+            open_filter(now or datetime.now(UTC)),
+            projection={"created_at": 1},
+            sort=[("created_at", ASCENDING)],
+        )
+        return doc.get("created_at") if doc else None
+
+    async def open_count(self, now: datetime | None = None) -> int:
+        """Number of open rows."""
+        return int(
+            await self._collection().count_documents(
+                open_filter(now or datetime.now(UTC))
+            )
+        )
+
     async def claim(self, owner: str, limit: int) -> list[dict[str, Any]]:
         """Lease up to ``limit`` rows for 60 s, oldest first. Each claim bumps the row's fencing token.
 
@@ -180,20 +218,7 @@ class PendingWriteRepository(BaseRepository):
         now = datetime.now(UTC)
         cursor = self._collection().aggregate(
             [
-                {
-                    "$match": {
-                        "$or": [
-                            {"status": "pending"},
-                            {
-                                "status": "claimed",
-                                "$or": [
-                                    {"attempts": {"$lt": MAX_ATTEMPTS}},
-                                    {"lease_expires_at": {"$gte": now}},
-                                ],
-                            },
-                        ]
-                    }
-                },
+                {"$match": open_filter(now)},
                 {"$group": {"_id": "$position_id", "open": {"$sum": 1}}},
                 {"$sort": {"_id": 1}},
                 {"$limit": limit + 1},
