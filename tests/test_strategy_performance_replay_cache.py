@@ -980,9 +980,7 @@ async def test_failed_exchange_history_read_leaves_no_cache_and_retries(
 
 
 @pytest.mark.asyncio
-async def test_version_change_refreshes_once_and_stale_copy_serves_meanwhile(
-    replay_environment, monkeypatch
-):
+async def test_version_change_refreshes_once(replay_environment):
     history, _fills, _calls, history_reads = replay_environment
     await analysis._load_synthetic_exits("alpha")
     first = analysis._EXCHANGE_HISTORY_CACHE
@@ -1001,3 +999,109 @@ async def test_version_change_refreshes_once_and_stale_copy_serves_meanwhile(
     assert refreshed is not None
     assert refreshed is not first
     assert refreshed[1][2] == 2
+
+
+async def _expire_cache_then_slow_read(monkeypatch, replay_environment, age):
+    """Prime the cache, make it ``age`` s old, then make the next read slow."""
+    await analysis._load_synthetic_exits("alpha")
+    analysis._EXCHANGE_HISTORY_CACHE_AT = monotonic() - age
+    _slow_history_environment(monkeypatch, replay_environment, 0.3)
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_serves_while_under_the_max_age(
+    replay_environment, monkeypatch, caplog
+):
+    await _expire_cache_then_slow_read(
+        monkeypatch,
+        replay_environment,
+        analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS + 1,
+    )
+    caplog.set_level("WARNING", logger=analysis.logger.name)
+
+    first = await analysis._load_synthetic_exits("alpha")
+    second = await analysis._load_synthetic_exits("beta")
+    await asyncio.sleep(0.5)
+
+    assert first[1] == 1
+    assert second[1] == 1
+    stale_warnings = [r for r in caplog.records if "stale copy" in r.getMessage()]
+    assert len(stale_warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_older_than_the_max_age_raises_the_timeout(
+    replay_environment, monkeypatch
+):
+    await _expire_cache_then_slow_read(
+        monkeypatch,
+        replay_environment,
+        analysis._EXCHANGE_HISTORY_STALE_MAX_SECONDS + 1,
+    )
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_of_another_source_is_not_served(
+    replay_environment, monkeypatch
+):
+    await _expire_cache_then_slow_read(
+        monkeypatch,
+        replay_environment,
+        analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS + 1,
+    )
+    cached = analysis._EXCHANGE_HISTORY_CACHE
+    assert cached is not None
+    analysis._EXCHANGE_HISTORY_CACHE = (cached[0] + 1, cached[1], cached[2])
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_failed_background_read_is_logged_with_type_and_elapsed(
+    replay_environment, monkeypatch, caplog
+):
+    repo_class = analysis_repo_class()
+
+    def failing(self):
+        raise RuntimeError("mysql down")
+
+    monkeypatch.setattr(repo_class, "round_exchange_history_with_version", failing)
+    caplog.set_level("WARNING", logger=analysis.logger.name)
+
+    with pytest.raises(RuntimeError):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "background read failed exception=RuntimeError elapsed=" in m for m in messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_fresh_cache_starts_no_task(replay_environment, monkeypatch):
+    await analysis._load_synthetic_exits("alpha")
+    created: list[str] = []
+    real_create_task = asyncio.create_task
+
+    def spy(coro, *args, **kwargs):
+        created.append(coro.__qualname__)
+        return real_create_task(coro, *args, **kwargs)
+
+    monkeypatch.setattr(analysis.asyncio, "create_task", spy)
+
+    await analysis._load_synthetic_exits("beta")
+
+    assert not [name for name in created if "read_history" in name]
+
+
+def test_exchange_history_budgets_are_pinned():
+    assert analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS == 60.0
+    assert analysis._EXCHANGE_HISTORY_STALE_MAX_SECONDS == 600.0
+    assert analysis._PERFORMANCE_OVERLAY_TIMEOUT_SECONDS == 0.01
