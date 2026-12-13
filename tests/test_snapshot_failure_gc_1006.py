@@ -1,5 +1,7 @@
 """Named snapshot read failure, sooner retry and GC pause log (#1006)."""
 
+import asyncio
+import gc
 import logging
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +35,7 @@ async def test_timeout_logs_class_name_and_retries_after_ten_seconds(
     last_good = {"x": 1}
     monkeypatch.setattr(analysis, "monotonic", clock)
     monkeypatch.setattr(analysis, "_ground_truth_snapshot_cache", (0.0, last_good))
+    monkeypatch.setattr(analysis, "_ground_truth_snapshot_lock", asyncio.Lock())
     monkeypatch.setattr(analysis, "StrategyStatsSnapshotStore", _Store)
     db = MagicMock()
     with patch.object(analysis.api_module, "db_manager", db):
@@ -54,15 +57,74 @@ async def test_timeout_logs_class_name_and_retries_after_ten_seconds(
         assert calls == [1]  # retried after about 10 s
 
 
-def test_gc_callback_logs_only_slow_pauses(caplog):
-    cb = elm.make_gc_callback(threshold_ms=200)
+def test_gc_callback_only_queues_and_drain_logs_slow_pauses(caplog):
+    elm._gc_pauses.clear()
+    cb = elm.make_gc_callback()
     ticks = iter([0.0, 0.5, 10.0, 10.05])
-    with patch.object(elm.time, "perf_counter", lambda: next(ticks)):
-        with caplog.at_level(logging.WARNING):
-            cb("start", {"generation": 2})
-            cb("stop", {"generation": 2})
-            assert "GC_PAUSE gen=2 ms=500.0" in caplog.text
-            caplog.clear()
-            cb("start", {"generation": 0})
-            cb("stop", {"generation": 0})
-    assert "GC_PAUSE" not in caplog.text
+    with (
+        patch.object(elm.time, "perf_counter", lambda: next(ticks)),
+        patch.object(elm.GC_PAUSE_MS, "record") as record,
+        caplog.at_level(logging.WARNING),
+    ):
+        cb("start", {"generation": 2})
+        cb("stop", {"generation": 2})
+        cb("start", {"generation": 0})
+        cb("stop", {"generation": 0})
+        assert record.call_count == 0  # nothing touches OTel inside the callback
+        assert "GC_PAUSE" not in caplog.text
+        assert elm.drain_gc_pauses(200) == 2
+    assert record.call_count == 2
+    assert "GC_PAUSE gen=2 ms=500.0" in caplog.text
+    assert "gen=0" not in caplog.text
+
+
+def test_gc_callback_never_raises():
+    cb = elm.make_gc_callback()
+    with patch.object(elm.time, "perf_counter", side_effect=RuntimeError("x")):
+        cb("start", {"generation": 0})
+        cb("stop", {"generation": 0})
+    assert True
+
+
+def test_gc_callback_registered_by_monitor_and_removed():
+    async def run():
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            elm.monitor_event_loop_lag(stop_event=stop, interval_s=0.01)
+        )
+        await asyncio.sleep(0.05)
+        during = len(gc.callbacks)
+        stop.set()
+        await task
+        return during
+
+    before = len(gc.callbacks)
+    during = asyncio.run(run())
+    assert during == before + 1
+    assert len(gc.callbacks) == before
+
+
+@pytest.mark.asyncio
+async def test_concurrent_readers_share_one_failing_read(monkeypatch):
+    clock = _Clock()
+    reads = []
+
+    class SlowFailing:
+        def __init__(self, adapter):
+            pass
+
+        async def latest(self):
+            reads.append(1)
+            await asyncio.sleep(0.05)
+            raise TimeoutError()
+
+    monkeypatch.setattr(analysis, "monotonic", clock)
+    monkeypatch.setattr(analysis, "_ground_truth_snapshot_cache", (0.0, {"x": 1}))
+    monkeypatch.setattr(analysis, "_ground_truth_snapshot_lock", asyncio.Lock())
+    monkeypatch.setattr(analysis, "StrategyStatsSnapshotStore", SlowFailing)
+    with patch.object(analysis.api_module, "db_manager", MagicMock()):
+        results = await asyncio.gather(
+            *(analysis._ground_truth_snapshot() for _ in range(10))
+        )
+    assert len(reads) == 1
+    assert all(r == {"x": 1} for r in results)

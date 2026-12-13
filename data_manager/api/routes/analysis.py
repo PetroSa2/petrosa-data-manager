@@ -1383,14 +1383,32 @@ _GROUND_TRUTH_SNAPSHOT_READ_TIMEOUT_SECONDS = 2.0
 # After a failed read the cache is dated so the next read comes in about this many seconds (#1006).
 _GROUND_TRUTH_SNAPSHOT_RETRY_SECONDS = 10.0
 _ground_truth_snapshot_cache: tuple[float, dict[str, Any] | None] | None = None
+# Single flight: one read at a time; waiters re-check the cache once it is released (#1006).
+_ground_truth_snapshot_lock = asyncio.Lock()
+
+
+def _fresh_ground_truth_snapshot(now: float) -> tuple[bool, dict[str, Any] | None]:
+    cached = _ground_truth_snapshot_cache
+    if cached is not None and now - cached[0] < _GROUND_TRUTH_SNAPSHOT_CACHE_SECONDS:
+        return True, cached[1]
+    return False, None
 
 
 async def _ground_truth_snapshot() -> dict[str, Any] | None:
+    fresh, snapshot = _fresh_ground_truth_snapshot(monotonic())
+    if fresh:
+        return snapshot
+    async with _ground_truth_snapshot_lock:
+        return await _read_ground_truth_snapshot()
+
+
+async def _read_ground_truth_snapshot() -> dict[str, Any] | None:
     global _ground_truth_snapshot_cache
     now = monotonic()
+    fresh, snapshot = _fresh_ground_truth_snapshot(now)
+    if fresh:
+        return snapshot
     cached = _ground_truth_snapshot_cache
-    if cached is not None and now - cached[0] < _GROUND_TRUTH_SNAPSHOT_CACHE_SECONDS:
-        return cached[1]
     adapter = getattr(api_module.db_manager, "mongodb_adapter", None)
     snapshot = cached[1] if cached else None
     cached_at = now
