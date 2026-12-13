@@ -13,7 +13,7 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from typing import Any
 
 from pydantic import BaseModel
@@ -829,21 +829,26 @@ class MySQLAdapter(BaseAdapter):
 
         A float tail past the scale (0.0010999896395939139 into DECIMAL(20,8)) makes MySQL
         warn 1265 'Data truncated' and, in strict mode, reject the row. Rounding here stores
-        the value MySQL would have stored. ints, None, bools, NaN/inf and columns without a
-        scale pass through unchanged.
+        the value MySQL would have stored. Numeric strings are rounded too. ints, None, bools,
+        NaN/inf, non-numeric strings and columns without a scale pass through unchanged.
         """
         scale = getattr(column.type, "scale", None)
         if not isinstance(column.type, Numeric) or scale is None:
             return value
-        if isinstance(value, bool) or not isinstance(value, float | Decimal):
+        if isinstance(value, bool) or not isinstance(value, float | Decimal | str):
             return value
         try:
             # repr() gives the shortest decimal that round-trips the float, not its binary tail.
-            number = Decimal(repr(value)) if isinstance(value, float) else value
-            return number.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
-        except (
-            InvalidOperation
-        ):  # NaN, inf, or more digits than the decimal context holds
+            number = Decimal(repr(value) if isinstance(value, float) else value)
+            if not number.is_finite():
+                return value
+            # MySQL's widest DECIMAL is 65 digits; the default context (28) rejects wide values.
+            return number.quantize(
+                Decimal(1).scaleb(-scale),
+                rounding=ROUND_HALF_UP,
+                context=Context(prec=65),
+            )
+        except InvalidOperation:  # not a number, or too many digits for the column
             return value
 
     @classmethod
