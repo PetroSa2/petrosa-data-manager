@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import types
 from datetime import UTC, datetime, timedelta
-from typing import Any
-from unittest.mock import AsyncMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import constants
+from data_manager.db.repositories.pending_write_repository import (
+    MAX_ATTEMPTS,
+    open_filter,
+)
 from data_manager.main import DataManagerApp
 from data_manager.maintenance import pending_write_age_gauge as gauge
 
@@ -23,6 +28,7 @@ def _reset():
         gauge._oldest_age_seconds = 0.0
         gauge._open_count = 0
         gauge._scrape_errors = 0
+        gauge._last_success_monotonic = time.monotonic()
     yield
 
 
@@ -125,13 +131,218 @@ async def test_repository_queries_open_rows_oldest_first():
     adapter: Any = types.SimpleNamespace(db={"pending_writes": collection})
     repo = PendingWriteRepository(None, adapter)
 
-    assert await repo.oldest_open_created_at() == created
-    assert await repo.open_count() == 2
-    query = {"status": {"$in": ["pending", "claimed"]}}
+    assert await repo.oldest_open_created_at(NOW) == created
+    assert await repo.open_count(NOW) == 2
+    query = open_filter(NOW)
     collection.find_one.assert_awaited_once_with(
         query, projection={"created_at": 1}, sort=[("created_at", ASCENDING)]
     )
     collection.count_documents.assert_awaited_once_with(query)
 
     collection.find_one.return_value = None
-    assert await repo.oldest_open_created_at() is None
+    assert await repo.oldest_open_created_at(NOW) is None
+
+
+@pytest.mark.asyncio
+async def test_open_definition_matches_open_counts_for_an_exhausted_expired_row():
+    now = datetime.now(UTC).replace(microsecond=0)  # open_counts reads the real clock
+    from mongomock_motor import AsyncMongoMockClient
+
+    from data_manager.db.repositories.pending_write_repository import (
+        PendingWriteRepository,
+    )
+
+    db: Any = AsyncMongoMockClient()["dm"]
+    adapter: Any = types.SimpleNamespace(db=db)
+    repo = PendingWriteRepository(None, adapter)
+    rows = db["pending_writes"]
+    old = now - timedelta(hours=2)
+    await rows.insert_many(
+        [
+            # parked by the next claim, so not stuck: must not count
+            {
+                "idempotency_key": "a",
+                "position_id": "p1",
+                "status": "claimed",
+                "attempts": MAX_ATTEMPTS,
+                "lease_expires_at": now - timedelta(seconds=1),
+                "created_at": old,
+            },
+            {
+                "idempotency_key": "b",
+                "position_id": "p2",
+                "status": "claimed",
+                "attempts": MAX_ATTEMPTS,
+                "lease_expires_at": now + timedelta(seconds=30),
+                "created_at": old + timedelta(minutes=10),
+            },
+            {
+                "idempotency_key": "c",
+                "position_id": "p3",
+                "status": "pending",
+                "attempts": 0,
+                "created_at": old + timedelta(minutes=20),
+            },
+            {
+                "idempotency_key": "d",
+                "position_id": "p4",
+                "status": "acked",
+                "attempts": 1,
+                "created_at": old - timedelta(hours=1),
+            },
+        ]
+    )
+    assert await repo.open_count(now) == 2
+    oldest = await repo.oldest_open_created_at(now)
+    assert oldest is not None
+    assert oldest.replace(tzinfo=UTC) == old + timedelta(minutes=10)
+    positions, _ = await repo.open_counts(10)
+    assert sum(positions.values()) == await repo.open_count(now)
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        gauge._observe_oldest_age,
+        gauge._observe_open_count,
+        gauge._observe_scrape_errors,
+        gauge._observe_last_success_age,
+    ],
+)
+def test_callbacks_never_raise_and_return_no_observations_on_failure(callback):
+    class _Broken:
+        def __enter__(self):
+            raise RuntimeError("boom")
+
+        def __exit__(self, *exc):
+            return False
+
+    with patch.object(gauge, "_state_lock", _Broken()):
+        assert list(callback(None)) == []
+
+
+@pytest.mark.asyncio
+async def test_reader_exports_the_four_metrics_with_the_right_values(monkeypatch):
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    await gauge.refresh_pending_write_age(
+        _repo(NOW - timedelta(seconds=700), count=3), now=lambda: NOW
+    )
+    bad = types.SimpleNamespace(
+        oldest_open_created_at=AsyncMock(side_effect=RuntimeError("x")),
+        open_count=AsyncMock(return_value=0),
+    )
+    await gauge.refresh_pending_write_age(bad, now=lambda: NOW)
+    fake_clock = types.SimpleNamespace(
+        monotonic=lambda: gauge._last_success_monotonic + 90
+    )
+    monkeypatch.setattr(gauge, "time", fake_clock)
+
+    monkeypatch.setenv(
+        "OTEL_SDK_DISABLED", "false"
+    )  # tests/conftest.py disables the SDK
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    gauge.create_instruments(provider.get_meter("test"))
+    data = reader.get_metrics_data()
+    assert data is not None
+    exported = {
+        metric.name: cast(Any, metric.data).data_points[0].value
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    assert exported == {
+        "data_manager_pending_writes_oldest_age_seconds": 700.0,
+        "data_manager_pending_writes_open": 3,
+        "data_manager_pending_writes_age_scrape_errors_total": 1,
+        "data_manager_pending_writes_last_success_age_seconds": 90.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_with_no_success_shows_a_growing_last_success_age(
+    monkeypatch,
+):
+    bad = types.SimpleNamespace(
+        oldest_open_created_at=AsyncMock(side_effect=RuntimeError("x")),
+        open_count=AsyncMock(return_value=0),
+    )
+    await gauge.refresh_pending_write_age(bad, now=lambda: NOW)
+    assert _value(gauge._observe_oldest_age) == 0.0
+    fake_clock = types.SimpleNamespace(
+        monotonic=lambda: gauge._last_success_monotonic + 600
+    )
+    monkeypatch.setattr(gauge, "time", fake_clock)
+    assert _value(gauge._observe_last_success_age) == 600.0
+
+
+@pytest.mark.asyncio
+async def test_start_starts_the_task_and_stop_cancels_it():
+    app: Any = DataManagerApp()
+    app._shutdown_event.set()
+    app._start_loop_lag_monitor = MagicMock()
+    app._check_schema_migrations = AsyncMock()
+    app._ensure_mongodb_indexes = AsyncMock()
+    app._start_mysql_server_status_collector = MagicMock()
+    app._wire_route_publishers = MagicMock()
+    app._run_api_server = AsyncMock()
+    app._run_auditor = AsyncMock()
+    app._run_analytics = AsyncMock()
+    app._run_drawdown_scheduler = AsyncMock()
+    app._run_candle_warmup_scheduler = AsyncMock()
+    app._run_ledger_tieout_scheduler = AsyncMock()
+    app._run_mongo_data_size_loop = AsyncMock()
+
+    async def age_loop():
+        await asyncio.Event().wait()
+
+    app._run_pending_write_age_loop = age_loop
+    manager = MagicMock()
+    manager.initialize = AsyncMock()
+    manager.shutdown = AsyncMock()
+    manager.mongodb_adapter = None
+    manager.mysql_adapter = None
+    market_consumer = MagicMock()
+    market_consumer.start = AsyncMock(return_value=False)
+    market_consumer.stop = AsyncMock()
+
+    async def idle(*args, **kwargs):
+        await app._shutdown_event.wait()
+
+    flags = [
+        "ENABLE_REPORT_PRECOMPUTE",
+        "ENABLE_BACKFILLER",
+        "ENABLE_INTENT_CONSUMER",
+        "ENABLE_DECISION_CONSUMER",
+        "ENABLE_ALERT_DISPATCHER",
+        "ENABLE_EXECUTION_EVENTS_CONSUMER",
+        "ENABLE_EXECUTION_EVALUATOR",
+        "ENABLE_AUDIT_EVALUATOR",
+        "ENABLE_PNL_CONSUMER",
+        "ENABLE_MONGO_DATA_SIZE_GAUGE",
+    ]
+    with (
+        patch("data_manager.main.DatabaseManager", return_value=manager),
+        patch("data_manager.main.MarketDataConsumer", return_value=market_consumer),
+        patch("data_manager.main.start_http_server"),
+        patch("data_manager.main.constants.ENABLE_API", True),
+        patch("data_manager.maintenance.klines_mysql_freshness.freshness_loop", idle),
+        patch("data_manager.maintenance.klines_completeness.completeness_loop", idle),
+        patch(
+            "data_manager.maintenance.klines_daily_gaps.daily_completeness_loop", idle
+        ),
+        patch("data_manager.auditor.gap_detector.GapDetector"),
+    ):
+        for flag in flags:
+            patch(f"data_manager.main.constants.{flag}", False).start()
+        try:
+            await app.start()
+            task = app.pending_write_age_task
+            assert task is not None and not task.done()
+            await app.stop()
+        finally:
+            patch.stopall()
+    assert task.cancelled()
+    assert app.pending_write_age_task is None

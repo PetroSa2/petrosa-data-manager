@@ -1934,7 +1934,7 @@ class DataManagerApp:
                     )
                     await refresh_pending_write_age(repo)
                 except Exception as exc:
-                    logger.warning(f"Pending-write age refresh failed: {exc}")
+                    logger.warning("Pending-write age refresh failed: %s", exc)
             try:
                 await asyncio.sleep(REFRESH_INTERVAL_SECONDS)
             except asyncio.CancelledError:
