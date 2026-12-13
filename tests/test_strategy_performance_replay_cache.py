@@ -641,7 +641,7 @@ async def test_exchange_history_cache_expires(replay_environment):
 
     await analysis._load_synthetic_exits("alpha")
     analysis._EXCHANGE_HISTORY_CACHE_AT = (
-        monotonic() - analysis._PERFORMANCE_HISTORY_CACHE_TTL_SECONDS - 1
+        monotonic() - analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS - 1
     )
     await analysis._load_synthetic_exits("alpha")
 
@@ -897,3 +897,211 @@ def test_round_exchange_history_version(row, expected):
     repository._run = lambda _query: Result()
 
     assert repository.round_exchange_history_version() == expected
+
+
+def _slow_history_environment(monkeypatch, replay_environment, delay):
+    """Make the exchange history read take ``delay`` s with the production 10 ms request bound."""
+    history, _fills, _calls, history_reads = replay_environment
+    repo_class = analysis_repo_class()
+
+    def slow_combined(self):
+        history_reads.append("combined")
+        sleep(delay)
+        return (history["cut_over_ms"], 1, len(history["snapshots"])), history
+
+    monkeypatch.setattr(
+        repo_class, "round_exchange_history_with_version", slow_combined
+    )
+    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
+    return history_reads
+
+
+def analysis_repo_class():
+    from data_manager.db.repositories import ledger_repository
+
+    return ledger_repository.LedgerRepository
+
+
+@pytest.mark.asyncio
+async def test_slow_exchange_history_finishes_and_serves_the_next_request(
+    replay_environment, monkeypatch
+):
+    history_reads = _slow_history_environment(monkeypatch, replay_environment, 0.2)
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0.4)
+    rows, cut_over_ms = await analysis._load_synthetic_exits("alpha")
+
+    assert history_reads == ["combined"]
+    assert analysis._EXCHANGE_HISTORY_CACHE is not None
+    assert cut_over_ms == 1
+    assert rows
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_during_a_slow_read_make_one_read(
+    replay_environment, monkeypatch
+):
+    history_reads = _slow_history_environment(monkeypatch, replay_environment, 0.2)
+
+    results = await asyncio.gather(
+        *(analysis._load_synthetic_exits("alpha") for _ in range(10)),
+        return_exceptions=True,
+    )
+    await asyncio.sleep(0.4)
+
+    assert len(history_reads) == 1
+    assert all(isinstance(r, analysis._AnalyticsDependencyTimeout) for r in results)
+    assert analysis._EXCHANGE_HISTORY_IN_FLIGHT == {}
+
+
+@pytest.mark.asyncio
+async def test_failed_exchange_history_read_leaves_no_cache_and_retries(
+    replay_environment, monkeypatch
+):
+    history, _fills, _calls, history_reads = replay_environment
+    repo_class = analysis_repo_class()
+    good = repo_class.round_exchange_history_with_version
+
+    def failing(self):
+        history_reads.append("failed")
+        raise RuntimeError("mysql down")
+
+    monkeypatch.setattr(repo_class, "round_exchange_history_with_version", failing)
+    with pytest.raises(RuntimeError, match="mysql down"):
+        await analysis._load_synthetic_exits("alpha")
+
+    assert analysis._EXCHANGE_HISTORY_CACHE is None
+    assert analysis._EXCHANGE_HISTORY_IN_FLIGHT == {}
+    monkeypatch.setattr(repo_class, "round_exchange_history_with_version", good)
+    await analysis._load_synthetic_exits("alpha")
+    assert history_reads == ["failed", "combined"]
+
+
+@pytest.mark.asyncio
+async def test_version_change_refreshes_once(replay_environment):
+    history, _fills, _calls, history_reads = replay_environment
+    await analysis._load_synthetic_exits("alpha")
+    first = analysis._EXCHANGE_HISTORY_CACHE
+    analysis._EXCHANGE_HISTORY_CACHE_AT = (
+        monotonic() - analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS - 1
+    )
+    history["snapshots"] = [{"as_of_ms": 2, "rows": []}, {"as_of_ms": 3, "rows": []}]
+
+    await asyncio.gather(
+        analysis._load_synthetic_exits("alpha"),
+        analysis._load_synthetic_exits("beta"),
+    )
+
+    assert history_reads == ["combined", "combined"]
+    refreshed = analysis._EXCHANGE_HISTORY_CACHE
+    assert refreshed is not None
+    assert refreshed is not first
+    assert refreshed[1][2] == 2
+
+
+async def _expire_cache_then_slow_read(monkeypatch, replay_environment, age):
+    """Prime the cache, make it ``age`` s old, then make the next read slow."""
+    await analysis._load_synthetic_exits("alpha")
+    analysis._EXCHANGE_HISTORY_CACHE_AT = monotonic() - age
+    _slow_history_environment(monkeypatch, replay_environment, 0.3)
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_serves_while_under_the_max_age(
+    replay_environment, monkeypatch, caplog
+):
+    await _expire_cache_then_slow_read(
+        monkeypatch,
+        replay_environment,
+        analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS + 1,
+    )
+    caplog.set_level("WARNING", logger=analysis.logger.name)
+
+    first = await analysis._load_synthetic_exits("alpha")
+    second = await analysis._load_synthetic_exits("beta")
+    await asyncio.sleep(0.5)
+
+    assert first[1] == 1
+    assert second[1] == 1
+    stale_warnings = [r for r in caplog.records if "stale copy" in r.getMessage()]
+    assert len(stale_warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_older_than_the_max_age_raises_the_timeout(
+    replay_environment, monkeypatch
+):
+    await _expire_cache_then_slow_read(
+        monkeypatch,
+        replay_environment,
+        analysis._EXCHANGE_HISTORY_STALE_MAX_SECONDS + 1,
+    )
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_stale_copy_of_another_source_is_not_served(
+    replay_environment, monkeypatch
+):
+    await _expire_cache_then_slow_read(
+        monkeypatch,
+        replay_environment,
+        analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS + 1,
+    )
+    cached = analysis._EXCHANGE_HISTORY_CACHE
+    assert cached is not None
+    analysis._EXCHANGE_HISTORY_CACHE = (cached[0] + 1, cached[1], cached[2])
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_failed_background_read_is_logged_with_type_and_elapsed(
+    replay_environment, monkeypatch, caplog
+):
+    repo_class = analysis_repo_class()
+
+    def failing(self):
+        raise RuntimeError("mysql down")
+
+    monkeypatch.setattr(repo_class, "round_exchange_history_with_version", failing)
+    caplog.set_level("WARNING", logger=analysis.logger.name)
+
+    with pytest.raises(RuntimeError):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "background read failed exception=RuntimeError elapsed=" in m for m in messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_fresh_cache_starts_no_task(replay_environment, monkeypatch):
+    await analysis._load_synthetic_exits("alpha")
+    created: list[str] = []
+    real_create_task = asyncio.create_task
+
+    def spy(coro, *args, **kwargs):
+        created.append(coro.__qualname__)
+        return real_create_task(coro, *args, **kwargs)
+
+    monkeypatch.setattr(analysis.asyncio, "create_task", spy)
+
+    await analysis._load_synthetic_exits("beta")
+
+    assert not [name for name in created if "read_history" in name]
+
+
+def test_exchange_history_budgets_are_pinned():
+    assert analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS == 60.0
+    assert analysis._EXCHANGE_HISTORY_STALE_MAX_SECONDS == 600.0
+    assert analysis._PERFORMANCE_OVERLAY_TIMEOUT_SECONDS == 0.01
