@@ -131,6 +131,7 @@ class DataManagerApp:
         self.klines_retention_task: asyncio.Task | None = None
         self.mysql_server_status_task: asyncio.Task | None = None
         self.mongo_data_size_task: asyncio.Task | None = None
+        self.pending_write_age_task: asyncio.Task | None = None
         self.report_precomputer = None
         self.running = False
         self._shutdown_event = asyncio.Event()
@@ -487,6 +488,7 @@ class DataManagerApp:
             logger.info("API server task created (health checks available)")
 
         self._start_mongo_data_size_loop()
+        self._start_pending_write_age_loop()
 
         # Initialize database connections. A transient startup outage must not
         # permanently leave the API's shared manager unset.
@@ -1055,6 +1057,16 @@ class DataManagerApp:
             self._run_mongo_data_size_loop()
         )
 
+    def _start_pending_write_age_loop(self) -> None:
+        """Start the pending-write age gauge loop on the API server only (k8s#1675)."""
+        if not constants.ENABLE_API:
+            return
+        if self.pending_write_age_task and not self.pending_write_age_task.done():
+            return
+        self.pending_write_age_task = asyncio.create_task(
+            self._run_pending_write_age_loop()
+        )
+
     async def stop(self) -> None:
         """Stop all application components."""
         logger.info("Stopping Petrosa Data Manager")
@@ -1076,6 +1088,13 @@ class DataManagerApp:
             except asyncio.CancelledError:
                 pass
             self.mysql_server_status_task = None
+        if self.pending_write_age_task:
+            self.pending_write_age_task.cancel()
+            try:
+                await self.pending_write_age_task
+            except asyncio.CancelledError:
+                pass
+            self.pending_write_age_task = None
         if self.mongo_data_size_task:
             self.mongo_data_size_task.cancel()
             try:
@@ -1894,6 +1913,32 @@ class DataManagerApp:
             except asyncio.CancelledError:
                 break
         logger.info("Mongo data-size gauge loop stopped")
+
+    async def _run_pending_write_age_loop(self) -> None:
+        """Refresh the pending-write age cache until shutdown (k8s#1675). Never raises."""
+        from data_manager.db.repositories.pending_write_repository import (
+            PendingWriteRepository,
+        )
+        from data_manager.maintenance.pending_write_age_gauge import (
+            REFRESH_INTERVAL_SECONDS,
+            refresh_pending_write_age,
+        )
+
+        while not self._shutdown_event.is_set():
+            manager = self.db_manager
+            adapter = getattr(manager, "mongodb_adapter", None) if manager else None
+            if adapter:
+                try:
+                    repo = PendingWriteRepository(
+                        getattr(manager, "mysql_adapter", None), adapter
+                    )
+                    await refresh_pending_write_age(repo)
+                except Exception as exc:
+                    logger.warning(f"Pending-write age refresh failed: {exc}")
+            try:
+                await asyncio.sleep(REFRESH_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                break
 
     def shutdown(self, signum, frame):
         """Handle shutdown signal."""

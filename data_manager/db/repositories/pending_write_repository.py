@@ -113,6 +113,23 @@ class PendingWriteRepository(BaseRepository):
                 ) from None
             return self._public(existing) or {}, False
 
+    async def oldest_open_created_at(self) -> datetime | None:
+        """created_at of the oldest pending or claimed row, or None when none is open (status_created_at index)."""
+        doc = await self._collection().find_one(
+            {"status": {"$in": list(OPEN_STATUSES)}},
+            projection={"created_at": 1},
+            sort=[("created_at", ASCENDING)],
+        )
+        return doc.get("created_at") if doc else None
+
+    async def open_count(self) -> int:
+        """Number of pending or claimed rows (status_created_at index)."""
+        return int(
+            await self._collection().count_documents(
+                {"status": {"$in": list(OPEN_STATUSES)}}
+            )
+        )
+
     async def claim(self, owner: str, limit: int) -> list[dict[str, Any]]:
         """Lease up to ``limit`` rows for 60 s, oldest first. Each claim bumps the row's fencing token.
 
