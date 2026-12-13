@@ -13,6 +13,7 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from typing import Any
 
 from pydantic import BaseModel
@@ -822,6 +823,41 @@ class MySQLAdapter(BaseAdapter):
         except Exception:  # pragma: no cover - metrics must never break writes
             logger.debug("SHOW WARNINGS count failed", exc_info=True)
 
+    @staticmethod
+    def _normalize_numeric_value(value: Any, column: Any) -> Any:
+        """Round a float or Decimal to the column's DECIMAL scale (MySQL's half-up rule).
+
+        A float tail past the scale (0.0010999896395939139 into DECIMAL(20,8)) makes MySQL
+        warn 1265 'Data truncated' and, in strict mode, reject the row. Rounding here stores
+        the value MySQL would have stored. Numeric strings are rounded too. ints, None, bools,
+        NaN/inf, non-numeric strings and columns without a scale pass through unchanged.
+        """
+        scale = getattr(column.type, "scale", None)
+        if not isinstance(column.type, Numeric) or scale is None:
+            return value
+        if isinstance(value, bool) or not isinstance(value, float | Decimal | str):
+            return value
+        try:
+            # repr() gives the shortest decimal that round-trips the float, not its binary tail.
+            number = Decimal(repr(value) if isinstance(value, float) else value)
+            if not number.is_finite():
+                return value
+            # MySQL's widest DECIMAL is 65 digits; the default context (28) rejects wide values.
+            return number.quantize(
+                Decimal(1).scaleb(-scale),
+                rounding=ROUND_HALF_UP,
+                context=Context(prec=65),
+            )
+        except InvalidOperation:  # not a number, or too many digits for the column
+            return value
+
+    @classmethod
+    def _normalize_value(cls, value: Any, column: Any) -> Any:
+        """Apply the temporal and numeric normalisations for one column."""
+        return cls._normalize_numeric_value(
+            cls._normalize_temporal_value(value, column), column
+        )
+
     def _record_ignored_insert(self, collection: str, count: int) -> None:
         """Record rows skipped by INSERT IGNORE without affecting the write."""
         if count <= 0:
@@ -924,7 +960,7 @@ class MySQLAdapter(BaseAdapter):
                     record["id"] = str(uuid.uuid4())
             for key, value in record.items():
                 if key in table.c:
-                    record[key] = self._normalize_temporal_value(value, table.c[key])
+                    record[key] = self._normalize_value(value, table.c[key])
             records.append(record)
         total = len(records)
 
@@ -1195,7 +1231,7 @@ class MySQLAdapter(BaseAdapter):
         key = "date" if collection == "daily_pnl" else "position_id"
         copy_key = hashlib.sha256(f"{collection}:{data[key]}".encode()).hexdigest()
         values = {
-            name: self._normalize_temporal_value(value, table.c[name])
+            name: self._normalize_value(value, table.c[name])
             for name, value in data.items()
             if name in table.c
         }
@@ -1316,7 +1352,7 @@ class MySQLAdapter(BaseAdapter):
             if key not in table.c:
                 self._record_ignored_field(collection, key)
                 continue
-            value = self._normalize_temporal_value(value, table.c[key])
+            value = self._normalize_value(value, table.c[key])
             values[key] = value
 
         if not values:
