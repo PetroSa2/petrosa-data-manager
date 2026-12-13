@@ -1380,6 +1380,8 @@ def win_rate_delta_with_noise_floor(
 # (whose staleness is still judged by the serving rule).
 _GROUND_TRUTH_SNAPSHOT_CACHE_SECONDS = 60.0
 _GROUND_TRUTH_SNAPSHOT_READ_TIMEOUT_SECONDS = 2.0
+# After a failed read the cache is dated so the next read comes in about this many seconds (#1006).
+_GROUND_TRUTH_SNAPSHOT_RETRY_SECONDS = 10.0
 _ground_truth_snapshot_cache: tuple[float, dict[str, Any] | None] | None = None
 
 
@@ -1391,13 +1393,22 @@ async def _ground_truth_snapshot() -> dict[str, Any] | None:
         return cached[1]
     adapter = getattr(api_module.db_manager, "mongodb_adapter", None)
     snapshot = cached[1] if cached else None
+    cached_at = now
     if adapter is not None:
         try:
             async with asyncio.timeout(_GROUND_TRUTH_SNAPSHOT_READ_TIMEOUT_SECONDS):
                 snapshot = await StrategyStatsSnapshotStore(adapter).latest()
         except Exception as exc:
-            logger.warning("ground-truth stats snapshot read failed: %s", exc)
-    _ground_truth_snapshot_cache = (now, snapshot)
+            logger.warning(
+                "ground-truth stats snapshot read failed: type=%s elapsed_ms=%d",
+                type(exc).__name__,
+                (monotonic() - now) * 1000,
+            )
+            cached_at = now - (
+                _GROUND_TRUTH_SNAPSHOT_CACHE_SECONDS
+                - _GROUND_TRUTH_SNAPSHOT_RETRY_SECONDS
+            )
+    _ground_truth_snapshot_cache = (cached_at, snapshot)
     return snapshot
 
 

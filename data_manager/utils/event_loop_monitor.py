@@ -17,6 +17,7 @@ stack is only the monitor's own frames.
 """
 
 import asyncio
+import gc
 import logging
 import sys
 import threading
@@ -39,6 +40,13 @@ EVENT_LOOP_LAG_MS = get_meter(__name__).create_histogram(
     unit="ms",
 )
 
+GC_PAUSE_MS = get_meter(__name__).create_histogram(
+    "data_manager_gc_pause_ms",
+    description="Duration of garbage-collector pauses",
+    unit="ms",
+)
+GC_PAUSE_WARNING_MS = 200.0
+
 _last_lag_ms: float | None = None
 _last_lag_at: float | None = None
 
@@ -57,6 +65,29 @@ def event_loop_snapshot() -> dict[str, float | str | None]:
         "state": "lagging" if _last_lag_ms >= 500 else "healthy",
         "lag_ms": _last_lag_ms,
     }
+
+
+def make_gc_callback(threshold_ms: float = GC_PAUSE_WARNING_MS):
+    """Return a ``gc.callbacks`` hook that times collections (#1006).
+
+    Every pause is recorded in the histogram; pauses at or above ``threshold_ms`` are logged as
+    ``GC_PAUSE gen=<n> ms=<n>``.
+    """
+    started: dict[str, float] = {}
+
+    def callback(phase: str, info: dict) -> None:
+        if phase == "start":
+            started["t"] = time.perf_counter()
+            return
+        t0 = started.pop("t", None)
+        if t0 is None:
+            return
+        ms = (time.perf_counter() - t0) * 1000
+        GC_PAUSE_MS.record(ms)
+        if ms >= threshold_ms:
+            logger.warning("GC_PAUSE gen=%s ms=%.1f", info.get("generation"), ms)
+
+    return callback
 
 
 class LoopWatchdog:
@@ -153,6 +184,8 @@ async def monitor_event_loop_lag(
         poll_s=max(threshold_s / 5, 0.01),
     )
     watchdog.start()
+    gc_callback = make_gc_callback()
+    gc.callbacks.append(gc_callback)
     expected = time.monotonic() + interval_s
     try:
         while not stop_event.is_set():
@@ -169,3 +202,5 @@ async def monitor_event_loop_lag(
                 logger.warning("EVENT_LOOP_LAG ms=%.1f", lag_ms)
     finally:
         watchdog.stop()
+        if gc_callback in gc.callbacks:
+            gc.callbacks.remove(gc_callback)
