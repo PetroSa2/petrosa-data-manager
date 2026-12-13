@@ -997,5 +997,7 @@ async def test_version_change_refreshes_once_and_stale_copy_serves_meanwhile(
     )
 
     assert history_reads == ["combined", "combined"]
-    assert analysis._EXCHANGE_HISTORY_CACHE is not first
-    assert analysis._EXCHANGE_HISTORY_CACHE[1][2] == 2
+    refreshed = analysis._EXCHANGE_HISTORY_CACHE
+    assert refreshed is not None
+    assert refreshed is not first
+    assert refreshed[1][2] == 2
