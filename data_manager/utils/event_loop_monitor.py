@@ -17,11 +17,13 @@ stack is only the monitor's own frames.
 """
 
 import asyncio
+import gc
 import logging
 import sys
 import threading
 import time
 import traceback
+from collections import deque
 
 from opentelemetry import metrics as _otel_metrics
 
@@ -38,6 +40,13 @@ EVENT_LOOP_LAG_MS = get_meter(__name__).create_histogram(
     description="How late the event loop woke the lag monitor",
     unit="ms",
 )
+
+GC_PAUSE_MS = get_meter(__name__).create_histogram(
+    "data_manager_gc_pause_ms",
+    description="Duration of garbage-collector pauses",
+    unit="ms",
+)
+GC_PAUSE_WARNING_MS = 200.0
 
 _last_lag_ms: float | None = None
 _last_lag_at: float | None = None
@@ -57,6 +66,45 @@ def event_loop_snapshot() -> dict[str, float | str | None]:
         "state": "lagging" if _last_lag_ms >= 500 else "healthy",
         "lag_ms": _last_lag_ms,
     }
+
+
+# GC pauses wait here for the monitor loop. The gc callback runs inside a collection, so it must not take a lock,
+# log or touch OpenTelemetry: a collection started inside the SDK's own locked section would deadlock (#1006).
+_gc_pauses: deque[tuple[int, float]] = deque(maxlen=1024)
+
+
+def make_gc_callback():
+    """Return a ``gc.callbacks`` hook that only appends ``(generation, ms)`` to ``_gc_pauses``."""
+    started: dict[str, float] = {}
+
+    def callback(phase: str, info: dict) -> None:
+        try:
+            if phase == "start":
+                started["t"] = time.perf_counter()
+                return
+            t0 = started.pop("t", None)
+            if t0 is not None:
+                _gc_pauses.append(
+                    (info.get("generation", -1), (time.perf_counter() - t0) * 1000)
+                )
+        except Exception:  # never raise inside a collection
+            pass
+
+    return callback
+
+
+def drain_gc_pauses(threshold_ms: float = GC_PAUSE_WARNING_MS) -> int:
+    """Record queued pauses in the histogram and log those at or above ``threshold_ms``. Returns the count."""
+    count = 0
+    while True:
+        try:
+            gen, ms = _gc_pauses.popleft()
+        except IndexError:
+            return count
+        count += 1
+        GC_PAUSE_MS.record(ms)
+        if ms >= threshold_ms:
+            logger.warning("GC_PAUSE gen=%s ms=%.1f", gen, ms)
 
 
 class LoopWatchdog:
@@ -153,6 +201,8 @@ async def monitor_event_loop_lag(
         poll_s=max(threshold_s / 5, 0.01),
     )
     watchdog.start()
+    gc_callback = make_gc_callback()
+    gc.callbacks.append(gc_callback)
     expected = time.monotonic() + interval_s
     try:
         while not stop_event.is_set():
@@ -165,7 +215,10 @@ async def monitor_event_loop_lag(
             _last_lag_at = now
             _last_lag_ms = lag_ms
             EVENT_LOOP_LAG_MS.record(lag_ms)
+            drain_gc_pauses()
             if lag_ms >= warning_threshold_ms:
                 logger.warning("EVENT_LOOP_LAG ms=%.1f", lag_ms)
     finally:
         watchdog.stop()
+        if gc_callback in gc.callbacks:
+            gc.callbacks.remove(gc_callback)
