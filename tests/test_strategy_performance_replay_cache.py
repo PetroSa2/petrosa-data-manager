@@ -641,7 +641,7 @@ async def test_exchange_history_cache_expires(replay_environment):
 
     await analysis._load_synthetic_exits("alpha")
     analysis._EXCHANGE_HISTORY_CACHE_AT = (
-        monotonic() - analysis._PERFORMANCE_HISTORY_CACHE_TTL_SECONDS - 1
+        monotonic() - analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS - 1
     )
     await analysis._load_synthetic_exits("alpha")
 
@@ -897,3 +897,105 @@ def test_round_exchange_history_version(row, expected):
     repository._run = lambda _query: Result()
 
     assert repository.round_exchange_history_version() == expected
+
+
+def _slow_history_environment(monkeypatch, replay_environment, delay):
+    """Make the exchange history read take ``delay`` s with the production 10 ms request bound."""
+    history, _fills, _calls, history_reads = replay_environment
+    repo_class = analysis_repo_class()
+
+    def slow_combined(self):
+        history_reads.append("combined")
+        sleep(delay)
+        return (history["cut_over_ms"], 1, len(history["snapshots"])), history
+
+    monkeypatch.setattr(
+        repo_class, "round_exchange_history_with_version", slow_combined
+    )
+    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
+    return history_reads
+
+
+def analysis_repo_class():
+    from data_manager.db.repositories import ledger_repository
+
+    return ledger_repository.LedgerRepository
+
+
+@pytest.mark.asyncio
+async def test_slow_exchange_history_finishes_and_serves_the_next_request(
+    replay_environment, monkeypatch
+):
+    history_reads = _slow_history_environment(monkeypatch, replay_environment, 0.2)
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await analysis._load_synthetic_exits("alpha")
+    await asyncio.sleep(0.4)
+    rows, cut_over_ms = await analysis._load_synthetic_exits("alpha")
+
+    assert history_reads == ["combined"]
+    assert analysis._EXCHANGE_HISTORY_CACHE is not None
+    assert cut_over_ms == 1
+    assert rows
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_during_a_slow_read_make_one_read(
+    replay_environment, monkeypatch
+):
+    history_reads = _slow_history_environment(monkeypatch, replay_environment, 0.2)
+
+    results = await asyncio.gather(
+        *(analysis._load_synthetic_exits("alpha") for _ in range(10)),
+        return_exceptions=True,
+    )
+    await asyncio.sleep(0.4)
+
+    assert len(history_reads) == 1
+    assert all(isinstance(r, analysis._AnalyticsDependencyTimeout) for r in results)
+    assert analysis._EXCHANGE_HISTORY_IN_FLIGHT == {}
+
+
+@pytest.mark.asyncio
+async def test_failed_exchange_history_read_leaves_no_cache_and_retries(
+    replay_environment, monkeypatch
+):
+    history, _fills, _calls, history_reads = replay_environment
+    repo_class = analysis_repo_class()
+    good = repo_class.round_exchange_history_with_version
+
+    def failing(self):
+        history_reads.append("failed")
+        raise RuntimeError("mysql down")
+
+    monkeypatch.setattr(repo_class, "round_exchange_history_with_version", failing)
+    with pytest.raises(RuntimeError, match="mysql down"):
+        await analysis._load_synthetic_exits("alpha")
+
+    assert analysis._EXCHANGE_HISTORY_CACHE is None
+    assert analysis._EXCHANGE_HISTORY_IN_FLIGHT == {}
+    monkeypatch.setattr(repo_class, "round_exchange_history_with_version", good)
+    await analysis._load_synthetic_exits("alpha")
+    assert history_reads == ["failed", "combined"]
+
+
+@pytest.mark.asyncio
+async def test_version_change_refreshes_once_and_stale_copy_serves_meanwhile(
+    replay_environment, monkeypatch
+):
+    history, _fills, _calls, history_reads = replay_environment
+    await analysis._load_synthetic_exits("alpha")
+    first = analysis._EXCHANGE_HISTORY_CACHE
+    analysis._EXCHANGE_HISTORY_CACHE_AT = (
+        monotonic() - analysis._EXCHANGE_HISTORY_CACHE_TTL_SECONDS - 1
+    )
+    history["snapshots"] = [{"as_of_ms": 2, "rows": []}, {"as_of_ms": 3, "rows": []}]
+
+    await asyncio.gather(
+        analysis._load_synthetic_exits("alpha"),
+        analysis._load_synthetic_exits("beta"),
+    )
+
+    assert history_reads == ["combined", "combined"]
+    assert analysis._EXCHANGE_HISTORY_CACHE is not first
+    assert analysis._EXCHANGE_HISTORY_CACHE[1][2] == 2

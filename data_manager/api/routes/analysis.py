@@ -114,6 +114,10 @@ ROUND_BOOK_PROJECTION: dict[str, int] = {
 _PERFORMANCE_HISTORY_CACHE_TTL_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_HISTORY_CACHE_TTL_SECONDS", "5")
 )
+# The exchange history snapshots change rarely; one read fills the cache for a minute (#1074).
+_EXCHANGE_HISTORY_CACHE_TTL_SECONDS = float(
+    os.getenv("DATA_MANAGER_EXCHANGE_HISTORY_CACHE_TTL_SECONDS", "60")
+)
 _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS = 1.0
 _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS = float(
     os.getenv("DATA_MANAGER_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", "0.01")
@@ -672,20 +676,16 @@ async def _load_synthetic_exits(
                 cached is not None
                 and cached[0] == mysql_source_id
                 and monotonic() - _EXCHANGE_HISTORY_CACHE_AT
-                < _PERFORMANCE_HISTORY_CACHE_TTL_SECONDS
+                < _EXCHANGE_HISTORY_CACHE_TTL_SECONDS
             ):
                 return cached[1], cached[2]
             version_reader = getattr(repo, "round_exchange_history_version", None)
             combined_reader = getattr(repo, "round_exchange_history_with_version", None)
             if combined_reader is not None:
-                history_version, history = await _run_bounded_heavy(
-                    combined_reader,
-                    timeout_seconds=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS,
-                )
+                history_version, history = await _run_bounded_heavy(combined_reader)
             elif version_reader is None:
                 history = await _run_bounded_heavy(
                     repo.round_exchange_history,
-                    timeout_seconds=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS,
                 )
                 history_version = (
                     history.get("cut_over_ms"),
@@ -701,7 +701,6 @@ async def _load_synthetic_exits(
             else:
                 history_version = await _run_bounded_heavy(
                     version_reader,
-                    timeout_seconds=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS,
                 )
                 cached = _EXCHANGE_HISTORY_CACHE
                 if cached is not None and cached[:2] == (
@@ -711,7 +710,6 @@ async def _load_synthetic_exits(
                     return history_version, cached[2]
                 history = await _run_bounded_heavy(
                     repo.round_exchange_history,
-                    timeout_seconds=_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS,
                 )
             _EXCHANGE_HISTORY_CACHE = (mysql_source_id, history_version, history)
             _EXCHANGE_HISTORY_CACHE_AT = monotonic()
@@ -719,11 +717,26 @@ async def _load_synthetic_exits(
 
         history_task = asyncio.create_task(read_history())
         _EXCHANGE_HISTORY_IN_FLIGHT[mysql_source_id] = history_task
+
+        def _forget(finished: asyncio.Task[Any]) -> None:
+            # The task runs on under its own 5 s budget after a request gave up waiting: it leaves the map
+            # only when it ends, so the next request joins it and its result fills the cache (#1074).
+            if _EXCHANGE_HISTORY_IN_FLIGHT.get(mysql_source_id) is finished:
+                del _EXCHANGE_HISTORY_IN_FLIGHT[mysql_source_id]
+            if not finished.cancelled():
+                finished.exception()  # mark retrieved: a read nobody waits for any more must not log
+
+        history_task.add_done_callback(_forget)
     try:
-        _history_version, history = await asyncio.shield(history_task)
-    finally:
-        if _EXCHANGE_HISTORY_IN_FLIGHT.get(mysql_source_id) is history_task:
-            _EXCHANGE_HISTORY_IN_FLIGHT.pop(mysql_source_id, None)
+        _history_version, history = await asyncio.wait_for(
+            asyncio.shield(history_task), _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS
+        )
+    except TimeoutError as exc:
+        stale = _EXCHANGE_HISTORY_CACHE
+        if stale is not None and stale[0] == mysql_source_id:
+            history = stale[2]  # the last copy serves while the refresh runs
+        else:
+            raise _AnalyticsDependencyTimeout from exc
     record_report_stage(
         "performance", "exchange_history", monotonic() - history_started
     )
