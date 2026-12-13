@@ -39,12 +39,13 @@ async def test_timeout_logs_class_name_and_retries_after_ten_seconds(
         with caplog.at_level(logging.WARNING):
             assert await analysis._ground_truth_snapshot() is last_good
         assert "type=TimeoutError elapsed_ms=" in caplog.text
-        calls = []
-        monkeypatch.setattr(
-            analysis,
-            "StrategyStatsSnapshotStore",
-            lambda a: calls.append(1) or _Store(a),
-        )
+        calls: list[int] = []
+
+        def counting_store(adapter):
+            calls.append(1)
+            return _Store(adapter)
+
+        monkeypatch.setattr(analysis, "StrategyStatsSnapshotStore", counting_store)
         clock.t += 5
         await analysis._ground_truth_snapshot()
         assert calls == []  # still cached
