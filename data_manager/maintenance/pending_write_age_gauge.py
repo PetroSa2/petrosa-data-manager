@@ -122,6 +122,12 @@ async def refresh_pending_write_age(
         queried_at = now()
         oldest = await repo.oldest_open_created_at(queried_at)
         open_count = await repo.open_count(queried_at)
+        if oldest is None:
+            age = 0.0
+        else:
+            if oldest.tzinfo is None:  # pymongo returns naive UTC by default
+                oldest = oldest.replace(tzinfo=UTC)
+            age = max(0.0, (queried_at - oldest).total_seconds())
     except Exception as exc:  # noqa: BLE001 - the last values stay in place
         with _state_lock:
             _scrape_errors += 1
@@ -129,12 +135,6 @@ async def refresh_pending_write_age(
             "pending_write_age: refresh failed, keeping last values: %s", exc
         )
         return None
-    if oldest is None:
-        age = 0.0
-    else:
-        if oldest.tzinfo is None:  # pymongo returns naive UTC by default
-            oldest = oldest.replace(tzinfo=UTC)
-        age = max(0.0, (queried_at - oldest).total_seconds())
     with _state_lock:
         _oldest_age_seconds = age
         _open_count = open_count

@@ -261,21 +261,93 @@ async def test_reader_exports_the_four_metrics_with_the_right_values(monkeypatch
     }
 
 
-@pytest.mark.asyncio
-async def test_failed_refresh_with_no_success_shows_a_growing_last_success_age(
-    monkeypatch,
-):
-    bad = types.SimpleNamespace(
+class _Clock:
+    """Fake time module: ``monotonic`` returns ``t``."""
+
+    def __init__(self, t: float) -> None:
+        self.t = t
+
+    def monotonic(self) -> float:
+        return self.t
+
+
+def _failing_repo():
+    return types.SimpleNamespace(
         oldest_open_created_at=AsyncMock(side_effect=RuntimeError("x")),
         open_count=AsyncMock(return_value=0),
     )
-    await gauge.refresh_pending_write_age(bad, now=lambda: NOW)
+
+
+@pytest.mark.asyncio
+async def test_last_success_age_only_moves_on_success(monkeypatch):
+    clock = _Clock(1000.0)
+    monkeypatch.setattr(gauge, "time", clock)
+    await gauge.refresh_pending_write_age(_repo(None, count=0), now=lambda: NOW)
+    assert _value(gauge._observe_last_success_age) == 0.0
+
+    clock.t = 1100.0
+    await gauge.refresh_pending_write_age(_failing_repo(), now=lambda: NOW)
+    assert _value(gauge._observe_last_success_age) == 100.0  # a failure must not stamp
+
+    await gauge.refresh_pending_write_age(_repo(None, count=0), now=lambda: NOW)
+    assert _value(gauge._observe_last_success_age) == 0.0
+
+
+def test_last_success_age_is_clamped_at_zero(monkeypatch):
+    monkeypatch.setattr(gauge, "_last_success_monotonic", 500.0)
+    monkeypatch.setattr(gauge, "time", _Clock(400.0))
+    assert _value(gauge._observe_last_success_age) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_future_created_at_is_clamped_to_zero_age():
+    repo = _repo(NOW + timedelta(seconds=30))
+    assert await gauge.refresh_pending_write_age(repo, now=lambda: NOW) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_non_datetime_created_at_is_a_scrape_error_not_a_raise():
+    repo = _repo("not-a-date")
+    assert await gauge.refresh_pending_write_age(repo, now=lambda: NOW) is None
+    assert _value(gauge._observe_scrape_errors) == 1
     assert _value(gauge._observe_oldest_age) == 0.0
-    fake_clock = types.SimpleNamespace(
-        monotonic=lambda: gauge._last_success_monotonic + 600
-    )
-    monkeypatch.setattr(gauge, "time", fake_clock)
-    assert _value(gauge._observe_last_success_age) == 600.0
+
+
+@pytest.mark.asyncio
+async def test_main_loop_survives_a_refresh_failure_and_waits_without_adapter(
+    monkeypatch,
+):
+    app: Any = DataManagerApp()
+    sleeps = []
+
+    async def _sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            app.db_manager = types.SimpleNamespace(
+                mongodb_adapter=object(), mysql_adapter=None
+            )
+        else:
+            app._shutdown_event.set()
+
+    refresh = AsyncMock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr(gauge, "refresh_pending_write_age", refresh)
+    monkeypatch.setattr("data_manager.main.asyncio.sleep", _sleep)
+    await app._run_pending_write_age_loop()
+    assert (
+        len(sleeps) == 2
+    )  # no adapter on the first pass, a failed refresh on the second
+    refresh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_main_loop_stops_when_cancelled_in_sleep(monkeypatch):
+    app: Any = DataManagerApp()
+
+    async def _cancel(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("data_manager.main.asyncio.sleep", _cancel)
+    await app._run_pending_write_age_loop()
 
 
 @pytest.mark.asyncio
