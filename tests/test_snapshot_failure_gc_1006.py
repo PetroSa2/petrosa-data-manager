@@ -128,3 +128,40 @@ async def test_concurrent_readers_share_one_failing_read(monkeypatch):
         )
     assert len(reads) == 1
     assert all(r == {"x": 1} for r in results)
+
+
+@pytest.mark.asyncio
+async def test_monitor_tick_drains_queued_pause(caplog):
+    elm._gc_pauses.clear()
+    elm._gc_pauses.append((2, 500.0))
+    stop = asyncio.Event()
+    with (
+        patch.object(elm.GC_PAUSE_MS, "record") as record,
+        caplog.at_level(logging.WARNING),
+    ):
+        task = asyncio.create_task(
+            elm.monitor_event_loop_lag(stop_event=stop, interval_s=0.01)
+        )
+        await asyncio.sleep(0.1)
+        stop.set()
+        await task
+    assert (2, 500.0) not in elm._gc_pauses
+    record.assert_any_call(500.0)
+    assert "GC_PAUSE gen=2 ms=500.0" in caplog.text
+
+
+def test_pause_queue_is_bounded():
+    elm._gc_pauses.clear()
+    for i in range(1100):
+        elm._gc_pauses.append((0, float(i)))
+    assert len(elm._gc_pauses) == 1024
+    elm._gc_pauses.clear()
+
+
+def test_threshold_boundary_is_inclusive(caplog):
+    elm._gc_pauses.clear()
+    elm._gc_pauses.extend([(1, 200.0), (1, 199.9)])
+    with patch.object(elm.GC_PAUSE_MS, "record"), caplog.at_level(logging.WARNING):
+        elm.drain_gc_pauses(200)
+    assert "ms=200.0" in caplog.text
+    assert "ms=199.9" not in caplog.text
