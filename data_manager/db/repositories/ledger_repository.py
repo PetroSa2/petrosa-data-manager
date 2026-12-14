@@ -328,7 +328,7 @@ class LedgerRepository(BaseRepository):
                     "position_count": len(payload["rows"]),
                     "source_run_id": payload["source_run_id"],
                     "payload_hash": digest,
-                    "received_at": received_at,
+                    "received_at": _naive_utc(received_at),
                 },
             )
             if payload["rows"]:

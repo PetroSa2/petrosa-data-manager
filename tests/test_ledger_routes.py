@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -272,6 +272,27 @@ def test_position_snapshot_put_uses_one_transaction_and_batched_rows():
     # Fails if the per-row insert loop comes back: that costs one commit and one statement per row.
     assert len(commits) == 1
     assert len(statements) <= 4
+
+
+@pytest.mark.parametrize(
+    "received_at",
+    [
+        datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC),
+        "2026-12-14T12:00:00+00:00",
+        "2026-12-14T12:00:00Z",
+    ],
+)
+def test_position_snapshot_binds_received_at_as_naive_utc(received_at):
+    repo, engine = _positions_repo()
+    binds = []
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cur, stmt, params, ctx, many: binds.append(params),
+    )
+    repo.put_positions(_positions_payload(count=1), received_at)
+    snapshot = next(b for b in binds if len(b) == 5)
+    assert snapshot[-1] == datetime(2026, 12, 14, 12, 0, 0)
 
 
 def test_position_snapshot_rolls_back_the_snapshot_when_a_row_fails():
