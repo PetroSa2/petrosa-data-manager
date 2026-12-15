@@ -872,13 +872,13 @@ async def test_a_failing_fill_read_raises_for_a_strict_caller_with_a_working_eng
 
 @pytest.mark.asyncio
 async def test_shared_reader_and_its_consumers_are_unchanged_from_main(sqlite_mysql):
-    """The shared reader keeps main's columns, order and cap: fees stay unread (0, every fill unknown)."""
+    """The shared reader keeps main's order and cap; since #820 it also reads fee, fee_asset and pnl, so fees are known."""
     import data_manager.api.routes.strategy_net_r as net_r
     from data_manager.services import historic_analytics as ha
     from data_manager.services.round_book import replay_book
     from data_manager.services.strategy_net_r import score_rounds, strategy_net_r
 
-    assert not {"fee", "fee_asset", "pnl"} & set(ha.EXECUTION_EVENT_ANALYTICS_COLUMNS)
+    assert {"fee", "fee_asset", "pnl"} <= set(ha.EXECUTION_EVENT_ANALYTICS_COLUMNS)
     fills = []
     for index in (2, 0, 1):
         fills.extend(_fills(f"d{index}", T0 + timedelta(hours=index)))
@@ -889,7 +889,7 @@ async def test_shared_reader_and_its_consumers_are_unchanged_from_main(sqlite_my
 
     rows, _ = ha.read_execution_events(sqlite_mysql, strategy_id="s1")
     assert [row["order_id"] for row in rows] == [row["order_id"] for row in expected]
-    assert all("fee" not in row for row in rows)
+    assert all(Decimal(str(row["fee"])) == Decimal("0.05") for row in rows)
     capped, _ = ha.read_execution_events(sqlite_mysql, strategy_id="s1", limit=4)
     assert [row["order_id"] for row in capped] == [
         row["order_id"] for row in expected[:4]
@@ -899,8 +899,9 @@ async def test_shared_reader_and_its_consumers_are_unchanged_from_main(sqlite_my
     scored = score_rounds(book.closed)
     figures = strategy_net_r(scored)["strategies"]["s1"]
     assert figures["closed_rounds"] == 3
-    assert figures["fee_unknown_fills"] == len(rows) == 6
-    assert sum(r.fees for r in scored) == 0
+    assert figures["fee_unknown_fills"] == 0
+    assert len(rows) == 6
+    assert sum(r.fees for r in scored) == Decimal("0.30")
 
     net_r._reset_fill_cache()
     await net_r._refresh_fills(sqlite_mysql)
