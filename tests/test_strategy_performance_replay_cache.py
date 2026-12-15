@@ -1473,3 +1473,51 @@ async def test_cancelled_build_leaves_no_entry_and_no_cache(
 
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
     assert analysis._SYNTHETIC_EXITS_CACHE is None
+
+
+@pytest.mark.asyncio
+async def test_stale_serve_omits_only_the_newer_build_exits(
+    replay_environment, monkeypatch
+):
+    """A stale serve may omit exits a newer build would add; it never omits the newer fills."""
+    fills = [_fill("f1", 1)]
+    calls: list[int] = []
+    release = threading.Event()
+    seen: list[tuple[list[str], list[str]]] = []
+
+    def build(rows, exchange_history):
+        calls.append(1)
+        if len(calls) > 1:
+            release.wait(timeout=3)
+        return [
+            {
+                "strategy_id": "alpha",
+                "event_type": "filled",
+                "_id": f"exit-{len(calls)}",
+            }
+        ]
+
+    _performance_environment(monkeypatch, fills, build)
+    replay = analysis._timed_leg_replay
+
+    async def recording_replay(rows, *args, synthetic_rows=None, **kwargs):
+        seen.append(
+            (
+                [row["_id"] for row in rows],
+                [row["_id"] for row in synthetic_rows or []],
+            )
+        )
+        return await replay(rows, *args, synthetic_rows=synthetic_rows, **kwargs)
+
+    monkeypatch.setattr(analysis, "_timed_leg_replay", recording_replay)
+    try:
+        await analysis.compute_strategy_performance("alpha")
+        await asyncio.sleep(0.2)
+        fills.append(_fill("f2", 2))
+        await analysis.compute_strategy_performance("alpha")
+    finally:
+        release.set()
+        await asyncio.sleep(0.2)
+        api_module.db_manager = None
+
+    assert seen[-1] == (["f1", "f2"], ["exit-1"])
