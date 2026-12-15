@@ -1,10 +1,12 @@
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 
 import data_manager.api.app as api_module
 import data_manager.api.routes.analysis as analysis
@@ -1118,16 +1120,91 @@ def test_exchange_history_budgets_are_pinned():
     assert analysis._PERFORMANCE_OVERLAY_TIMEOUT_SECONDS == 0.01
 
 
-def _slow_build(monkeypatch, delay, calls, fail=False):
-    def build(rows, exchange_history):
-        calls.append(1)
-        sleep(delay)
-        if fail:
-            raise RuntimeError("boom")
-        return [{"strategy_id": "alpha", "event_type": "filled"}]
+class _GatedBuild:
+    """Synthetic-exits builds that finish only when the test releases them.
 
-    monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
+    Each build ``i`` (0-based) blocks on its own Event, so the 0.01 s request wait always times out while a
+    build is held, and a build finishes only at the point the test chooses: no test races a real thread.
+    """
+
+    def __init__(self, rows_for=None, fail_on=()):
+        self.lock = threading.Lock()
+        self.calls = 0
+        self.gates = [threading.Event() for _ in range(16)]
+        self.fail_on = set(fail_on)
+        self.rows_for = rows_for or (
+            lambda i: [
+                {"strategy_id": "alpha", "event_type": "filled", "_id": f"exit-{i + 1}"}
+            ]
+        )
+
+    def build(self, rows, exchange_history):
+        with self.lock:
+            index = self.calls
+            self.calls += 1
+        # Safety bound only: every test releases its gates; this keeps a broken test from hanging CI.
+        self.gates[index].wait(timeout=30)
+        if index in self.fail_on:
+            raise RuntimeError("boom")
+        return self.rows_for(index)
+
+    def release(self, index):
+        self.gates[index].set()
+
+    def release_all(self):
+        for gate in self.gates:
+            gate.set()
+
+
+def _prewarm_exchange_history(history):
+    """Fill the exchange-history cache so the 0.01 s history wait never races a thread either."""
+    assert api_module.db_manager is not None
+    mysql = api_module.db_manager.mysql_adapter
+    snapshots = history["snapshots"]
+    analysis._EXCHANGE_HISTORY_CACHE = (
+        id(mysql),
+        (
+            history["cut_over_ms"],
+            max((row["as_of_ms"] for row in snapshots), default=None),
+            len(snapshots),
+        ),
+        history,
+    )
+    analysis._EXCHANGE_HISTORY_CACHE_AT = monotonic()
+
+
+@pytest_asyncio.fixture
+async def gated(replay_environment, monkeypatch):
+    """A gated build on its own executor, with the exchange history already cached.
+
+    Teardown releases every held build and waits for its thread on the test's own loop, so no thread outlives
+    the test or calls back into a closed loop.
+    """
+    history, _fills, _calls, _reads = replay_environment
+    gate = _GatedBuild()
+    executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="test-gated")
+    monkeypatch.setattr(analysis, "_ANALYTICS_EXECUTOR", executor)
+    monkeypatch.setattr(
+        "data_manager.services.round_book.build_synthetic_exits", gate.build
+    )
     monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
+    _prewarm_exchange_history(history)
+    yield gate
+    gate.release_all()
+    await asyncio.to_thread(executor.shutdown, True)
+    await asyncio.sleep(0)
+
+
+async def _settle():
+    """Wait until every in-flight build has ended and its done-callback has run."""
+    tasks = list(analysis._SYNTHETIC_EXITS_IN_FLIGHT.values())
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.sleep(0)
+
+
+async def _release_and_settle(gate, index):
+    gate.release(index)
+    await _settle()
 
 
 async def _load(fill_id):
@@ -1136,83 +1213,69 @@ async def _load(fill_id):
     )
 
 
-@pytest.mark.asyncio
-async def test_slow_build_fills_the_cache_for_the_next_call(
-    replay_environment, monkeypatch
-):
-    calls: list[int] = []
-    _slow_build(monkeypatch, 0.2, calls)
-
+async def _build_first_cache(gate):
+    """Build 0 runs while its waiter times out, then finishes and fills the cache."""
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
         await _load("f1")
-    await asyncio.sleep(0.5)
+    await _release_and_settle(gate, 0)
     assert analysis._SYNTHETIC_EXITS_CACHE is not None
+
+
+@pytest.mark.asyncio
+async def test_slow_build_fills_the_cache_for_the_next_call(gated):
+    await _build_first_cache(gated)
     rows, _ = await _load("f1")
 
     assert len(rows) == 1
-    assert len(calls) == 1
+    assert gated.calls == 1
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
 
 
 @pytest.mark.asyncio
-async def test_failed_build_pops_in_flight_keeps_last_good_and_retries(
-    replay_environment, monkeypatch
-):
-    calls: list[int] = []
-    _slow_build(monkeypatch, 0.1, calls)
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
-    await asyncio.sleep(0.4)
+async def test_failed_build_pops_in_flight_keeps_last_good_and_retries(gated):
+    gated.fail_on = {1}
+    await _build_first_cache(gated)
     good = analysis._SYNTHETIC_EXITS_CACHE
-    assert good is not None
-    _slow_build(monkeypatch, 0.1, calls, fail=True)
 
-    rows, _ = await _load("f2")
-    await asyncio.sleep(0.4)
+    rows, _ = await _load("f2")  # build 1 starts and is held: the f1 rows serve
+    await _release_and_settle(gated, 1)  # build 1 fails
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
     assert analysis._SYNTHETIC_EXITS_CACHE is good
-    retry_rows, _ = await _load("f2")
-    await asyncio.sleep(0.4)
+    retry_rows, _ = await _load("f2")  # the failure left no entry: build 2 starts
+    await _release_and_settle(gated, 2)
 
     assert len(rows) == 1
     assert len(retry_rows) == 1
-    assert len(calls) == 3
+    assert gated.calls == 3
+    cached = analysis._SYNTHETIC_EXITS_CACHE
+    assert cached is not None
+    assert cached[0][1] == "f2"
 
 
 @pytest.mark.asyncio
-async def test_new_fill_serves_old_rows_with_one_build_in_flight(
-    replay_environment, monkeypatch
-):
-    calls: list[int] = []
-    _slow_build(monkeypatch, 0.2, calls)
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
-    await asyncio.sleep(0.5)
+async def test_new_fill_serves_old_rows_with_one_build_in_flight(gated):
+    await _build_first_cache(gated)
 
     rows_f2, _ = await _load("f2")
     rows_f3, _ = await _load("f3")
-    await asyncio.sleep(0.5)
+    assert len(analysis._SYNTHETIC_EXITS_IN_FLIGHT) == 1
+    await _release_and_settle(gated, 1)
 
     assert len(rows_f2) == 1
     assert len(rows_f3) == 1
-    assert len(calls) == 2
+    assert gated.calls == 2
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
 
 
 @pytest.mark.asyncio
-async def test_stale_limit_is_honoured(replay_environment, monkeypatch):
-    calls: list[int] = []
-    _slow_build(monkeypatch, 0.2, calls)
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
-    await asyncio.sleep(0.5)
+async def test_stale_limit_is_honoured(gated):
+    await _build_first_cache(gated)
     analysis._SYNTHETIC_EXITS_CACHE_AT -= (
         analysis._SYNTHETIC_EXITS_STALE_MAX_SECONDS + 1
     )
 
     with pytest.raises(analysis._AnalyticsDependencyTimeout) as raised:
         await _load("f2")
-    await asyncio.sleep(0.5)
 
     assert raised.value.stage == "synthetic_exits"
 
@@ -1280,7 +1343,7 @@ def _fill(fill_id, timestamp):
     }
 
 
-def _performance_environment(monkeypatch, fills, build):
+def _performance_environment(monkeypatch, history, fills):
     """Route performance with real-shaped fills; the leg replay's realized counts fills plus synthetic exits."""
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
     assert api_module.db_manager is not None
@@ -1288,8 +1351,7 @@ def _performance_environment(monkeypatch, fills, build):
         mysql_adapter=SimpleNamespace(query_range=lambda *_a, **_k: []),
         mongodb_adapter=api_module.db_manager.mongodb_adapter,
     )
-    monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
-    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
+    _prewarm_exchange_history(history)
     monkeypatch.setattr(
         analysis,
         "_load_execution_events",
@@ -1331,76 +1393,60 @@ def _performance_environment(monkeypatch, fills, build):
     monkeypatch.setattr(analysis, "_timed_leg_replay", replay)
 
 
+async def _first_performance_build(gate):
+    """Build 0 is released before the first request; its result is ignored, then it fills the cache."""
+    gate.release(0)
+    await analysis.compute_strategy_performance("alpha")
+    await _settle()
+    assert analysis._SYNTHETIC_EXITS_CACHE is not None
+
+
 @pytest.mark.asyncio
 async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
-    replay_environment, monkeypatch
+    replay_environment, gated, monkeypatch
 ):
+    history = replay_environment[0]
     fills = [_fill("f1", 1)]
-    calls: list[int] = []
-    release = threading.Event()
-
-    def build(rows, exchange_history):
-        calls.append(1)
-        if len(calls) > 1:
-            # Later builds stay running: every later call serves stale rows.
-            release.wait(timeout=3)
-        return [{"strategy_id": "alpha", "event_type": "filled"}]
-
-    _performance_environment(monkeypatch, fills, build)
+    _performance_environment(monkeypatch, history, fills)
     try:
-        await analysis.compute_strategy_performance("alpha")
-        await asyncio.sleep(0.2)
-        assert analysis._SYNTHETIC_EXITS_CACHE is not None
+        await _first_performance_build(gated)
         fills.append(_fill("f2", 2))
-        second = await analysis.compute_strategy_performance("alpha")
+        second = await analysis.compute_strategy_performance("alpha")  # build 1 held
         fills.append(_fill("f3", 3))
         third = await analysis.compute_strategy_performance("alpha")
+        await _release_and_settle(gated, 1)
     finally:
-        release.set()
-        await asyncio.sleep(0.2)
         api_module.db_manager = None
 
-    assert len(calls) == 2
+    assert gated.calls == 2
     assert second["stats"]["realized_pnl"] == 3.0
     assert third["stats"]["realized_pnl"] == 4.0
 
 
 @pytest.mark.asyncio
 async def test_fresh_build_after_stale_serve_does_not_reuse_stale_leg_book(
-    replay_environment, monkeypatch
+    replay_environment, gated, monkeypatch
 ):
+    history = replay_environment[0]
+    # The f2 build carries one more exit than the f1 rows served stale.
+    gated.rows_for = lambda i: [
+        {"strategy_id": "alpha", "event_type": "filled"} for _ in range(i + 1)
+    ]
     fills = [_fill("f1", 1)]
-    calls: list[int] = []
-    release = threading.Event()
-
-    def build(rows, exchange_history):
-        calls.append(1)
-        if len(calls) == 1:
-            return [{"strategy_id": "alpha", "event_type": "filled"}]
-        release.wait(timeout=3)
-        # The f2 build carries one more exit than the f1 rows served stale.
-        return [
-            {"strategy_id": "alpha", "event_type": "filled"},
-            {"strategy_id": "alpha", "event_type": "filled"},
-        ]
-
-    _performance_environment(monkeypatch, fills, build)
+    _performance_environment(monkeypatch, history, fills)
     try:
-        await analysis.compute_strategy_performance("alpha")
-        await asyncio.sleep(0.2)
+        await _first_performance_build(gated)
         fills.append(_fill("f2", 2))
-        stale = await analysis.compute_strategy_performance("alpha")
-        release.set()
-        await asyncio.sleep(0.3)
+        stale = await analysis.compute_strategy_performance("alpha")  # build 1 held
+        await _release_and_settle(gated, 1)
         cached = analysis._SYNTHETIC_EXITS_CACHE
         assert cached is not None
         assert cached[0][1] == "f2"
         fresh = await analysis.compute_strategy_performance("alpha")
     finally:
-        release.set()
         api_module.db_manager = None
 
-    assert len(calls) == 2
+    assert gated.calls == 2
     assert stale["stats"]["realized_pnl"] == 3.0
     assert fresh["stats"]["realized_pnl"] == 4.0
 
@@ -1408,13 +1454,10 @@ async def test_fresh_build_after_stale_serve_does_not_reuse_stale_leg_book(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("other", ["cut_over", "source"])
 async def test_stale_rows_of_another_cut_over_or_source_are_not_served(
-    replay_environment, monkeypatch, other
+    replay_environment, gated, other
 ):
-    history, _fills, calls, _reads = replay_environment
-    _slow_build(monkeypatch, 0.2, calls)
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
-    await asyncio.sleep(0.5)
+    history = replay_environment[0]
+    await _build_first_cache(gated)
     cached = analysis._SYNTHETIC_EXITS_CACHE
     assert cached is not None
     version, rows, cut_over = cached
@@ -1429,64 +1472,48 @@ async def test_stale_rows_of_another_cut_over_or_source_are_not_served(
 
     with pytest.raises(analysis._AnalyticsDependencyTimeout) as raised:
         await _load("f2")
-    await asyncio.sleep(0.5)
 
     assert raised.value.stage == "synthetic_exits"
 
 
 @pytest.mark.asyncio
-async def test_stuck_build_past_the_age_cap_blocks_a_second_build(
-    replay_environment, monkeypatch, caplog
-):
-    calls: list[int] = []
-    release = threading.Event()
-
-    def build(rows, exchange_history):
-        calls.append(1)
-        if len(calls) == 1:
-            release.wait(timeout=3)
-        return [{"strategy_id": "alpha", "event_type": "filled"}]
-
-    monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
-    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(analysis, "_SYNTHETIC_EXITS_BUILD_MAX_SECONDS", 0.05)
+async def test_stuck_build_past_the_age_cap_blocks_a_second_build(gated, caplog):
     caplog.set_level("WARNING", logger=analysis.logger.name)
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
-    await asyncio.sleep(0.1)
+        await _load("f1")  # build 0 is held: its thread keeps running
     (stuck,) = analysis._SYNTHETIC_EXITS_IN_FLIGHT.values()
+    (key,) = analysis._SYNTHETIC_EXITS_STARTED
+    # Fake clock: the build started longer ago than the cap.
+    analysis._SYNTHETIC_EXITS_STARTED[key] -= (
+        analysis._SYNTHETIC_EXITS_BUILD_MAX_SECONDS + 1
+    )
     for fill_id in ("f2", "f3"):
         with pytest.raises(analysis._AnalyticsDependencyTimeout):
             await _load(fill_id)
-    await asyncio.sleep(0.1)  # let any wrongly started second build reach its thread
-    assert len(calls) == 1  # the thread still runs past the cap: no second build
+
     assert list(analysis._SYNTHETIC_EXITS_IN_FLIGHT.values()) == [stuck]
     assert not stuck.cancelled()
     stuck_logs = [r for r in caplog.records if "build stuck" in r.getMessage()]
     assert len(stuck_logs) == 1
-    release.set()
-    await asyncio.sleep(0.3)
+    await _release_and_settle(gated, 0)
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
     rows, _ = await _load(
         "f4"
-    )  # the old build is done: a new one starts, the f1 rows serve meanwhile
-    await asyncio.sleep(0.3)
+    )  # the old build is done: build 1 starts, the f1 rows serve
+    assert len(analysis._SYNTHETIC_EXITS_IN_FLIGHT) == 1
+    await _release_and_settle(gated, 1)
 
     assert len(rows) == 1
-    assert len(calls) == 2
+    assert gated.calls == 2
 
 
 @pytest.mark.asyncio
-async def test_cancelled_build_leaves_no_entry_and_no_cache(
-    replay_environment, monkeypatch
-):
-    calls: list[int] = []
-    _slow_build(monkeypatch, 0.2, calls)
+async def test_cancelled_build_leaves_no_entry_and_no_cache(gated):
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
         await _load("f1")
     (task,) = analysis._SYNTHETIC_EXITS_IN_FLIGHT.values()
     task.cancel()
-    await asyncio.sleep(0.4)
+    await _settle()
 
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
     assert analysis._SYNTHETIC_EXITS_CACHE is None
@@ -1494,27 +1521,13 @@ async def test_cancelled_build_leaves_no_entry_and_no_cache(
 
 @pytest.mark.asyncio
 async def test_stale_serve_omits_only_the_newer_build_exits(
-    replay_environment, monkeypatch
+    replay_environment, gated, monkeypatch
 ):
     """A stale serve may omit exits a newer build would add; it never omits the newer fills."""
+    history = replay_environment[0]
     fills = [_fill("f1", 1)]
-    calls: list[int] = []
-    release = threading.Event()
     seen: list[tuple[list[str], list[str]]] = []
-
-    def build(rows, exchange_history):
-        calls.append(1)
-        if len(calls) > 1:
-            release.wait(timeout=3)
-        return [
-            {
-                "strategy_id": "alpha",
-                "event_type": "filled",
-                "_id": f"exit-{len(calls)}",
-            }
-        ]
-
-    _performance_environment(monkeypatch, fills, build)
+    _performance_environment(monkeypatch, history, fills)
     replay = analysis._timed_leg_replay
 
     async def recording_replay(rows, *args, synthetic_rows=None, **kwargs):
@@ -1528,13 +1541,10 @@ async def test_stale_serve_omits_only_the_newer_build_exits(
 
     monkeypatch.setattr(analysis, "_timed_leg_replay", recording_replay)
     try:
-        await analysis.compute_strategy_performance("alpha")
-        await asyncio.sleep(0.2)
+        await _first_performance_build(gated)
         fills.append(_fill("f2", 2))
-        await analysis.compute_strategy_performance("alpha")
+        await analysis.compute_strategy_performance("alpha")  # build 1 held
     finally:
-        release.set()
-        await asyncio.sleep(0.2)
         api_module.db_manager = None
 
     assert seen[-1] == (["f1", "f2"], ["exit-1"])
