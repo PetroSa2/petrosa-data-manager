@@ -113,6 +113,7 @@ jobs:
           type=raw,value=${{ steps.version.outputs.version }}
     - name: Build and Push Docker Image
       id: build
+      continue-on-error: true
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: .
@@ -125,6 +126,29 @@ jobs:
         build-args: |
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
+    - name: Wait before push retry (Docker Hub 429)
+      if: steps.build.outcome == 'failure'
+      run: sleep 90
+    - name: Retry Build and Push Docker Image
+      id: build_retry
+      if: steps.build.outcome == 'failure'
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        platforms: linux/amd64
+        push: true
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-data-manager:candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        build-args: |
+          VERSION=${{ steps.version.outputs.version }}
+          COMMIT_SHA=${{ github.sha }}
+    - name: Fail if both build attempts failed
+      if: steps.build.outcome == 'failure' && steps.build_retry.outcome != 'success'
+      run: |
+        echo "Build and push failed on both attempts"
+        exit 1
     - name: Guard and promote release image tag
       uses: PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@9ceb293b5c72b83ac43193a247c547aab535faa3
       with:
