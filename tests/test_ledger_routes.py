@@ -205,6 +205,8 @@ def _positions_repo():
         poolclass=StaticPool,
     )
     with engine.begin() as connection:
+        # MySQL needs FROM DUAL for a SELECT with WHERE and no table; sqlite has no DUAL.
+        connection.execute(text("CREATE VIEW dual AS SELECT 1 AS x"))
         connection.execute(
             text(
                 "CREATE TABLE ledger_exchange_positions_snapshot (as_of_ms BIGINT PRIMARY KEY, "
@@ -271,7 +273,8 @@ def test_position_snapshot_put_uses_one_transaction_and_batched_rows():
     repo.put_positions(_positions_payload(), datetime.now())
     # Fails if the per-row insert loop comes back: that costs one commit and one statement per row.
     assert len(commits) == 1
-    assert len(statements) <= 4
+    # Fails on main: it ran a SELECT of the latest snapshot and a separate INSERT (3 statements).
+    assert len(statements) == 2
 
 
 @pytest.mark.parametrize(
@@ -291,8 +294,8 @@ def test_position_snapshot_binds_received_at_as_naive_utc(received_at):
         lambda conn, cur, stmt, params, ctx, many: binds.append(params),
     )
     repo.put_positions(_positions_payload(count=1), received_at)
-    snapshot = next(b for b in binds if len(b) == 5)
-    assert snapshot[-1] == datetime(2026, 12, 14, 12, 0, 0)
+    stamps = [v for b in binds for v in b if isinstance(v, datetime)]
+    assert stamps == [datetime(2026, 12, 14, 12, 0, 0)]
 
 
 def test_position_snapshot_rolls_back_the_snapshot_when_a_row_fails():
@@ -862,3 +865,72 @@ def test_tieout_includes_symbol_attribution_for_exchange_fills(monkeypatch):
 
     attribution = result["days"][0]["attribution"]["by_symbol"]["BTCUSDT"]
     assert attribution["exchange_realized_and_fees"] == "3.25"
+
+
+def _counts(engine):
+    with engine.connect() as connection:
+        return (
+            connection.execute(
+                text("SELECT COUNT(*) FROM ledger_exchange_positions_snapshot")
+            ).scalar_one(),
+            connection.execute(
+                text("SELECT COUNT(*) FROM ledger_exchange_positions")
+            ).scalar_one(),
+        )
+
+
+def test_position_put_never_selects_the_latest_snapshot_separately():
+    repo, engine = _positions_repo()
+    statements = []
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cur, stmt, params, ctx, many: statements.append(stmt),
+    )
+    repo.put_positions(_positions_payload(count=2), datetime.now())
+    assert not any(s.lstrip().upper().startswith("SELECT") for s in statements)
+    assert "FROM DUAL WHERE NOT EXISTS" in statements[0]
+
+
+def test_position_put_same_hash_past_heartbeat_inserts_again():
+    repo, engine = _positions_repo()
+    repo.put_positions(_positions_payload(count=2), datetime.now())
+    later = repo.put_positions(
+        _positions_payload(as_of_ms=1_000_000 + 60_000, count=2), datetime.now()
+    )
+    assert later["created"] is True
+    assert _counts(engine) == (2, 4)
+
+
+def test_position_put_new_hash_inside_heartbeat_inserts_snapshot_and_rows():
+    repo, engine = _positions_repo()
+    repo.put_positions(_positions_payload(count=2), datetime.now())
+    changed = _positions_payload(as_of_ms=1_000_100, count=3)
+    assert repo.put_positions(changed, datetime.now())["created"] is True
+    assert _counts(engine) == (2, 5)
+
+
+def test_position_put_empty_rows_writes_only_the_snapshot():
+    repo, engine = _positions_repo()
+    assert repo.put_positions(_positions_payload(count=0), datetime.now()) == {
+        "as_of_ms": 1_000_000,
+        "created": True,
+    }
+    assert _counts(engine) == (1, 0)
+
+
+def test_position_put_records_each_stage(monkeypatch):
+    repo, _ = _positions_repo()
+    stages = []
+    monkeypatch.setattr(
+        ledger_repository,
+        "record_report_stage",
+        lambda report, stage, duration, **_: stages.append((report, stage)),
+    )
+    repo.put_positions(_positions_payload(count=1), datetime.now())
+    assert stages == [
+        ("ledger_positions_put", "ping"),
+        ("ledger_positions_put", "dedupe_insert"),
+        ("ledger_positions_put", "rows"),
+        ("ledger_positions_put", "commit"),
+    ]

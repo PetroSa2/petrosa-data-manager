@@ -24,6 +24,7 @@ from data_manager.services.ledger_tolerance import (
     calculate_tolerance,
     fallback_limits,
 )
+from data_manager.services.report_precompute import record_report_stage
 
 logger = logging.getLogger(__name__)
 _exchange_info = ExchangeInfoCache()
@@ -297,41 +298,44 @@ class LedgerRepository(BaseRepository):
         heartbeat = int(os.getenv("LEDGER_POSITIONS_HEARTBEAT_SECONDS", "60"))
         if self.mysql is None:
             raise RuntimeError("MySQL is not available")
+        as_of_ms = int(payload["as_of_ms"])
+        started = monotonic()
         engine = self.mysql._ensure_connected()
-        # One transaction and one batched row insert: a commit per row made the call take seconds (#1079).
+        stage_at = monotonic()
+        record_report_stage("ledger_positions_put", "ping", stage_at - started)
+        # One transaction, one batched row insert (#1079) and one dedupe-and-insert statement (#1079):
+        # the snapshot is inserted only when the latest one does not carry the same hash inside the
+        # heartbeat window, and the row count says which happened. MAX() in the subquery, not ORDER BY
+        # and LIMIT, keeps it valid on MySQL 5.7.
         with engine.begin() as connection:
-            latest = (
+            created = (
                 connection.execute(
                     text(
-                        "SELECT * FROM ledger_exchange_positions_snapshot "
-                        "ORDER BY as_of_ms DESC LIMIT 1"
-                    )
-                )
-                .mappings()
-                .first()
+                        "INSERT INTO ledger_exchange_positions_snapshot "
+                        "(as_of_ms,position_count,source_run_id,payload_hash,received_at) "
+                        "SELECT :as_of_ms,:position_count,:source_run_id,:payload_hash,:received_at "
+                        "FROM DUAL WHERE NOT EXISTS ("
+                        "SELECT 1 FROM ledger_exchange_positions_snapshot s "
+                        "WHERE s.as_of_ms = (SELECT MAX(as_of_ms) "
+                        "FROM ledger_exchange_positions_snapshot) "
+                        "AND s.payload_hash = :payload_hash "
+                        "AND :as_of_ms - s.as_of_ms < :heartbeat_ms)"
+                    ),
+                    {
+                        "as_of_ms": as_of_ms,
+                        "position_count": len(payload["rows"]),
+                        "source_run_id": payload["source_run_id"],
+                        "payload_hash": digest,
+                        "received_at": _naive_utc(received_at),
+                        "heartbeat_ms": heartbeat * 1000,
+                    },
+                ).rowcount
+                == 1
             )
-            if (
-                latest
-                and latest["payload_hash"] == digest
-                and int(payload["as_of_ms"]) - int(latest["as_of_ms"])
-                < heartbeat * 1000
-            ):
-                return {"as_of_ms": payload["as_of_ms"], "created": False}
-            connection.execute(
-                text(
-                    "INSERT INTO ledger_exchange_positions_snapshot "
-                    "(as_of_ms,position_count,source_run_id,payload_hash,received_at) "
-                    "VALUES (:as_of_ms,:position_count,:source_run_id,:payload_hash,:received_at)"
-                ),
-                {
-                    "as_of_ms": payload["as_of_ms"],
-                    "position_count": len(payload["rows"]),
-                    "source_run_id": payload["source_run_id"],
-                    "payload_hash": digest,
-                    "received_at": _naive_utc(received_at),
-                },
-            )
-            if payload["rows"]:
+            now = monotonic()
+            record_report_stage("ledger_positions_put", "dedupe_insert", now - stage_at)
+            stage_at = now
+            if created and payload["rows"]:
                 connection.execute(
                     text(
                         "INSERT INTO ledger_exchange_positions "
@@ -356,7 +360,11 @@ class LedgerRepository(BaseRepository):
                         for row in payload["rows"]
                     ],
                 )
-        return {"as_of_ms": payload["as_of_ms"], "created": True}
+            now = monotonic()
+            record_report_stage("ledger_positions_put", "rows", now - stage_at)
+            stage_at = now
+        record_report_stage("ledger_positions_put", "commit", monotonic() - stage_at)
+        return {"as_of_ms": payload["as_of_ms"], "created": created}
 
     def wallet_series(self, first: date, last: date) -> list[dict[str, Any]]:
         """The latest revision of each ledger day: wallet balance, the day's transfers and the balance time.
