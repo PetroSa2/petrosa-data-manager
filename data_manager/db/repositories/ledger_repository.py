@@ -294,52 +294,68 @@ class LedgerRepository(BaseRepository):
         digest = hashlib.sha256(
             json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        latest = (
-            self._run(
-                "SELECT * FROM ledger_exchange_positions_snapshot ORDER BY as_of_ms DESC LIMIT 1"
-            )
-            .mappings()
-            .first()
-        )
         heartbeat = int(os.getenv("LEDGER_POSITIONS_HEARTBEAT_SECONDS", "60"))
-        if (
-            latest
-            and latest["payload_hash"] == digest
-            and int(payload["as_of_ms"]) - int(latest["as_of_ms"]) < heartbeat * 1000
-        ):
-            return {"as_of_ms": payload["as_of_ms"], "created": False}
-        self._run(
-            "INSERT INTO ledger_exchange_positions_snapshot "
-            "(as_of_ms,position_count,source_run_id,payload_hash,received_at) "
-            "VALUES (:as_of_ms,:position_count,:source_run_id,:payload_hash,:received_at)",
-            {
-                "as_of_ms": payload["as_of_ms"],
-                "position_count": len(payload["rows"]),
-                "source_run_id": payload["source_run_id"],
-                "payload_hash": digest,
-                "received_at": _naive_utc(received_at),
-            },
-        )
-        for row in payload["rows"]:
-            self._run(
-                "INSERT INTO ledger_exchange_positions "
-                "(as_of_ms,symbol,position_side,quantity,entry_price,mark_price,unrealized_pnl) "
-                "VALUES (:as_of_ms,:symbol,:position_side,:quantity,:entry_price,:mark_price,:unrealized_pnl)",
+        if self.mysql is None:
+            raise RuntimeError("MySQL is not available")
+        engine = self.mysql._ensure_connected()
+        # One transaction and one batched row insert: a commit per row made the call take seconds (#1079).
+        with engine.begin() as connection:
+            latest = (
+                connection.execute(
+                    text(
+                        "SELECT * FROM ledger_exchange_positions_snapshot "
+                        "ORDER BY as_of_ms DESC LIMIT 1"
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if (
+                latest
+                and latest["payload_hash"] == digest
+                and int(payload["as_of_ms"]) - int(latest["as_of_ms"])
+                < heartbeat * 1000
+            ):
+                return {"as_of_ms": payload["as_of_ms"], "created": False}
+            connection.execute(
+                text(
+                    "INSERT INTO ledger_exchange_positions_snapshot "
+                    "(as_of_ms,position_count,source_run_id,payload_hash,received_at) "
+                    "VALUES (:as_of_ms,:position_count,:source_run_id,:payload_hash,:received_at)"
+                ),
                 {
                     "as_of_ms": payload["as_of_ms"],
-                    **{
-                        k: Decimal(row[k])
-                        for k in (
-                            "quantity",
-                            "entry_price",
-                            "mark_price",
-                            "unrealized_pnl",
-                        )
-                    },
-                    "symbol": row["symbol"],
-                    "position_side": row["position_side"],
+                    "position_count": len(payload["rows"]),
+                    "source_run_id": payload["source_run_id"],
+                    "payload_hash": digest,
+                    "received_at": _naive_utc(received_at),
                 },
             )
+            if payload["rows"]:
+                connection.execute(
+                    text(
+                        "INSERT INTO ledger_exchange_positions "
+                        "(as_of_ms,symbol,position_side,quantity,entry_price,mark_price,unrealized_pnl) "
+                        "VALUES (:as_of_ms,:symbol,:position_side,:quantity,:entry_price,:mark_price,:unrealized_pnl)"
+                    ),
+                    [
+                        {
+                            "as_of_ms": payload["as_of_ms"],
+                            **{
+                                k: Decimal(row[k])
+                                for k in (
+                                    "quantity",
+                                    "entry_price",
+                                    "mark_price",
+                                    "unrealized_pnl",
+                                )
+                            },
+                            "symbol": row["symbol"],
+                            "position_side": row["position_side"],
+                        }
+                        for row in payload["rows"]
+                    ],
+                )
         return {"as_of_ms": payload["as_of_ms"], "created": True}
 
     def wallet_series(self, first: date, last: date) -> list[dict[str, Any]]:
