@@ -1136,7 +1136,7 @@ async def _load(fill_id):
 async def test_slow_build_fills_the_cache_for_the_next_call(
     replay_environment, monkeypatch
 ):
-    calls = []
+    calls: list[int] = []
     _slow_build(monkeypatch, 0.2, calls)
 
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
@@ -1154,7 +1154,7 @@ async def test_slow_build_fills_the_cache_for_the_next_call(
 async def test_failed_build_pops_in_flight_stores_nothing_and_retries(
     replay_environment, monkeypatch
 ):
-    calls = []
+    calls: list[int] = []
     _slow_build(monkeypatch, 0.1, calls, fail=True)
 
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
@@ -1173,7 +1173,7 @@ async def test_failed_build_pops_in_flight_stores_nothing_and_retries(
 async def test_new_fill_serves_old_rows_with_one_build_in_flight(
     replay_environment, monkeypatch
 ):
-    calls = []
+    calls: list[int] = []
     _slow_build(monkeypatch, 0.2, calls)
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
         await _load("f1")
@@ -1191,7 +1191,7 @@ async def test_new_fill_serves_old_rows_with_one_build_in_flight(
 
 @pytest.mark.asyncio
 async def test_stale_limit_is_honoured(replay_environment, monkeypatch):
-    calls = []
+    calls: list[int] = []
     _slow_build(monkeypatch, 0.2, calls)
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
         await _load("f1")
@@ -1213,6 +1213,7 @@ async def test_timeout_log_names_synthetic_exits(
 ):
     rows = [{"strategy_id": "alpha", "event_type": "filled"}]
     mysql = SimpleNamespace(query_range=lambda *_args, **_kwargs: [])
+    assert api_module.db_manager is not None
     mongodb = api_module.db_manager.mongodb_adapter
     api_module.db_manager = SimpleNamespace(
         mysql_adapter=mysql, mongodb_adapter=mongodb
