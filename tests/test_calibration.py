@@ -369,6 +369,11 @@ def test_request_duration_has_long_report_buckets() -> None:
     assert 60.0 in REQUEST_DURATION._upper_bounds
 
 
+def test_request_duration_has_fine_buckets_for_p95() -> None:
+    for le in (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0):
+        assert le in REQUEST_DURATION._upper_bounds
+
+
 @pytest.mark.asyncio
 async def test_latest_calibration_route_adds_freshness() -> None:
     class Mongo:
