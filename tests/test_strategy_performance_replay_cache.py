@@ -117,6 +117,7 @@ def replay_environment(monkeypatch):
     analysis._SYNTHETIC_EXITS_CACHE_SEQ = 0
     analysis._SYNTHETIC_EXITS_IN_FLIGHT.clear()
     analysis._SYNTHETIC_EXITS_STARTED.clear()
+    analysis._SYNTHETIC_EXITS_EXPIRED.clear()
     analysis._EXECUTION_EVENTS_CACHE = None
     analysis._EXECUTION_EVENTS_CACHE_AT = 0.0
     analysis._EXECUTION_EVENTS_IN_FLIGHT.clear()
@@ -132,6 +133,7 @@ def replay_environment(monkeypatch):
     analysis._SYNTHETIC_EXITS_CACHE_SEQ = 0
     analysis._SYNTHETIC_EXITS_IN_FLIGHT.clear()
     analysis._SYNTHETIC_EXITS_STARTED.clear()
+    analysis._SYNTHETIC_EXITS_EXPIRED.clear()
     analysis._EXECUTION_EVENTS_CACHE = None
     analysis._EXECUTION_EVENTS_CACHE_AT = 0.0
     analysis._EXECUTION_EVENTS_IN_FLIGHT.clear()
@@ -1433,7 +1435,9 @@ async def test_stale_rows_of_another_cut_over_or_source_are_not_served(
 
 
 @pytest.mark.asyncio
-async def test_hung_build_is_dropped_after_the_age_cap(replay_environment, monkeypatch):
+async def test_stuck_build_past_the_age_cap_blocks_a_second_build(
+    replay_environment, monkeypatch, caplog
+):
     calls: list[int] = []
     release = threading.Event()
 
@@ -1446,17 +1450,30 @@ async def test_hung_build_is_dropped_after_the_age_cap(replay_environment, monke
     monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
     monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(analysis, "_SYNTHETIC_EXITS_BUILD_MAX_SECONDS", 0.05)
+    caplog.set_level("WARNING", logger=analysis.logger.name)
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
         await _load("f1")
     await asyncio.sleep(0.1)
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f2")
+    (stuck,) = analysis._SYNTHETIC_EXITS_IN_FLIGHT.values()
+    for fill_id in ("f2", "f3"):
+        with pytest.raises(analysis._AnalyticsDependencyTimeout):
+            await _load(fill_id)
+    await asyncio.sleep(0.1)  # let any wrongly started second build reach its thread
+    assert len(calls) == 1  # the thread still runs past the cap: no second build
+    assert list(analysis._SYNTHETIC_EXITS_IN_FLIGHT.values()) == [stuck]
+    assert not stuck.cancelled()
+    stuck_logs = [r for r in caplog.records if "build stuck" in r.getMessage()]
+    assert len(stuck_logs) == 1
     release.set()
     await asyncio.sleep(0.3)
+    assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
+    rows, _ = await _load(
+        "f4"
+    )  # the old build is done: a new one starts, the f1 rows serve meanwhile
+    await asyncio.sleep(0.3)
 
+    assert len(rows) == 1
     assert len(calls) == 2
-    assert analysis._SYNTHETIC_EXITS_CACHE is not None
-    assert analysis._SYNTHETIC_EXITS_CACHE[0][1] == "f2"
 
 
 @pytest.mark.asyncio

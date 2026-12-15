@@ -264,9 +264,11 @@ _SYNTHETIC_EXITS_CACHE_AT = 0.0
 _SYNTHETIC_EXITS_CACHE_SEQ = 0
 _SYNTHETIC_EXITS_BUILD_SEQ = 0
 _SYNTHETIC_EXITS_STALE_MAX_SECONDS = 600.0  # counted from when the build finished
-# A build still in flight after this long is dropped so a hung executor job cannot block every later build.
+# A build still in flight after this long is marked expired and logged once. Its executor thread cannot be
+# stopped, so it stays in flight and no new build starts until it is done: two heavy builds never run at once.
 _SYNTHETIC_EXITS_BUILD_MAX_SECONDS = 120.0
 _SYNTHETIC_EXITS_STARTED: dict[Any, float] = {}
+_SYNTHETIC_EXITS_EXPIRED: set[Any] = set()
 # The (snapshot, fill id) the served synthetic exits were BUILT at, so the leg replay key follows the rows the
 # request really used (stale or fresh) as well as the current fill id.
 _SYNTHETIC_SERVED_VERSION: contextvars.ContextVar[
@@ -412,6 +414,7 @@ def _start_synthetic_exits_build(
         if _SYNTHETIC_EXITS_IN_FLIGHT.get(version) is finished:
             _SYNTHETIC_EXITS_IN_FLIGHT.pop(version, None)
             _SYNTHETIC_EXITS_STARTED.pop(version, None)
+            _SYNTHETIC_EXITS_EXPIRED.discard(version)
         if finished.cancelled() or finished.exception() is not None:
             return
         if seq > _SYNTHETIC_EXITS_CACHE_SEQ:
@@ -907,17 +910,18 @@ async def _load_synthetic_exits(
         _SYNTHETIC_SERVED_VERSION.set((version[0], version[1]))
     else:
         synthetic_started = monotonic()
-        for key, running in list(_SYNTHETIC_EXITS_IN_FLIGHT.items()):
+        for key in list(_SYNTHETIC_EXITS_IN_FLIGHT):
+            age = monotonic() - _SYNTHETIC_EXITS_STARTED.get(key, 0.0)
             if (
-                monotonic() - _SYNTHETIC_EXITS_STARTED.get(key, 0.0)
-                > _SYNTHETIC_EXITS_BUILD_MAX_SECONDS
+                age > _SYNTHETIC_EXITS_BUILD_MAX_SECONDS
+                and key not in _SYNTHETIC_EXITS_EXPIRED
             ):
+                _SYNTHETIC_EXITS_EXPIRED.add(key)
                 logger.warning(
-                    "performance: stage=synthetic_exits build too old, dropped"
+                    "performance: stage=synthetic_exits build stuck age=%.1fs; "
+                    "no new build until it ends",
+                    age,
                 )
-                _SYNTHETIC_EXITS_IN_FLIGHT.pop(key, None)
-                _SYNTHETIC_EXITS_STARTED.pop(key, None)
-                running.cancel()
         task = _SYNTHETIC_EXITS_IN_FLIGHT.get(version)
         if task is None and not _SYNTHETIC_EXITS_IN_FLIGHT:
             task = _start_synthetic_exits_build(
