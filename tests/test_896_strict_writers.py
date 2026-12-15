@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -184,6 +185,13 @@ class RecordingLedger(ledger.LedgerRepository):
     def __init__(self):
         super().__init__(None, None)
         self.conn = StrictConnection()
+        # put_positions opens one transaction itself instead of going through _run.
+        self.mysql = cast(
+            Any,
+            SimpleNamespace(
+                _ensure_connected=lambda: SimpleNamespace(begin=lambda: self.conn)
+            ),
+        )
 
     def _run(self, statement, params=None):
         result = self.conn.execute(statement, params)

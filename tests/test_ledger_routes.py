@@ -1,15 +1,18 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.pool import StaticPool
 
 from data_manager.api.routes import ledger
 from data_manager.db.repositories import ledger_repository
@@ -186,30 +189,126 @@ def test_insert_day_final_restatement_increments_metric():
     assert any("ledger_exchange_metrics" in statement for statement in repo.statements)
 
 
-def test_position_snapshot_deduplicates_and_writes_rows():
-    payload = {
-        "as_of_ms": 1000,
+class _SqliteAdapter:
+    def __init__(self, engine):
+        self.engine = engine
+
+    def _ensure_connected(self):
+        return self.engine
+
+
+def _positions_repo():
+    sqlite3.register_adapter(Decimal, str)  # sqlite has no DECIMAL binding; MySQL does
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE ledger_exchange_positions_snapshot (as_of_ms BIGINT PRIMARY KEY, "
+                "position_count INT, source_run_id TEXT, payload_hash TEXT, received_at TEXT)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE ledger_exchange_positions (as_of_ms BIGINT, symbol TEXT, position_side TEXT, "
+                "quantity NUMERIC, entry_price NUMERIC, mark_price NUMERIC, unrealized_pnl NUMERIC, "
+                "PRIMARY KEY (as_of_ms, symbol, position_side))"
+            )
+        )
+    return ledger.LedgerRepository(_SqliteAdapter(engine), None), engine  # type: ignore[arg-type]
+
+
+def _positions_payload(as_of_ms=1_000_000, count=40):
+    return {
+        "as_of_ms": as_of_ms,
         "source_run_id": "run",
         "rows": [
             {
-                "symbol": "BTCUSDT",
-                "position_side": "LONG",
-                "quantity": "1",
-                "entry_price": "2",
-                "mark_price": "3",
-                "unrealized_pnl": "1",
+                "symbol": f"SYM{i}USDT",
+                "position_side": "LONG" if i % 2 else "SHORT",
+                "quantity": "1.5",
+                "entry_price": "2.25",
+                "mark_price": "3.5",
+                "unrealized_pnl": "1.875",
             }
+            for i in range(count)
         ],
     }
-    digest = hashlib.sha256(
-        json.dumps(
-            {"rows": payload["rows"]}, sort_keys=True, separators=(",", ":")
-        ).encode()
-    ).hexdigest()
-    repo = FakeLedgerRepository([Result(None), Result(), Result()])
-    assert repo.put_positions(payload, datetime.now())["created"] is True
-    same = FakeLedgerRepository([Result({"payload_hash": digest, "as_of_ms": 900})])
-    assert same.put_positions(payload, datetime.now())["created"] is False
+
+
+def test_position_snapshot_deduplicates_and_writes_rows():
+    repo, engine = _positions_repo()
+    payload = _positions_payload()
+    assert repo.put_positions(payload, datetime.now()) == {
+        "as_of_ms": 1_000_000,
+        "created": True,
+    }
+    again = repo.put_positions({**payload, "as_of_ms": 1_000_500}, datetime.now())
+    assert again == {"as_of_ms": 1_000_500, "created": False}
+    with engine.connect() as connection:
+        stored = connection.execute(
+            text("SELECT COUNT(*) FROM ledger_exchange_positions")
+        ).scalar_one()
+        snapshots = connection.execute(
+            text("SELECT COUNT(*) FROM ledger_exchange_positions_snapshot")
+        ).scalar_one()
+    assert (stored, snapshots) == (40, 1)
+
+
+def test_position_snapshot_put_uses_one_transaction_and_batched_rows():
+    repo, engine = _positions_repo()
+    commits = []
+    statements = []
+    event.listen(engine, "commit", lambda conn: commits.append(1))
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cur, stmt, params, ctx, many: statements.append(stmt),
+    )
+    repo.put_positions(_positions_payload(), datetime.now())
+    # Fails if the per-row insert loop comes back: that costs one commit and one statement per row.
+    assert len(commits) == 1
+    assert len(statements) <= 4
+
+
+@pytest.mark.parametrize(
+    "received_at",
+    [
+        datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC),
+        "2026-12-14T12:00:00+00:00",
+        "2026-12-14T12:00:00Z",
+    ],
+)
+def test_position_snapshot_binds_received_at_as_naive_utc(received_at):
+    repo, engine = _positions_repo()
+    binds = []
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cur, stmt, params, ctx, many: binds.append(params),
+    )
+    repo.put_positions(_positions_payload(count=1), received_at)
+    snapshot = next(b for b in binds if len(b) == 5)
+    assert snapshot[-1] == datetime(2026, 12, 14, 12, 0, 0)
+
+
+def test_position_snapshot_rolls_back_the_snapshot_when_a_row_fails():
+    repo, engine = _positions_repo()
+    payload = _positions_payload(count=3)
+    payload["rows"][2]["symbol"] = payload["rows"][0]["symbol"]
+    payload["rows"][2]["position_side"] = payload["rows"][0]["position_side"]
+    with pytest.raises(Exception):
+        repo.put_positions(payload, datetime.now())
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text("SELECT COUNT(*) FROM ledger_exchange_positions_snapshot")
+            ).scalar_one()
+            == 0
+        )
 
 
 @pytest.mark.asyncio
