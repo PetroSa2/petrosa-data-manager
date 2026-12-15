@@ -3,6 +3,7 @@ Main application entry point for Petrosa Data Manager.
 """
 
 import asyncio
+import gc
 import logging
 import os
 import random
@@ -471,6 +472,10 @@ class DataManagerApp:
 
         self._start_loop_lag_monitor()
         await asyncio.to_thread(_warm_analytics_imports)
+        # dm#1006: after the imports, before the API task, DB init and every other task: freeze only the import-time heap.
+        gc.collect()
+        gc.freeze()
+        logger.info("GC_FREEZE frozen=%d", gc.get_freeze_count())
         self._summary_task = asyncio.create_task(summary_loop(self._shutdown_event))
 
         # Start Prometheus metrics server
