@@ -35,9 +35,21 @@ async def test_start_freezes_once_before_api_task_and_db_init(monkeypatch, caplo
     monkeypatch.setattr(main_module.constants, "ENABLE_API", True)
     monkeypatch.setattr(main_module, "initialize_readiness_metrics", lambda: None)
     monkeypatch.setattr(main_module, "start_http_server", lambda port: None)
-    monkeypatch.setattr(main_module, "_warm_analytics_imports", lambda: None)
     monkeypatch.setattr(
-        main_module.DataManagerApp, "_start_loop_lag_monitor", lambda self: None
+        main_module, "_warm_analytics_imports", lambda: order.append("warm")
+    )
+    real_monitor = main_module.DataManagerApp._start_loop_lag_monitor
+
+    def spy_monitor(self):
+        order.append("monitor")
+        real_monitor(self)
+
+    async def fake_summary(shutdown_event):
+        order.append("summary")
+
+    monkeypatch.setattr(main_module, "summary_loop", fake_summary)
+    monkeypatch.setattr(
+        main_module.DataManagerApp, "_start_loop_lag_monitor", spy_monitor
     )
     monkeypatch.setattr(main_module.DataManagerApp, "_run_api_server", fake_api)
     monkeypatch.setattr(
@@ -53,10 +65,11 @@ async def test_start_freezes_once_before_api_task_and_db_init(monkeypatch, caplo
             order.append("api_done")
     finally:
         gc.unfreeze()
-        if app._summary_task is not None:
-            app._summary_task.cancel()
+        if app.loop_lag_monitor_task is not None:
+            app.loop_lag_monitor_task.cancel()
 
     assert order.count("freeze") == 1
-    assert order.index("freeze") < order.index("after_api")
+    for later in ("monitor", "warm", "summary", "after_api"):
+        assert order.index("freeze") < order.index(later)
     assert order.index("freeze") < order.index("api_done")
     assert any(r.getMessage().startswith("GC_FREEZE frozen=") for r in caplog.records)

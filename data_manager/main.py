@@ -470,12 +470,13 @@ class DataManagerApp:
             },
         )
 
-        self._start_loop_lag_monitor()
-        await asyncio.to_thread(_warm_analytics_imports)
-        # dm#1006: after the imports, before the API task, DB init and every other task: freeze only the import-time heap.
+        # dm#1006: freeze only the import-time heap, before the loop-lag monitor and any await that can run a task.
         gc.collect()
         gc.freeze()
         logger.info("GC_FREEZE frozen=%d", gc.get_freeze_count())
+
+        self._start_loop_lag_monitor()
+        await asyncio.to_thread(_warm_analytics_imports)
         self._summary_task = asyncio.create_task(summary_loop(self._shutdown_event))
 
         # Start Prometheus metrics server
