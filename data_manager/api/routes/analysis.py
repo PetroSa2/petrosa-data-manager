@@ -267,11 +267,11 @@ _SYNTHETIC_EXITS_STALE_MAX_SECONDS = 600.0  # counted from when the build finish
 # A build still in flight after this long is dropped so a hung executor job cannot block every later build.
 _SYNTHETIC_EXITS_BUILD_MAX_SECONDS = 120.0
 _SYNTHETIC_EXITS_STARTED: dict[Any, float] = {}
-# The snapshot of the synthetic exits the current request was served, so the leg replay key follows the rows
-# it really used (stale or fresh) plus the current fill id.
-_SYNTHETIC_SERVED_SNAPSHOT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
-    "synthetic_served_snapshot", default=None
-)
+# The (snapshot, fill id) the served synthetic exits were BUILT at, so the leg replay key follows the rows the
+# request really used (stale or fresh) as well as the current fill id.
+_SYNTHETIC_SERVED_VERSION: contextvars.ContextVar[
+    tuple[int | None, str | None] | None
+] = contextvars.ContextVar("synthetic_served_version", default=None)
 _EXECUTION_EVENTS_CACHE: (
     tuple[int, str | None, str | None, list[dict[str, Any]]] | None
 ) = None
@@ -311,7 +311,12 @@ _EXCHANGE_HISTORY_IN_FLIGHT: dict[
     int, asyncio.Task[tuple[tuple[int | None, int | None, int], dict[str, Any]]]
 ] = {}
 _LEG_REPLAY_CACHE: dict[
-    tuple[str, tuple[int | None, str | None, int] | None, str], dict[str, Any]
+    tuple[
+        str,
+        tuple[tuple[int | None, str | None] | None, str | None, int] | None,
+        str,
+    ],
+    dict[str, Any],
 ] = {}
 _BASE_PERFORMANCE_CACHE: tuple[int, str | None, str, dict[str, Any]] | None = None
 _BASE_PERFORMANCE_IN_FLIGHT: dict[
@@ -899,7 +904,7 @@ async def _load_synthetic_exits(
     exits_cache = _SYNTHETIC_EXITS_CACHE
     if exits_cache is not None and exits_cache[0] == version:
         synthetic = exits_cache[1]
-        _SYNTHETIC_SERVED_SNAPSHOT.set(version[0])
+        _SYNTHETIC_SERVED_VERSION.set((version[0], version[1]))
     else:
         synthetic_started = monotonic()
         for key, running in list(_SYNTHETIC_EXITS_IN_FLIGHT.items()):
@@ -926,7 +931,7 @@ async def _load_synthetic_exits(
             synthetic = await asyncio.wait_for(
                 asyncio.shield(task), _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS
             )
-            _SYNTHETIC_SERVED_SNAPSHOT.set(version[0])
+            _SYNTHETIC_SERVED_VERSION.set((version[0], version[1]))
         except TimeoutError as exc:
             last_good = _SYNTHETIC_EXITS_CACHE
             if (
@@ -941,7 +946,7 @@ async def _load_synthetic_exits(
                     len(last_good[1]),
                 )
                 synthetic = last_good[1]
-                _SYNTHETIC_SERVED_SNAPSHOT.set(last_good[0][0])
+                _SYNTHETIC_SERVED_VERSION.set((last_good[0][0], last_good[0][1]))
             else:
                 timeout = _AnalyticsDependencyTimeout()
                 timeout.stage = "synthetic_exits"
@@ -1777,7 +1782,7 @@ async def compute_strategy_performance(strategy_id: str):
             overlay_started = monotonic()
             synthetic_rows: list[dict[str, Any]] = []
             cut_over_ms: int | None = None
-            _SYNTHETIC_SERVED_SNAPSHOT.set(None)
+            _SYNTHETIC_SERVED_VERSION.set(None)
             try:
                 synthetic_rows, cut_over_ms = await _load_synthetic_exits(
                     strategy_id,
@@ -1807,10 +1812,10 @@ async def compute_strategy_performance(strategy_id: str):
                 overlay = None
             if not overlay_timeout:
                 source_id = id(_analytics_database(mongodb)["execution_events"])
-                # The key follows the exits snapshot actually served plus the CURRENT fill id, so a stale
-                # serve never reuses a leg book built from older fills.
+                # The key holds the version the served exits were built at AND the current fill id: a stale
+                # serve never reuses a book of older fills, and a fresh build never reuses a stale-serve book.
                 synthetic_version = (
-                    _SYNTHETIC_SERVED_SNAPSHOT.get(),
+                    _SYNTHETIC_SERVED_VERSION.get(),
                     latest_fill_id,
                     source_id,
                 )

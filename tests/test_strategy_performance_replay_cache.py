@@ -1278,28 +1278,14 @@ def _fill(fill_id, timestamp):
     }
 
 
-@pytest.mark.asyncio
-async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
-    replay_environment, monkeypatch
-):
+def _performance_environment(monkeypatch, fills, build):
+    """Route performance with real-shaped fills; the leg replay's realized counts fills plus synthetic exits."""
     monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
     assert api_module.db_manager is not None
     api_module.db_manager = SimpleNamespace(
         mysql_adapter=SimpleNamespace(query_range=lambda *_a, **_k: []),
         mongodb_adapter=api_module.db_manager.mongodb_adapter,
     )
-    fills = [_fill("f1", 1)]
-    calls: list[int] = []
-    release = threading.Event()
-
-    def build(rows, exchange_history):
-        calls.append(1)
-        if len(calls) > 1:
-            release.wait(
-                timeout=3
-            )  # later builds stay running: every later call serves stale rows
-        return [{"strategy_id": "alpha", "event_type": "filled"}]
-
     monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
     monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(
@@ -1326,11 +1312,11 @@ async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
         ),
     )
 
-    async def replay(rows, *_args, **_kwargs):
+    async def replay(rows, *_args, synthetic_rows=None, **_kwargs):
         return {
             "complete": True,
             "outcomes": [],
-            "realized": float(len(rows)),
+            "realized": float(len(rows) + len(synthetic_rows or [])),
             "held_unrealized": 0.0,
             "orphaned_unrealized": 0.0,
             "orphaned_lots": 0,
@@ -1341,6 +1327,24 @@ async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
         }
 
     monkeypatch.setattr(analysis, "_timed_leg_replay", replay)
+
+
+@pytest.mark.asyncio
+async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
+    replay_environment, monkeypatch
+):
+    fills = [_fill("f1", 1)]
+    calls: list[int] = []
+    release = threading.Event()
+
+    def build(rows, exchange_history):
+        calls.append(1)
+        if len(calls) > 1:
+            # Later builds stay running: every later call serves stale rows.
+            release.wait(timeout=3)
+        return [{"strategy_id": "alpha", "event_type": "filled"}]
+
+    _performance_environment(monkeypatch, fills, build)
     try:
         await analysis.compute_strategy_performance("alpha")
         await asyncio.sleep(0.2)
@@ -1355,8 +1359,48 @@ async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
         api_module.db_manager = None
 
     assert len(calls) == 2
-    assert second["stats"]["realized_pnl"] == 2.0
-    assert third["stats"]["realized_pnl"] == 3.0
+    assert second["stats"]["realized_pnl"] == 3.0
+    assert third["stats"]["realized_pnl"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_fresh_build_after_stale_serve_does_not_reuse_stale_leg_book(
+    replay_environment, monkeypatch
+):
+    fills = [_fill("f1", 1)]
+    calls: list[int] = []
+    release = threading.Event()
+
+    def build(rows, exchange_history):
+        calls.append(1)
+        if len(calls) == 1:
+            return [{"strategy_id": "alpha", "event_type": "filled"}]
+        release.wait(timeout=3)
+        # The f2 build carries one more exit than the f1 rows served stale.
+        return [
+            {"strategy_id": "alpha", "event_type": "filled"},
+            {"strategy_id": "alpha", "event_type": "filled"},
+        ]
+
+    _performance_environment(monkeypatch, fills, build)
+    try:
+        await analysis.compute_strategy_performance("alpha")
+        await asyncio.sleep(0.2)
+        fills.append(_fill("f2", 2))
+        stale = await analysis.compute_strategy_performance("alpha")
+        release.set()
+        await asyncio.sleep(0.3)
+        cached = analysis._SYNTHETIC_EXITS_CACHE
+        assert cached is not None
+        assert cached[0][1] == "f2"
+        fresh = await analysis.compute_strategy_performance("alpha")
+    finally:
+        release.set()
+        api_module.db_manager = None
+
+    assert len(calls) == 2
+    assert stale["stats"]["realized_pnl"] == 3.0
+    assert fresh["stats"]["realized_pnl"] == 4.0
 
 
 @pytest.mark.asyncio
