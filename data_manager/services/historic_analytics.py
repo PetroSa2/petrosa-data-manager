@@ -23,6 +23,9 @@ EXECUTION_EVENT_ANALYTICS_COLUMNS = (
     "fill_price",
     "fill_time",
     "reason",
+    "fee",
+    "fee_asset",
+    "pnl",
     "payload",
 )
 

@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 import constants
 import data_manager.api.app as api_module
+from data_manager.api.routes.analysis import _run_heavy
 from data_manager.db.repositories.ledger_repository import LedgerRepository
 from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.round_book import (
@@ -113,6 +114,33 @@ async def _load_funding(
     return await asyncio.to_thread(repository.funding_by_symbol_day, first, last)
 
 
+# petrosa-data-manager#820: the book over every cached fill (up to 200k rows) was rebuilt on the event
+# loop for each request. It is built in the analytics executor and kept per fill-cache load (and
+# `end`), so a request only filters by period. shortcut: one entry, keyed on the process-local
+# fill-cache load time, so a scorecard with a different `to` rebuilds; upgrade if that gets common.
+_Built = tuple[RoundBook, datetime | None, bool]  # book, latest fill time, any fills
+_BookKey = tuple[float, datetime | None]
+_book_cache: tuple[_BookKey, _Built] | None = None
+
+
+def _fill_cache_key(end: datetime | None) -> _BookKey | None:
+    from data_manager.api.routes import strategy_net_r
+
+    loaded_at = strategy_net_r._fill_loaded_at
+    return (loaded_at, end) if loaded_at else None
+
+
+def _build_book(fills: list[dict[str, Any]]) -> _Built:
+    """Sort the fills and apply them to a fresh book; runs off the event loop."""
+    fills.sort(key=lambda row: _when(row) or datetime.min.replace(tzinfo=UTC))
+    book = RoundBook()
+    for row in drop_order_level_fills(fills):
+        book.apply(row)
+    times = [_when(row) for row in fills]
+    latest = max((t for t in times if t is not None), default=None)
+    return book, latest, bool(fills)
+
+
 async def _scored(start: datetime | None, end: datetime | None) -> Scored:
     manager = api_module.db_manager
     from data_manager.services.historic_analytics import get_mysql_adapter
@@ -123,11 +151,22 @@ async def _scored(start: datetime | None, end: datetime | None) -> Scored:
         raise HTTPException(status_code=503, detail="MongoDB is unavailable")
     source_errors: dict[str, str] = {}
     try:
+        before = _fill_cache_key(end)
         fills = await asyncio.wait_for(
             _load_fills(end), constants.ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS
         )
-        fills.sort(key=lambda row: _when(row) or datetime.min.replace(tzinfo=UTC))
-        if not fills:
+        key = _fill_cache_key(end)
+        if before is not None and before != key:
+            key = None  # the fill cache refreshed during the read: do not pair the old rows with the new key
+        global _book_cache
+        if key is not None and _book_cache is not None and _book_cache[0] == key:
+            built = _book_cache[1]
+        else:
+            built = await _run_heavy(_build_book, fills)
+            if key is not None:
+                _book_cache = (key, built)
+        book, latest, has_fills = built
+        if not has_fills:
             return Scored(
                 [],
                 RoundBook(),
@@ -141,9 +180,6 @@ async def _scored(start: datetime | None, end: datetime | None) -> Scored:
                 "execution_events_mysql" if mysql is not None else "execution_events",
                 None,
             )
-        book = RoundBook()
-        for row in drop_order_level_fills(fills):
-            book.apply(row)
     except HTTPException:
         raise
     except Exception as exc:
@@ -225,8 +261,6 @@ async def _scored(start: datetime | None, end: datetime | None) -> Scored:
     scored = score_rounds(
         book.closed, stops=stops, decisions=decisions, funding_cost=funding_cost
     )
-    timestamps = [_when(row) for row in fills]
-    latest = max((value for value in timestamps if value is not None), default=None)
     return Scored(
         scored,
         book,
