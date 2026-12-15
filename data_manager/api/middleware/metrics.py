@@ -24,7 +24,7 @@ REQUEST_DURATION = Histogram(
     "data_manager_request_duration_seconds",
     "Request duration in seconds",
     ["method", "endpoint"],
-    buckets=[0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
+    buckets=[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0],
 )
 
 REQUEST_SIZE = Histogram(
