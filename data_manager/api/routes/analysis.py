@@ -3,6 +3,7 @@ Analytics endpoints for computed metrics.
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -262,7 +263,15 @@ _SYNTHETIC_EXITS_IN_FLIGHT: dict[
 _SYNTHETIC_EXITS_CACHE_AT = 0.0
 _SYNTHETIC_EXITS_CACHE_SEQ = 0
 _SYNTHETIC_EXITS_BUILD_SEQ = 0
-_SYNTHETIC_EXITS_STALE_MAX_SECONDS = 600.0
+_SYNTHETIC_EXITS_STALE_MAX_SECONDS = 600.0  # counted from when the build finished
+# A build still in flight after this long is dropped so a hung executor job cannot block every later build.
+_SYNTHETIC_EXITS_BUILD_MAX_SECONDS = 120.0
+_SYNTHETIC_EXITS_STARTED: dict[Any, float] = {}
+# The snapshot of the synthetic exits the current request was served, so the leg replay key follows the rows
+# it really used (stale or fresh) plus the current fill id.
+_SYNTHETIC_SERVED_SNAPSHOT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "synthetic_served_snapshot", default=None
+)
 _EXECUTION_EVENTS_CACHE: (
     tuple[int, str | None, str | None, list[dict[str, Any]]] | None
 ) = None
@@ -390,12 +399,14 @@ def _start_synthetic_exits_build(
     seq = _SYNTHETIC_EXITS_BUILD_SEQ
     task = asyncio.create_task(_run_heavy(build_synthetic_exits, all_fills, history))
     _SYNTHETIC_EXITS_IN_FLIGHT[version] = task
+    _SYNTHETIC_EXITS_STARTED[version] = monotonic()
 
     def _done(finished: asyncio.Task[list[dict[str, Any]]]) -> None:
         global _SYNTHETIC_EXITS_CACHE, _SYNTHETIC_EXITS_CACHE_AT
         global _SYNTHETIC_EXITS_CACHE_SEQ
         if _SYNTHETIC_EXITS_IN_FLIGHT.get(version) is finished:
             _SYNTHETIC_EXITS_IN_FLIGHT.pop(version, None)
+            _SYNTHETIC_EXITS_STARTED.pop(version, None)
         if finished.cancelled() or finished.exception() is not None:
             return
         if seq > _SYNTHETIC_EXITS_CACHE_SEQ:
@@ -888,8 +899,20 @@ async def _load_synthetic_exits(
     exits_cache = _SYNTHETIC_EXITS_CACHE
     if exits_cache is not None and exits_cache[0] == version:
         synthetic = exits_cache[1]
+        _SYNTHETIC_SERVED_SNAPSHOT.set(version[0])
     else:
         synthetic_started = monotonic()
+        for key, running in list(_SYNTHETIC_EXITS_IN_FLIGHT.items()):
+            if (
+                monotonic() - _SYNTHETIC_EXITS_STARTED.get(key, 0.0)
+                > _SYNTHETIC_EXITS_BUILD_MAX_SECONDS
+            ):
+                logger.warning(
+                    "performance: stage=synthetic_exits build too old, dropped"
+                )
+                _SYNTHETIC_EXITS_IN_FLIGHT.pop(key, None)
+                _SYNTHETIC_EXITS_STARTED.pop(key, None)
+                running.cancel()
         task = _SYNTHETIC_EXITS_IN_FLIGHT.get(version)
         if task is None and not _SYNTHETIC_EXITS_IN_FLIGHT:
             task = _start_synthetic_exits_build(
@@ -903,10 +926,12 @@ async def _load_synthetic_exits(
             synthetic = await asyncio.wait_for(
                 asyncio.shield(task), _PERFORMANCE_OVERLAY_TIMEOUT_SECONDS
             )
+            _SYNTHETIC_SERVED_SNAPSHOT.set(version[0])
         except TimeoutError as exc:
             last_good = _SYNTHETIC_EXITS_CACHE
             if (
                 last_good is not None
+                and last_good[0][2] == version[2]
                 and last_good[2] == cut_over_ms
                 and monotonic() - _SYNTHETIC_EXITS_CACHE_AT
                 < _SYNTHETIC_EXITS_STALE_MAX_SECONDS
@@ -916,6 +941,7 @@ async def _load_synthetic_exits(
                     len(last_good[1]),
                 )
                 synthetic = last_good[1]
+                _SYNTHETIC_SERVED_SNAPSHOT.set(last_good[0][0])
             else:
                 timeout = _AnalyticsDependencyTimeout()
                 timeout.stage = "synthetic_exits"
@@ -1751,6 +1777,7 @@ async def compute_strategy_performance(strategy_id: str):
             overlay_started = monotonic()
             synthetic_rows: list[dict[str, Any]] = []
             cut_over_ms: int | None = None
+            _SYNTHETIC_SERVED_SNAPSHOT.set(None)
             try:
                 synthetic_rows, cut_over_ms = await _load_synthetic_exits(
                     strategy_id,
@@ -1780,11 +1807,12 @@ async def compute_strategy_performance(strategy_id: str):
                 overlay = None
             if not overlay_timeout:
                 source_id = id(_analytics_database(mongodb)["execution_events"])
+                # The key follows the exits snapshot actually served plus the CURRENT fill id, so a stale
+                # serve never reuses a leg book built from older fills.
                 synthetic_version = (
-                    _SYNTHETIC_EXITS_CACHE[0]
-                    if _SYNTHETIC_EXITS_CACHE is not None
-                    and _SYNTHETIC_EXITS_CACHE[0][2] == source_id
-                    else (None, latest_fill_id, source_id)
+                    _SYNTHETIC_SERVED_SNAPSHOT.get(),
+                    latest_fill_id,
+                    source_id,
                 )
                 replay_key = (strategy_id, synthetic_version, repr(overlay))
                 leg_book = _LEG_REPLAY_CACHE.get(replay_key)

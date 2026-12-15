@@ -116,6 +116,7 @@ def replay_environment(monkeypatch):
     analysis._SYNTHETIC_EXITS_CACHE_AT = 0.0
     analysis._SYNTHETIC_EXITS_CACHE_SEQ = 0
     analysis._SYNTHETIC_EXITS_IN_FLIGHT.clear()
+    analysis._SYNTHETIC_EXITS_STARTED.clear()
     analysis._EXECUTION_EVENTS_CACHE = None
     analysis._EXECUTION_EVENTS_CACHE_AT = 0.0
     analysis._EXECUTION_EVENTS_IN_FLIGHT.clear()
@@ -130,6 +131,7 @@ def replay_environment(monkeypatch):
     analysis._SYNTHETIC_EXITS_CACHE_AT = 0.0
     analysis._SYNTHETIC_EXITS_CACHE_SEQ = 0
     analysis._SYNTHETIC_EXITS_IN_FLIGHT.clear()
+    analysis._SYNTHETIC_EXITS_STARTED.clear()
     analysis._EXECUTION_EVENTS_CACHE = None
     analysis._EXECUTION_EVENTS_CACHE_AT = 0.0
     analysis._EXECUTION_EVENTS_IN_FLIGHT.clear()
@@ -1151,22 +1153,28 @@ async def test_slow_build_fills_the_cache_for_the_next_call(
 
 
 @pytest.mark.asyncio
-async def test_failed_build_pops_in_flight_stores_nothing_and_retries(
+async def test_failed_build_pops_in_flight_keeps_last_good_and_retries(
     replay_environment, monkeypatch
 ):
     calls: list[int] = []
+    _slow_build(monkeypatch, 0.1, calls)
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await _load("f1")
+    await asyncio.sleep(0.4)
+    good = analysis._SYNTHETIC_EXITS_CACHE
+    assert good is not None
     _slow_build(monkeypatch, 0.1, calls, fail=True)
 
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
+    rows, _ = await _load("f2")
     await asyncio.sleep(0.4)
     assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
-    assert analysis._SYNTHETIC_EXITS_CACHE is None
-    with pytest.raises(analysis._AnalyticsDependencyTimeout):
-        await _load("f1")
+    assert analysis._SYNTHETIC_EXITS_CACHE is good
+    retry_rows, _ = await _load("f2")
     await asyncio.sleep(0.4)
 
-    assert len(calls) == 2
+    assert len(rows) == 1
+    assert len(retry_rows) == 1
+    assert len(calls) == 3
 
 
 @pytest.mark.asyncio
@@ -1255,3 +1263,169 @@ async def test_timeout_log_names_synthetic_exits(
     assert any(
         "bounded dependency timeout stage=synthetic_exits" in m for m in messages
     )
+
+
+def _fill(fill_id, timestamp):
+    return {
+        "_id": fill_id,
+        "strategy_id": "alpha",
+        "event_type": "filled",
+        "timestamp": timestamp,
+        "symbol": "BTCUSDT",
+        "side": "BUY",
+        "quantity": 1.0,
+        "price": 100.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_stale_serve_does_not_reuse_leg_book_of_older_fills(
+    replay_environment, monkeypatch
+):
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
+    assert api_module.db_manager is not None
+    api_module.db_manager = SimpleNamespace(
+        mysql_adapter=SimpleNamespace(query_range=lambda *_a, **_k: []),
+        mongodb_adapter=api_module.db_manager.mongodb_adapter,
+    )
+    fills = [_fill("f1", 1)]
+    calls: list[int] = []
+    release = threading.Event()
+
+    def build(rows, exchange_history):
+        calls.append(1)
+        if len(calls) > 1:
+            release.wait(
+                timeout=3
+            )  # later builds stay running: every later call serves stale rows
+        return [{"strategy_id": "alpha", "event_type": "filled"}]
+
+    monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
+    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(
+        analysis,
+        "_load_execution_events",
+        AsyncMock(side_effect=lambda *_a, **_k: (list(fills), fills[-1]["_id"])),
+    )
+    monkeypatch.setattr(
+        analysis,
+        "_orphaned_lots_from_the_cache",
+        AsyncMock(return_value={"status": "enabled", "entries": []}),
+    )
+    monkeypatch.setattr(
+        analysis,
+        "_base_performance",
+        AsyncMock(
+            return_value={
+                "alpha": {
+                    "outcome": analysis.outcome_stats([], known_book=True),
+                    "breakdown": PnlBreakdown(realized=0.0, unrealized=0.0),
+                },
+                "__legacy_exit_side_mapped__": 0,
+            }
+        ),
+    )
+
+    async def replay(rows, *_args, **_kwargs):
+        return {
+            "complete": True,
+            "outcomes": [],
+            "realized": float(len(rows)),
+            "held_unrealized": 0.0,
+            "orphaned_unrealized": 0.0,
+            "orphaned_lots": 0,
+            "ledger_closed_unrealized": 0.0,
+            "ledger_closed_lots": 0,
+            "unmatched_quantity": 0.0,
+            "unmatched_lots": 0,
+        }
+
+    monkeypatch.setattr(analysis, "_timed_leg_replay", replay)
+    try:
+        await analysis.compute_strategy_performance("alpha")
+        await asyncio.sleep(0.2)
+        assert analysis._SYNTHETIC_EXITS_CACHE is not None
+        fills.append(_fill("f2", 2))
+        second = await analysis.compute_strategy_performance("alpha")
+        fills.append(_fill("f3", 3))
+        third = await analysis.compute_strategy_performance("alpha")
+    finally:
+        release.set()
+        await asyncio.sleep(0.2)
+        api_module.db_manager = None
+
+    assert len(calls) == 2
+    assert second["stats"]["realized_pnl"] == 2.0
+    assert third["stats"]["realized_pnl"] == 3.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["cut_over", "source"])
+async def test_stale_rows_of_another_cut_over_or_source_are_not_served(
+    replay_environment, monkeypatch, other
+):
+    history, _fills, calls, _reads = replay_environment
+    _slow_build(monkeypatch, 0.2, calls)
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await _load("f1")
+    await asyncio.sleep(0.5)
+    cached = analysis._SYNTHETIC_EXITS_CACHE
+    assert cached is not None
+    version, rows, cut_over = cached
+    if other == "cut_over":
+        history["cut_over_ms"] = 2
+    else:
+        analysis._SYNTHETIC_EXITS_CACHE = (
+            (version[0], version[1], version[2] + 1),
+            rows,
+            cut_over,
+        )
+
+    with pytest.raises(analysis._AnalyticsDependencyTimeout) as raised:
+        await _load("f2")
+    await asyncio.sleep(0.5)
+
+    assert raised.value.stage == "synthetic_exits"
+
+
+@pytest.mark.asyncio
+async def test_hung_build_is_dropped_after_the_age_cap(replay_environment, monkeypatch):
+    calls: list[int] = []
+    release = threading.Event()
+
+    def build(rows, exchange_history):
+        calls.append(1)
+        if len(calls) == 1:
+            release.wait(timeout=3)
+        return [{"strategy_id": "alpha", "event_type": "filled"}]
+
+    monkeypatch.setattr("data_manager.services.round_book.build_synthetic_exits", build)
+    monkeypatch.setattr(analysis, "_PERFORMANCE_OVERLAY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(analysis, "_SYNTHETIC_EXITS_BUILD_MAX_SECONDS", 0.05)
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await _load("f1")
+    await asyncio.sleep(0.1)
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await _load("f2")
+    release.set()
+    await asyncio.sleep(0.3)
+
+    assert len(calls) == 2
+    assert analysis._SYNTHETIC_EXITS_CACHE is not None
+    assert analysis._SYNTHETIC_EXITS_CACHE[0][1] == "f2"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_build_leaves_no_entry_and_no_cache(
+    replay_environment, monkeypatch
+):
+    calls: list[int] = []
+    _slow_build(monkeypatch, 0.2, calls)
+    with pytest.raises(analysis._AnalyticsDependencyTimeout):
+        await _load("f1")
+    (task,) = analysis._SYNTHETIC_EXITS_IN_FLIGHT.values()
+    task.cancel()
+    await asyncio.sleep(0.4)
+
+    assert analysis._SYNTHETIC_EXITS_IN_FLIGHT == {}
+    assert analysis._SYNTHETIC_EXITS_CACHE is None
