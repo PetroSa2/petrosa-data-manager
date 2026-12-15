@@ -79,6 +79,9 @@ def test_historic_read_helpers_normalize_inputs_and_use_bounded_pages():
         "fill_price",
         "fill_time",
         "reason",
+        "fee",
+        "fee_asset",
+        "pnl",
         "payload",
     )
     assert read_table(mysql, "positions") == mysql.rows
