@@ -178,7 +178,13 @@ def test_every_image_push_is_followed_by_the_guard_step(
             assert "steps.bump_version.outputs.new_version" not in tags
             assert "steps.meta.outputs.tags" not in tags
             assert ":latest" not in tags
-            guard = steps[index + 1]
+            # Only 'run:' steps (retry wait, final failure check) and a retry
+            # push of the same action may sit between a push and its guard.
+            guard = next(
+                st
+                for st in steps[index + 1 :]
+                if "docker/build-push-action" not in st.get("uses", "") and "uses" in st
+            )
             assert guard["uses"].startswith(pins)
             assert len(guard["uses"].split("@")[1]) == 40
             assert guard["with"]["target-tag"] == version_ref
