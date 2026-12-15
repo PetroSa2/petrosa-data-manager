@@ -3,6 +3,7 @@ FastAPI application factory.
 """
 
 import asyncio
+import gc
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -194,6 +195,11 @@ async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     logger.info("Starting Data Manager API")
     import asyncio
+
+    # dm#1006: move the import-time heap out of the gen-2 scan, before any worker task allocates.
+    gc.collect()
+    gc.freeze()
+    logger.info("GC_FREEZE frozen=%d", gc.get_freeze_count())
 
     from data_manager.api.routes.analysis import compute_strategy_performance
     from data_manager.api.routes.trading_state import mysql_copy_worker
