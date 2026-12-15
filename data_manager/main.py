@@ -3,6 +3,7 @@ Main application entry point for Petrosa Data Manager.
 """
 
 import asyncio
+import gc
 import logging
 import os
 import random
@@ -468,6 +469,11 @@ class DataManagerApp:
                 "environment": constants.ENVIRONMENT,
             },
         )
+
+        # dm#1006: freeze only the import-time heap, before the loop-lag monitor and any await that can run a task.
+        gc.collect()
+        gc.freeze()
+        logger.info("GC_FREEZE frozen=%d", gc.get_freeze_count())
 
         self._start_loop_lag_monitor()
         await asyncio.to_thread(_warm_analytics_imports)
