@@ -37,6 +37,7 @@ from typing import Any
 from data_manager.services.round_book import (
     LOG_REALIZED,
     LOG_REPORTED_PNL,
+    LogEntry,
     OpenRound,
     UnattributedFill,
 )
@@ -137,7 +138,7 @@ def period_ledger(
     ledger_rounds = ZERO
     pnl_missing = 0
 
-    def reported(entry: Any) -> Decimal:
+    def reported(entry: LogEntry) -> Decimal:
         nonlocal pnl_missing
         if entry[LOG_REPORTED_PNL] is None:
             pnl_missing += 1

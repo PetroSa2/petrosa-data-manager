@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from statistics import median
-from typing import Any
+from typing import Any, Final
 
 from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.fill_side import legacy_exit_side, order_side
@@ -65,9 +65,12 @@ QUOTE_ASSETS = ("USDT", "USDC", "BUSD", "FDUSD", "USD")
 #: atoms (datetime, Decimal, bool, None) are untracked after the first collection. Read by index:
 #: (when, fee, fee_known, is_entry, realized, reported_pnl).
 LogEntry = tuple[datetime, Decimal, bool, bool, Decimal, Decimal | None]
-LOG_WHEN, LOG_FEE, LOG_FEE_KNOWN, LOG_IS_ENTRY, LOG_REALIZED, LOG_REPORTED_PNL = range(
-    6
-)
+LOG_WHEN: Final = 0
+LOG_FEE: Final = 1
+LOG_FEE_KNOWN: Final = 2
+LOG_IS_ENTRY: Final = 3
+LOG_REALIZED: Final = 4
+LOG_REPORTED_PNL: Final = 5
 
 
 @dataclass
