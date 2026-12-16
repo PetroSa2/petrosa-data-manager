@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from statistics import median
-from typing import Any
+from typing import Any, Final
 
 from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.fill_side import legacy_exit_side, order_side
@@ -60,14 +60,17 @@ ROUND_ROWS_CAP = 1000
 QUOTE_ASSETS = ("USDT", "USDC", "BUSD", "FDUSD", "USD")
 
 
-@dataclass
-class FillEntry:
-    when: datetime
-    fee: Decimal = ZERO
-    fee_known: bool = False
-    is_entry: bool = False
-    realized: Decimal = ZERO
-    reported_pnl: Decimal | None = None
+#: One fill of a round, as a plain tuple so the garbage collector does not track it: the scorecard keeps
+#: about 75k of them live, and tracked objects made gen-2 pauses (petrosa-data-manager#1006). Tuples of
+#: atoms (datetime, Decimal, bool, None) are untracked after the first collection. Read by index:
+#: (when, fee, fee_known, is_entry, realized, reported_pnl).
+LogEntry = tuple[datetime, Decimal, bool, bool, Decimal, Decimal | None]
+LOG_WHEN: Final = 0
+LOG_FEE: Final = 1
+LOG_FEE_KNOWN: Final = 2
+LOG_IS_ENTRY: Final = 3
+LOG_REALIZED: Final = 4
+LOG_REPORTED_PNL: Final = 5
 
 
 @dataclass
@@ -87,7 +90,7 @@ class OpenRound:
     position_side: str
     opened_at: datetime
     entry_notional: Decimal
-    log: tuple[FillEntry, ...]
+    log: tuple[LogEntry, ...]
 
 
 def _dec(value: Any) -> Decimal:
@@ -114,7 +117,7 @@ class _Cycle:
     decision_ids: list[str] = field(default_factory=list)
     #: True once any fill of the round is a synthetic exit (petrosa-data-manager#603)
     synthetic: bool = False
-    log: list[FillEntry] = field(default_factory=list)
+    log: list[LogEntry] = field(default_factory=list)
     # Per-round row data (petrosa-data-manager#958)
     side: str | None = (
         None  # LONG or SHORT; for a netted round, the side of its first entry
@@ -142,7 +145,7 @@ class ClosedRound:
     decision_ids: tuple[str, ...] = ()
     #: True when the round was closed by a synthetic exit (petrosa-data-manager#603)
     synthetic: bool = False
-    log: tuple[FillEntry, ...] = ()
+    log: tuple[LogEntry, ...] = ()
     side: str | None = None
     entry_qty: Decimal = ZERO
     exit_qty: Decimal = ZERO
@@ -387,9 +390,7 @@ class RoundBook:
             cycle.close_reason = self._close_reason() or cycle.close_reason
         elif cycle.side is None:
             cycle.side = "LONG" if side == "buy" else "SHORT"
-        if self._entry_ref is not None:
-            self._entry_ref.realized = cycle.realized_dec - realized_before
-            self._entry_ref.is_entry = matched <= ZERO
+        self._settle_entry(cycle.realized_dec - realized_before, matched <= ZERO)
         if matched > ZERO:
             cycle.exit_fills += 1
             self._exit[strategy_id] += 1
@@ -502,9 +503,7 @@ class RoundBook:
         cycle.exit_qty += taken
         cycle.exit_notional += taken * _dec(price)
         cycle.close_reason = self._close_reason() or cycle.close_reason
-        if self._entry_ref is not None:
-            self._entry_ref.realized = cycle.realized_dec - realized_before
-            self._entry_ref.is_entry = False
+        self._settle_entry(cycle.realized_dec - realized_before, False)
         if not lots:
             self._record_close(
                 ClosedRound(
@@ -573,6 +572,13 @@ class RoundBook:
                     return None
         return None
 
+    def _settle_entry(self, realized: Decimal, is_entry: bool) -> None:
+        """Set the realized P&L and entry flag of the fill ``_tag`` just logged (tuples are immutable)."""
+        log = self._entry_log
+        if log:
+            when, fee, fee_known, _, _, reported_pnl = log[-1]
+            log[-1] = (when, fee, fee_known, is_entry, realized, reported_pnl)
+
     def _tag(self, cycle: _Cycle, *, decision_only: bool = False) -> None:
         """Book the current fill's fee and identifiers on the round it belongs to.
 
@@ -588,17 +594,21 @@ class RoundBook:
         if not decision_only and row.get("synthetic"):
             cycle.synthetic = True
 
-        self._entry_ref = None
+        self._entry_log = None
         when = _when(row)
         if not decision_only and when is not None:
             fee = self._fee_of(row)
-            self._entry_ref = FillEntry(
-                when=when,
-                fee=fee if fee is not None else ZERO,
-                fee_known=fee is not None,
-                reported_pnl=self._reported_pnl_of(row),
+            cycle.log.append(
+                (
+                    when,
+                    fee if fee is not None else ZERO,
+                    fee is not None,
+                    False,
+                    ZERO,
+                    self._reported_pnl_of(row),
+                )
             )
-            cycle.log.append(self._entry_ref)
+            self._entry_log = cycle.log
 
         buckets = [("decision_id", cycle.decision_ids)]
         if not decision_only:

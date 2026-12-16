@@ -313,9 +313,9 @@ def test_the_round_book_keeps_a_fill_log_and_the_unattributed_amounts():
         ]
     )
     log = book.closed[0].log
-    assert [e.is_entry for e in log] == [True, False]
-    assert [e.realized for e in log] == [D("0"), D("10")]
-    assert [e.fee for e in log] == [D("0.5"), D("0.5")]
+    assert [e[3] for e in log] == [True, False]
+    assert [e[4] for e in log] == [D("0"), D("10")]
+    assert [e[1] for e in log] == [D("0.5"), D("0.5")]
     (unattributed,) = book.unattributed_fills
     assert unattributed.reason == "no_strategy_id"
     assert unattributed.reported_pnl == D("4") and unattributed.fee == D("0.25")

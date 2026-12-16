@@ -1,0 +1,34 @@
+{
+ "basis": "ledger_net = sum of the period's fills (reported pnl - fee) - funding cost of the period's UTC days; total_net - ledger_net = the named deltas below",
+ "difference": "-63.1",
+ "exact": false,
+ "exit_fee_boundary_delta": "15.1",
+ "fills_without_pnl_used_fifo": 56,
+ "funding": {
+  "allocated_to_rounds": null,
+  "conserved": null,
+  "exchange_total_cost": null,
+  "status": "unavailable",
+  "unallocated": null
+ },
+ "funding_boundary_delta": "0",
+ "groups_net": "-37.25",
+ "ledger_net": "25.85",
+ "open_entry_fee_delta": "20.5",
+ "realized_basis_difference": "-55",
+ "realized_boundary_delta": "-44",
+ "residual": "0.3",
+ "total_net": "-37.25",
+ "unattributed_group": {
+  "by_reason": {},
+  "fee_unknown_fills": 0,
+  "fees": "0",
+  "fills": 0,
+  "fills_without_pnl": 0,
+  "funding_allocated": "0",
+  "gross_pnl": "0",
+  "net_pnl": "0",
+  "undated_fills_left_out": 0
+ },
+ "unattributed_net": "0"
+}
