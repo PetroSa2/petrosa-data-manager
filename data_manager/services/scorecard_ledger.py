@@ -34,7 +34,12 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
-from data_manager.services.round_book import OpenRound, UnattributedFill
+from data_manager.services.round_book import (
+    LOG_REALIZED,
+    LOG_REPORTED_PNL,
+    OpenRound,
+    UnattributedFill,
+)
 from data_manager.services.scorecard_funding import (
     FundingAllocation,
     days_between,
@@ -134,35 +139,37 @@ def period_ledger(
 
     def reported(entry: Any) -> Decimal:
         nonlocal pnl_missing
-        if entry.reported_pnl is None:
+        if entry[LOG_REPORTED_PNL] is None:
             pnl_missing += 1
-            return entry.realized
-        return entry.reported_pnl
+            return entry[LOG_REALIZED]
+        return entry[LOG_REPORTED_PNL]
 
     for r in selected:  # net side: the closed rounds of the period
         for entry in r.log:
-            if _in(entry.when, start, end):
+            when, fee, _known, is_entry, realized, _pnl = entry
+            if _in(when, start, end):
                 rep = reported(entry)
-                ledger_rounds += rep - entry.fee
-                basis += entry.realized - rep
+                ledger_rounds += rep - fee
+                basis += realized - rep
             else:
-                realized_delta += entry.realized
-                if entry.is_entry:
-                    entry_fee_delta -= entry.fee
+                realized_delta += realized
+                if is_entry:
+                    entry_fee_delta -= fee
                 else:
-                    exit_fee_delta -= entry.fee
+                    exit_fee_delta -= fee
     for o in (
         open_rounds
     ):  # ledger side: fills the period booked for rounds that are not closed in it
         for entry in o.log:
-            if _in(entry.when, start, end):
+            when, fee, _known, is_entry, _realized, _pnl = entry
+            if _in(when, start, end):
                 rep = reported(entry)
-                ledger_rounds += rep - entry.fee
+                ledger_rounds += rep - fee
                 realized_delta -= rep
-                if entry.is_entry:
-                    entry_fee_delta += entry.fee
+                if is_entry:
+                    entry_fee_delta += fee
                 else:
-                    exit_fee_delta += entry.fee
+                    exit_fee_delta += fee
 
     unallocated_in = (
         sum(

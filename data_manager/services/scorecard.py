@@ -21,7 +21,7 @@ from decimal import Decimal
 from statistics import median
 from typing import Any
 
-from data_manager.services.round_book import ClosedRound, FillEntry
+from data_manager.services.round_book import ClosedRound, LogEntry
 
 ZERO = Decimal("0")
 UNKNOWN_MODE = "unknown"
@@ -102,7 +102,7 @@ class ScoredRound:
     round_index: int = (
         -1
     )  # position in the closed-round list: the key of the funding allocation
-    log: tuple[FillEntry, ...] = ()
+    log: tuple[LogEntry, ...] = ()
     net: Decimal = field(init=False)
     net_r: Decimal | None = field(init=False)
     planned_loss: Decimal | None = field(init=False)
