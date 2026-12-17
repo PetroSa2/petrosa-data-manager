@@ -9,6 +9,7 @@ from typing import Any
 
 from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import CLOSE_EVENT_TYPES, PnlCalculator
+from data_manager.services.round_book import replay_book
 
 
 def _number(value: Any) -> float | None:
@@ -33,12 +34,37 @@ def _event_net_r(row: dict[str, Any]) -> float:
     )
 
 
+def closed_rounds_of(
+    rows: list[dict[str, Any]], exchange_history: dict[str, Any] | None = None
+) -> list[tuple[str, datetime, bool]]:
+    """Every closed round of the round book as ``(strategy, closed at, won)``.
+
+    The same ``replay_book`` call ``build_report`` makes for CIO's ``compute_closed_rounds``, with the same
+    inputs (fills and the exchange history for synthetic exits), so the two agree on a round (#820).
+    """
+    book = replay_book(rows, exchange_history=exchange_history)
+    return [(c.strategy_id, c.closed_at, c.realized > 0) for c in book.closed]
+
+
+def count_closed_rounds(
+    rounds: list[tuple[str, datetime, bool]], *, start: datetime, end: datetime
+) -> dict[str, tuple[int, int]]:
+    """Per strategy ``(closed rounds, winning rounds)`` for rounds closed in [start, end)."""
+    counts: dict[str, tuple[int, int]] = {}
+    for strategy, closed_at, won in rounds:
+        if start <= closed_at < end:
+            total, wins = counts.get(strategy, (0, 0))
+            counts[strategy] = (total + 1, wins + won)
+    return counts
+
+
 def build_strategy_performance(
     rows: list[dict[str, Any]],
     *,
     start: datetime,
     end: datetime,
     strategy_ids: Iterable[str] = (),
+    closed_rounds: dict[str, tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
@@ -82,6 +108,9 @@ def build_strategy_performance(
                     wins += impact.realized_pnl > 0
                     losses += impact.realized_pnl < 0
             realized = calculator.strategy_pnl(strategy_id).realized
+
+        if closed_rounds is not None:
+            trade_count, wins = closed_rounds.get(strategy_id, (0, 0))
 
         result.append(
             {

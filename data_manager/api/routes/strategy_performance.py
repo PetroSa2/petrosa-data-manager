@@ -14,7 +14,11 @@ import constants
 import data_manager.api.app as api_module
 from data_manager.models.execution_event import KNOWN_EVENT_TYPES
 from data_manager.services import strategy_stats_source
-from data_manager.services.strategy_performance import build_strategy_performance
+from data_manager.services.strategy_performance import (
+    build_strategy_performance,
+    closed_rounds_of,
+    count_closed_rounds,
+)
 from data_manager.services.strategy_stats_exchange import (
     WindowNotServed,
     strategy_pnl_report,
@@ -34,6 +38,64 @@ _SNAPSHOT_CACHE_SECONDS = 30.0
 # Last snapshot read OK, served when a read fails. shortcut: per-process, one entry.
 _last_snapshot: dict[str, Any] | None = None
 _last_snapshot_read_at: float | None = None
+
+
+# The closed rounds of the last replay, kept while the fills and the exchange history are the same version, so a
+# request only filters a list. shortcut: per process, one entry; a second window never needs another replay.
+_rounds_cache: tuple[tuple[Any, ...], list[tuple[str, datetime, bool]]] | None = None
+_rounds_lock = asyncio.Lock()
+
+
+async def _round_counts(
+    mongodb: Any, start: datetime, end: datetime
+) -> dict[str, tuple[int, int]]:
+    """Closed rounds per strategy in [start, end) from the round book CIO reads (#820).
+
+    Same inputs as ``compute_closed_rounds``: the shared cached fills reader and, when MySQL is there, the
+    exchange history for the synthetic exits (a failed history read is logged and skipped, as CIO does). The
+    replay runs on the analytics worker under the analytics timeout and its result is cached per version.
+    """
+    global _rounds_cache
+    from data_manager.api.routes.analysis import (
+        _load_execution_events,
+        _run_bounded_heavy,
+    )
+    from data_manager.services.historic_analytics import get_mysql_adapter
+
+    fills, latest_fill_id = await _load_execution_events(mongodb)
+    mysql = get_mysql_adapter(api_module.db_manager)
+    history: dict[str, Any] | None = None
+    history_version: Any = None
+    history_failed = False
+    if mysql is not None and mongodb is not None:
+        from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+        try:
+            history_version, history = await _run_bounded_heavy(
+                LedgerRepository(mysql, mongodb).round_exchange_history_with_version
+            )
+        except Exception as exc:
+            history_failed = True
+            logger.warning(
+                "strategy performance: exchange history unavailable: %s", exc
+            )
+    key = (
+        history_failed,
+        id(mysql or mongodb),
+        latest_fill_id,
+        len(fills),
+        history_version,
+    )
+    cached = _rounds_cache
+    if cached is None or cached[0] != key:
+        async with _rounds_lock:
+            cached = _rounds_cache
+            if cached is None or cached[0] != key:
+                rounds = await _run_bounded_heavy(closed_rounds_of, fills, history)
+                cached = (key, rounds)
+                if not history_failed:
+                    _rounds_cache = cached
+    return count_closed_rounds(cached[1], start=start, end=end)
 
 
 @router.get("/strategy/performance")
@@ -169,8 +231,23 @@ async def get_strategy_performance(
             },
         ) from exc
 
+    try:
+        closed_rounds = await _round_counts(mongodb, from_, to)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unavailable",
+                "reason": "strategy performance round book failed",
+                "source_errors": {"round_book": str(exc) or type(exc).__name__},
+            },
+        ) from exc
     strategies = build_strategy_performance(
-        rows, start=from_, end=to, strategy_ids=strategy_ids
+        rows,
+        start=from_,
+        end=to,
+        strategy_ids=strategy_ids,
+        closed_rounds=closed_rounds,
     )
     if not strategies:
         return {

@@ -21,6 +21,24 @@ def test_strategy_performance_aggregates_close_events():
     end = datetime(2026, 10, 2, tzinfo=UTC)
     rows: list[dict[str, Any]] = [
         {
+            "event_type": "filled",
+            "strategy_id": "S1",
+            "symbol": "BTCUSDT",
+            "side": "buy",
+            "fill_qty": 1,
+            "fill_price": 100,
+            "fill_time": datetime(2026, 10, 1, 1, tzinfo=UTC),
+        },
+        {
+            "event_type": "filled",
+            "strategy_id": "S1",
+            "symbol": "BTCUSDT",
+            "side": "sell",
+            "fill_qty": 1,
+            "fill_price": 110,
+            "fill_time": datetime(2026, 10, 1, 2, tzinfo=UTC),
+        },
+        {
             "event_type": "position_closed",
             "strategy_id": "S1",
             "pnl": 12.5,
@@ -51,8 +69,8 @@ def test_strategy_performance_aggregates_close_events():
         row = response.json()["strategies"][0]
         assert row["strategy_id"] == "S1"
         assert row["realized_pnl_usd"] == 10.0
-        assert row["win_rate"] == 0.5
-        assert row["trade_count"] == 2
+        assert row["win_rate"] == 1.0
+        assert row["trade_count"] == 1
         assert row["net_r_total"] == 1.0
         assert response.json()["source"] == "execution_events"
     finally:
