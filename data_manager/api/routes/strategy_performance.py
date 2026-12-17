@@ -14,7 +14,10 @@ import constants
 import data_manager.api.app as api_module
 from data_manager.models.execution_event import KNOWN_EVENT_TYPES
 from data_manager.services import strategy_stats_source
-from data_manager.services.strategy_performance import build_strategy_performance
+from data_manager.services.strategy_performance import (
+    build_strategy_performance,
+    closed_round_counts,
+)
 from data_manager.services.strategy_stats_exchange import (
     WindowNotServed,
     strategy_pnl_report,
@@ -34,6 +37,24 @@ _SNAPSHOT_CACHE_SECONDS = 30.0
 # Last snapshot read OK, served when a read fails. shortcut: per-process, one entry.
 _last_snapshot: dict[str, Any] | None = None
 _last_snapshot_read_at: float | None = None
+
+
+async def _round_counts(
+    mongodb: Any, start: datetime, end: datetime
+) -> dict[str, tuple[int, int]]:
+    """Closed rounds per strategy in [start, end) from the round book (#820).
+
+    The fills come from the analysis reader the legacy performance and round reports share: cached, one read in
+    flight, newest 50k fills (so a round opened before the window still has its entry). The replay runs on the
+    analytics worker, off the event loop.
+    """
+    from data_manager.api.routes.analysis import _load_execution_events, _run_heavy
+
+    fills, _ = await _load_execution_events(mongodb)
+    counts: dict[str, tuple[int, int]] = await _run_heavy(
+        closed_round_counts, fills, start=start, end=end
+    )
+    return counts
 
 
 @router.get("/strategy/performance")
@@ -169,8 +190,23 @@ async def get_strategy_performance(
             },
         ) from exc
 
+    try:
+        closed_rounds = await _round_counts(mongodb, from_, to)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unavailable",
+                "reason": "strategy performance round book failed",
+                "source_errors": {"round_book": str(exc) or type(exc).__name__},
+            },
+        ) from exc
     strategies = build_strategy_performance(
-        rows, start=from_, end=to, strategy_ids=strategy_ids
+        rows,
+        start=from_,
+        end=to,
+        strategy_ids=strategy_ids,
+        closed_rounds=closed_rounds,
     )
     if not strategies:
         return {

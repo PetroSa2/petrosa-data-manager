@@ -9,6 +9,7 @@ from typing import Any
 
 from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import CLOSE_EVENT_TYPES, PnlCalculator
+from data_manager.services.round_book import FILL_EVENT_TYPES, replay_book
 
 
 def _number(value: Any) -> float | None:
@@ -33,12 +34,30 @@ def _event_net_r(row: dict[str, Any]) -> float:
     )
 
 
+def closed_round_counts(
+    rows: list[dict[str, Any]], *, start: datetime, end: datetime
+) -> dict[str, tuple[int, int]]:
+    """Per strategy ``(closed rounds, winning rounds)`` of the round book, for rounds closed in [start, end).
+
+    The same replay CIO reads (``compute_closed_rounds``), so the two agree on a trade count (#820). ``rows`` must
+    reach back before ``start``: a round that opened earlier needs its entry fills.
+    """
+    book = replay_book([r for r in rows if r.get("event_type") in FILL_EVENT_TYPES])
+    counts: dict[str, tuple[int, int]] = {}
+    for closed in book.closed:
+        if start <= closed.closed_at < end:
+            total, wins = counts.get(closed.strategy_id, (0, 0))
+            counts[closed.strategy_id] = (total + 1, wins + (closed.realized > 0))
+    return counts
+
+
 def build_strategy_performance(
     rows: list[dict[str, Any]],
     *,
     start: datetime,
     end: datetime,
     strategy_ids: Iterable[str] = (),
+    closed_rounds: dict[str, tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
@@ -82,6 +101,9 @@ def build_strategy_performance(
                     wins += impact.realized_pnl > 0
                     losses += impact.realized_pnl < 0
             realized = calculator.strategy_pnl(strategy_id).realized
+
+        if closed_rounds is not None:
+            trade_count, wins = closed_rounds.get(strategy_id, (0, 0))
 
         result.append(
             {
