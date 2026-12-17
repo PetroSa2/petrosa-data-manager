@@ -160,6 +160,9 @@ MAX_STALE_AGE = timedelta(hours=24)
 # copy of the production window (the stats refresh, 30 days) is never evicted by other window lengths.
 MAX_CACHED_WINDOWS = 3
 PINNED_WINDOW_SECONDS = 30 * 86400.0
+# petrosa-data-manager#1006: a copy of a span nobody asks for again would hold up to MAX_POSITION_ROWS rows
+# forever, so non-pinned copies not refreshed for this long are dropped on the next read.
+INACTIVE_WINDOW_TTL = timedelta(hours=24)
 
 position_read_total = Counter(
     "data_manager_ground_truth_position_read_total",
@@ -255,7 +258,17 @@ class PositionRowCache:
                 len(rows),
                 seconds,
             )
+            self._drop_inactive(now)
             return rows, {"source": "fresh", "age_seconds": 0.0}
+
+    def _drop_inactive(self, now: datetime) -> None:
+        for key in [
+            k
+            for k, c in self._copies.items()
+            if k != PINNED_WINDOW_SECONDS and now - c.read_started > INACTIVE_WINDOW_TTL
+        ]:
+            del self._copies[key]
+            position_cache_rows.remove(f"{key / 86400:g}")
 
     async def _refresh(
         self,

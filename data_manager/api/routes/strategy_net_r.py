@@ -18,6 +18,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import HTTPException
+from prometheus_client import Gauge
 
 import data_manager.api.app as api_module
 from data_manager.services.round_book import FILL_EVENT_TYPES, _when, replay_book
@@ -143,7 +144,14 @@ def _read_rows_by_id(
     return rows
 
 
+# petrosa-data-manager#1006: rows carry the payload JSON, so the cache is capped. At the cap it is emptied
+# before a batch is stored (shortcut: a batch larger than the cap is kept whole; use an LRU if refills hurt).
+_DECISION_CACHE_MAX = 20_000
 _decision_rows: dict[str, dict[str, Any]] = {}
+decision_cache_rows = Gauge(
+    "data_manager_scorecard_decision_cache_rows",
+    "Rows held in the scorecard decision-row cache",
+)
 _decision_task: asyncio.Task[None] | None = None
 
 
@@ -151,9 +159,12 @@ async def _fetch_decision_rows(mysql: Any, ids: list[str]) -> None:
     rows = await asyncio.to_thread(
         _read_rows_by_id, mysql, "cio_decisions", "decision_id", ids, _DECISION_COLUMNS
     )
+    if len(_decision_rows) + len(rows) > _DECISION_CACHE_MAX:
+        _decision_rows.clear()
     for row in rows:
         if row.get("decision_id") is not None:
             _decision_rows[str(row["decision_id"])] = row
+    decision_cache_rows.set(len(_decision_rows))
 
 
 async def _cached_decision_rows(mysql: Any, ids: list[str]) -> list[dict[str, Any]]:
