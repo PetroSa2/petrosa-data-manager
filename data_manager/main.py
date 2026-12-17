@@ -477,6 +477,11 @@ class DataManagerApp:
 
         self._start_loop_lag_monitor()
         await asyncio.to_thread(_warm_analytics_imports)
+        # dm#1006: numpy, pandas and scipy load after the first freeze, about 73k tracked objects that every full
+        # collection scanned (about 40 ms each in the pod). Freeze them too; nothing but the monitor ran meanwhile.
+        gc.collect()
+        gc.freeze()
+        logger.info("GC_FREEZE frozen=%d", gc.get_freeze_count())
         self._summary_task = asyncio.create_task(summary_loop(self._shutdown_event))
 
         # Start Prometheus metrics server
