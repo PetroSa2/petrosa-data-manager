@@ -594,3 +594,28 @@ async def test_read_counter_counts_each_mode_and_result_once(clock, monkeypatch)
     assert count("incremental", "failure") == base[("incremental", "failure")] + 1
     assert count("full", "failure") == base[("full", "failure")]
     assert count("incremental", "success") == base[("incremental", "success")] + 1
+
+
+@pytest.mark.asyncio
+async def test_inactive_copies_are_dropped_after_the_ttl_and_the_pinned_one_kept(clock):
+    """petrosa-data-manager#1006: an unrequested span must not keep its rows alive forever."""
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    for days in (30, 5, 10):
+        await cache.read(mongo, T0 - timedelta(days=days), T0)
+    assert len(cache._copies) == 3
+    clock.now = T0 + module.INACTIVE_WINDOW_TTL + timedelta(seconds=1)
+    await cache.read(mongo, clock.now - timedelta(days=7), clock.now)
+    assert set(cache._copies) == {30 * 86400.0, 7 * 86400.0}
+
+
+@pytest.mark.asyncio
+async def test_a_copy_inside_the_ttl_is_kept(clock):
+    db, mongo = _setup()
+    await db.strategy_positions.insert_one(_row("a", T0 - timedelta(days=1), stamp=T0))
+    cache = module.PositionRowCache()
+    await cache.read(mongo, T0 - timedelta(days=5), T0)
+    clock.now = T0 + module.INACTIVE_WINDOW_TTL - timedelta(seconds=1)
+    await cache.read(mongo, clock.now - timedelta(days=7), clock.now)
+    assert set(cache._copies) == {5 * 86400.0, 7 * 86400.0}
