@@ -169,7 +169,13 @@ async def _fetch_decision_rows(mysql: Any, ids: list[str]) -> None:
 
 async def _cached_decision_rows(mysql: Any, ids: list[str]) -> list[dict[str, Any]]:
     global _decision_task
-    while missing := [i for i in ids if i not in _decision_rows]:
+    # rows this request already saw: a cap-hit clear by any read must not drop them from the answer
+    have: dict[str, dict[str, Any]] = {}
+    while True:
+        have.update({i: _decision_rows[i] for i in ids if i in _decision_rows})
+        missing = [i for i in ids if i not in have]
+        if not missing:
+            break
         running = _decision_task
         if running is not None and not running.done():
             # another request's read may cover these ids: wait for it, then re-check;
@@ -185,7 +191,8 @@ async def _cached_decision_rows(mysql: Any, ids: list[str]) -> list[dict[str, An
         _decision_task.add_done_callback(_log_refresh_failure)
         await asyncio.shield(_decision_task)
         break  # ids still missing after our own read are not in MySQL
-    return [_decision_rows[i] for i in ids if i in _decision_rows]
+    have.update({i: _decision_rows[i] for i in ids if i in _decision_rows})
+    return [have[i] for i in ids if i in have]
 
 
 def _reset_decision_cache() -> None:

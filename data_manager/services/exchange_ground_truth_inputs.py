@@ -318,6 +318,7 @@ class PositionRowCache:
             # More than one over the bound cannot happen, so a non-pinned copy always exists.
             victim = next(k for k in self._copies if k != PINNED_WINDOW_SECONDS)
             del self._copies[victim]
+            position_cache_rows.remove(f"{victim / 86400:g}")
         position_cache_rows.labels(f"{span / 86400:g}").set(len(merged))
         return list(merged.values())
 

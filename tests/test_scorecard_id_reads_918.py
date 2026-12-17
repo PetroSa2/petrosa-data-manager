@@ -293,3 +293,17 @@ async def test_decision_cache_is_bounded_and_keeps_the_newest_id(monkeypatch):
         assert "A" not in strategy_net_r._decision_rows
     finally:
         strategy_net_r._reset_decision_cache()
+
+
+@pytest.mark.asyncio
+async def test_a_request_across_the_cap_still_gets_every_row(monkeypatch):
+    """A cap-hit clear must not drop ids the same request found cached."""
+    monkeypatch.setattr(strategy_net_r, "_DECISION_CACHE_MAX", 3)
+    strategy_net_r._reset_decision_cache()
+    mysql = FakeMySQL({"cio_decisions": [_decision(i) for i in "abcd"]})
+    try:
+        await strategy_net_r._cached_decision_rows(mysql, ["a", "b", "c"])
+        rows = await strategy_net_r._cached_decision_rows(mysql, ["a", "b", "c", "d"])
+        assert [r["decision_id"] for r in rows] == ["a", "b", "c", "d"]
+    finally:
+        strategy_net_r._reset_decision_cache()
