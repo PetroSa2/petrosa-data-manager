@@ -76,6 +76,22 @@ def _analytics_database(mongodb: Any) -> Any:
 
 
 _SLIPPAGE_MAX_FILLS = 50_000
+#: Pause before the one retry of a slippage read that hit the 5 s socket timeout.
+_SLIPPAGE_RETRY_DELAY_SECONDS = 0.5
+
+
+async def _read_retry_timeout(read: Any) -> Any:
+    """Run an idempotent read; retry once after a socket timeout (a cold pool or a slow node right after a deploy)."""
+    from pymongo.errors import NetworkTimeout
+
+    try:
+        return await read()
+    except NetworkTimeout as exc:
+        logger.warning("slippage-by-regime: read timed out, retrying once: %s", exc)
+        await asyncio.sleep(_SLIPPAGE_RETRY_DELAY_SECONDS)
+        return await read()
+
+
 #: Documents per getMore on the slippage reads: one 16 MB default batch can outlast the 5 s socket timeout.
 _SLIPPAGE_BATCH_SIZE = 400
 _REGIME_MAX_DOCS = 20_000
@@ -2058,8 +2074,8 @@ async def compute_slippage_by_regime(
     mongodb = db_manager.mongodb_adapter
     read_started = monotonic()
     try:
-        fills = (
-            await _analytics_database(mongodb)["execution_events"]
+        fills = await _read_retry_timeout(
+            lambda: _analytics_database(mongodb)["execution_events"]
             .find(query, SLIPPAGE_FILL_PROJECTION)
             .sort("timestamp", 1)
             .batch_size(_SLIPPAGE_BATCH_SIZE)
@@ -2085,16 +2101,16 @@ async def compute_slippage_by_regime(
                 seconds=constants.ANALYTICS_INTERVAL
             )
             collection = mongodb.db[f"analytics_{pair}_regime"]
-            anchor = (
-                await collection.find(
-                    {"timestamp": {"$lt": regime_since}}, REGIME_DOC_PROJECTION
+            anchor = await _read_retry_timeout(
+                lambda c=collection, s=regime_since: c.find(
+                    {"timestamp": {"$lt": s}}, REGIME_DOC_PROJECTION
                 )
                 .sort("timestamp", -1)
                 .to_list(length=1)
             )
-            bounded = (
-                await collection.find(
-                    {"timestamp": {"$gte": regime_since}}, REGIME_DOC_PROJECTION
+            bounded = await _read_retry_timeout(
+                lambda c=collection, s=regime_since: c.find(
+                    {"timestamp": {"$gte": s}}, REGIME_DOC_PROJECTION
                 )
                 .batch_size(_SLIPPAGE_BATCH_SIZE)
                 .to_list(length=_REGIME_MAX_DOCS)
