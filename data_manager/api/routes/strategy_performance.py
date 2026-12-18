@@ -79,6 +79,36 @@ async def _round_counts(
     return count_closed_rounds(rounds, start=start, end=end)
 
 
+async def _apply_round_counts(
+    report: dict[str, Any], mongodb: Any, start: datetime, end: datetime
+) -> None:
+    """Set each row's ``trade_count`` from the round replay CIO uses, so both agree by construction (#820).
+
+    Only ``trade_count`` changes: P&L, fees, win rate, payoff, expectancy and the ledger tie-out stay those of the
+    ground-truth episodes. A snapshot-mode report (no window) is left alone. When the replay fails, the episode
+    based count stays and ``trade_count_source`` says so. shortcut: a strategy CIO counts but the episodes do not
+    know has no row, so it is not added; upgrade if that ever shows up in the live comparison.
+    """
+    if report.get("window_mode") != "requested":
+        return
+    served = report.get("window_served") or {}
+    start = datetime.fromisoformat(served.get("from") or start.isoformat())
+    end = datetime.fromisoformat(served.get("to") or end.isoformat())
+    try:
+        counts = await _round_counts(mongodb, start, end)
+    except Exception as exc:
+        logger.warning(
+            "strategy performance: round replay failed, keeping episode counts: %s",
+            type(exc).__name__,
+        )
+        report["trade_count_source"] = "episodes_fallback"
+        return
+    for row in report.get("strategies") or []:
+        count = counts.get(str(row.get("strategy_id")), (0, 0))[0]
+        row["trade_count"] = count
+    report["trade_count_source"] = "round_replay_window"
+
+
 @router.get("/strategy/performance")
 async def get_strategy_performance(
     from_: datetime = Query(
@@ -130,6 +160,7 @@ async def get_strategy_performance(
             report = strategy_pnl_report(
                 snapshot, requested_from=from_, requested_to=to
             )
+            await _apply_round_counts(report, adapter, from_, to)
             # No silent fallback: the caller sees when the read failed and an older snapshot was served.
             report["snapshot_read"] = snapshot_read
             report["snapshot_read_failed"] = (

@@ -71,3 +71,53 @@ def test_snapshot_without_open_time_counts_by_close_time():
         snapshot, requested_from=END - timedelta(hours=24), requested_to=END
     )
     assert report["strategies"][0]["trade_count"] == 2
+
+
+async def _route_report(monkeypatch, counts):
+    import data_manager.api.routes.strategy_performance as route
+    from data_manager.services import strategy_stats_source
+
+    snapshot, _ = _report()
+
+    async def ground_truth(_db):
+        return strategy_stats_source.GROUND_TRUTH
+
+    class Store:
+        def __init__(self, _adapter):
+            pass
+
+        async def latest(self):
+            return snapshot
+
+    async def round_counts(_mongo, _start, _end):
+        if isinstance(counts, Exception):
+            raise counts
+        return counts
+
+    monkeypatch.setattr(strategy_stats_source, "get_source", ground_truth)
+    monkeypatch.setattr(route, "StrategyStatsSnapshotStore", Store)
+    monkeypatch.setattr(route, "is_stale", lambda _s: False)
+    monkeypatch.setattr(route, "_round_counts", round_counts)
+    monkeypatch.setattr(
+        route.api_module, "db_manager", type("D", (), {"mongodb_adapter": object()})()
+    )
+    monkeypatch.setattr(route, "_last_snapshot", None)
+    return await route.get_strategy_performance(from_=END - timedelta(hours=24), to=END)
+
+
+@pytest.mark.asyncio
+async def test_scale_in_inside_window_counts_as_cio_counts_it(monkeypatch):
+    # Episode 1 opened 30 h ago (before the window) and took a scale-in inside it: CIO's window-only replay sees a
+    # round, the episode-open rule drops it. The route takes the count from the replay; P&L stays the episodes'.
+    report = await _route_report(monkeypatch, {"a": (2, 1)})
+    row = report["strategies"][0]
+    assert row["trade_count"] == 2
+    assert row["net_pnl_usd"] == pytest.approx(3.0)
+    assert report["trade_count_source"] == "round_replay_window"
+
+
+@pytest.mark.asyncio
+async def test_failed_round_replay_keeps_the_episode_count(monkeypatch):
+    report = await _route_report(monkeypatch, RuntimeError("boom"))
+    assert report["strategies"][0]["trade_count"] == 1
+    assert report["trade_count_source"] == "episodes_fallback"
