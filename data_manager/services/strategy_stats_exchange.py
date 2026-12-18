@@ -333,6 +333,7 @@ def compact_episodes(ground_truth: dict[str, Any]) -> list[dict[str, Any]]:
         out.append(
             {
                 "close_time_ms": int(episode["close_time_ms"]),
+                "open_time_ms": episode.get("open_time_ms"),
                 "status": episode.get("status"),
                 "shares": _participants(episode),
                 "net_pnl": episode.get("net_pnl"),
@@ -431,6 +432,10 @@ def windowed_report(
     lo, hi = served_from.timestamp() * 1000.0, served_to.timestamp() * 1000.0
     per: dict[str, list[tuple[bool, float, float, float, float]]] = {}
     unknown: dict[str, int] = {}
+    # Rounds CIO counts: opened inside the window too, because CIO replays only the fills inside it (#820). P&L,
+    # fees and the ledger keep every episode closed in the window, so the income tie-out is unchanged.
+    # shortcut: a snapshot written before open_time_ms was stored counts by close time only until the next refresh.
+    counted: dict[str, int] = {}
     ledger_net = ledger_realized = ledger_fees = 0.0
     ledger_episodes = net_unknown_episodes = 0
     unattributed: dict[str, dict[str, float]] = {}
@@ -455,7 +460,10 @@ def windowed_report(
         ledger_net += net
         ledger_realized += float(ep.get("realized_pnl") or 0.0)
         ledger_fees += float(ep.get("commission") or 0.0)
+        opened = ep.get("open_time_ms")
         for strategy, share in shares.items():
+            if opened is None or opened >= lo:
+                counted[strategy] = counted.get(strategy, 0) + 1
             per.setdefault(strategy, []).append(
                 (
                     net > 0,
@@ -509,7 +517,7 @@ def windowed_report(
                 "funding_usd": funding_value,
                 "funding_usd_status": value_status(funding_value, funding["status"]),
                 "net_pnl_usd": total if items else None,
-                "trade_count": len(items),
+                "trade_count": counted.get(strategy, 0),
                 "win_rate": outcome_stats([w for w, *_ in items])["win_rate"],
                 "payoff": abs(sum(wins)) / abs(sum(losses))
                 if wins and losses

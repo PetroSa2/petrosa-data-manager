@@ -216,7 +216,10 @@ def test_window_start_is_inclusive_and_an_empty_window_is_refused():
     snapshot = _snapshot()
     at = datetime.fromtimestamp(_ms(10) / 1000, tz=UTC)  # ep 3 closes exactly here
     report = strategy_pnl_report(snapshot, requested_from=at, requested_to=END)
-    assert _rows(report)["b"]["trade_count"] == 2  # ep 3 and ep 4
+    # ep 3 closes at the window start but opened an hour before it (#820), so only ep 4 is a round of the window;
+    # its P&L still counts (the inclusive start is what this test pins)
+    assert _rows(report)["b"]["trade_count"] == 1
+    assert _rows(report)["b"]["net_pnl_usd"] == pytest.approx(2.0 + 7.5)
     with pytest.raises(WindowNotServed):
         serve_window(snapshot, END, END)
 
