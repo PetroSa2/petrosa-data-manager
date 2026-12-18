@@ -69,6 +69,7 @@ async def test_run_once_stores_a_rule_a_snapshot():
     assert saved["episodes_compact"] == [
         {
             "close_time_ms": 1_791_086_400_000,
+            "open_time_ms": 1_791_000_000_000,
             "status": "attributed",
             "shares": {"iceberg": 1.0},
             "net_pnl": -5.0,
