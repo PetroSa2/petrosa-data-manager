@@ -65,15 +65,18 @@ async def _window_fills(
     async with asyncio.timeout(budget):
         if mysql is None:
             collection = _analytics_database(mongodb)["execution_events"]
-            return await (
+            found: list[dict[str, Any]] = await (
                 collection.find(query, projection=ROUND_BOOK_PROJECTION)
                 .sort("timestamp", 1)
                 .to_list(length=_ROUND_MAX_FILLS)
             )
+            return found
         raw = await asyncio.to_thread(
             _read_round_fills_mysql, mysql, events, start, end, None, _ROUND_MAX_FILLS
         )
-        rows = await _run_bounded_heavy(_shape_round_fills, raw, timeout_seconds=budget)
+        rows: list[dict[str, Any]] = await _run_bounded_heavy(
+            _shape_round_fills, raw, timeout_seconds=budget
+        )
         if mongodb is None:
             return rows
         collection = _analytics_database(mongodb)["execution_events"]

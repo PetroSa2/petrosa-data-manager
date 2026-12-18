@@ -1,6 +1,7 @@
 """trade_count on the exchange-ground-truth path counts the rounds CIO counts (petrosa-data-manager#820)."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -149,7 +150,7 @@ async def test_slow_replay_serves_the_last_nearby_window_result_and_labels_it(
         return {"a": (9, 0)}
 
     monkeypatch.setattr(route, "_COUNTS_WAIT_SECONDS", 0.05)
-    report = {
+    report: dict[str, Any] = {
         "window_mode": "requested",
         "window_served": {
             "from": (END - timedelta(hours=24)).isoformat(),
@@ -182,7 +183,7 @@ async def test_window_fills_reads_only_the_window_and_adds_uncopied_mongo(
     import data_manager.api.routes.strategy_performance as route
 
     start, end = END - timedelta(hours=24), END
-    seen = {}
+    seen: dict[str, Any] = {}
 
     def mysql_read(_mysql, _events, s, e, strategy, cap):
         seen.update(start=s, end=e, strategy=strategy, cap=cap)
@@ -268,7 +269,9 @@ async def test_same_window_twice_shares_one_replay(monkeypatch):
     )
     hold.set()
     await asyncio.gather(*route._counts_tasks.values())
-    counts, source, _age, shift = await route._windowed_counts(object(), *_day(END))
+    result = await route._windowed_counts(object(), *_day(END))
+    assert result is not None
+    counts, source, _age, shift = result
     assert calls == [END - timedelta(hours=24)]
     assert counts == {"a": (4, 2)}
     assert source == "round_replay_window"
