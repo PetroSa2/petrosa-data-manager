@@ -434,6 +434,8 @@ def windowed_report(
     unknown: dict[str, int] = {}
     # Rounds CIO counts: opened inside the window too, because CIO replays only the fills inside it (#820). P&L,
     # fees and the ledger keep every episode closed in the window, so the income tie-out is unchanged.
+    # The route replaces this count with CIO's own windowed round replay when that has run; this episode rule is
+    # the fallback until then (it misses a position opened before the window that scales in inside it).
     # shortcut: a snapshot written before open_time_ms was stored counts by close time only until the next refresh.
     counted: dict[str, int] = {}
     ledger_net = ledger_realized = ledger_fees = 0.0
