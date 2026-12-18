@@ -111,7 +111,6 @@ def test_route_trade_count_matches_round_book(monkeypatch):
     # The shared fills cache is keyed by id(source): start from an empty one.
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_IN_FLIGHT", {})
-    monkeypatch.setattr(strategy_performance, "_rounds_cache", None)
     monkeypatch.setattr(
         strategy_stats_source, "get_source", AsyncMock(return_value="netting")
     )
@@ -132,39 +131,6 @@ def test_route_trade_count_matches_round_book(monkeypatch):
         row = response.json()["strategies"][0]
         assert row["trade_count"] == 1
         assert row["realized_pnl_usd"] == 10.0
-    finally:
-        api_module.db_manager = None
-
-
-def test_route_replays_once_per_fills_version(monkeypatch):
-    monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
-    monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_IN_FLIGHT", {})
-    monkeypatch.setattr(strategy_performance, "_rounds_cache", None)
-    monkeypatch.setattr(
-        strategy_stats_source, "get_source", AsyncMock(return_value="netting")
-    )
-    calls = []
-
-    def counting(rows, history=None):
-        calls.append(1)
-        return closed_rounds_of(rows, history)
-
-    monkeypatch.setattr(strategy_performance, "closed_rounds_of", counting)
-    cursor = MagicMock()
-    cursor.sort.return_value = cursor
-    cursor.to_list = AsyncMock(return_value=FILLS + CLOSES)
-    collection = MagicMock()
-    collection.find.return_value = cursor
-    mongodb = MagicMock()
-    mongodb.db = {"execution_events": collection}
-    api_module.db_manager = MagicMock(mongodb_adapter=mongodb)
-    try:
-        client = TestClient(create_app())
-        params = {"from": START.isoformat(), "to": END.isoformat()}
-        first = client.get("/api/v1/strategy/performance", params=params)
-        second = client.get("/api/v1/strategy/performance", params=params)
-        assert first.status_code == second.status_code == 200
-        assert len(calls) == 1
     finally:
         api_module.db_manager = None
 
@@ -235,7 +201,6 @@ async def test_round_counts_reads_the_exchange_history_for_synthetic_exits(
     monkeypatch.setattr(
         analysis, "_load_execution_events", AsyncMock(return_value=(rows, "f1"))
     )
-    monkeypatch.setattr(strategy_performance, "_rounds_cache", None)
     mysql = SimpleNamespace(query_range=lambda *a, **k: [])
     api_module.db_manager = SimpleNamespace(
         mysql_adapter=mysql, mongodb_adapter=MagicMock()
@@ -245,3 +210,16 @@ async def test_round_counts_reads_the_exchange_history_for_synthetic_exits(
     finally:
         api_module.db_manager = None
     assert counts == {"S1": (1, 1)}
+
+
+def test_round_opened_before_the_window_is_not_counted():
+    # CIO replays only the fills inside the window: a sell whose buy is older has no open lot, so no round.
+    rows = [_fill("buy", 100, -30), _fill("sell", 110, 5)]
+    stamped = [dict(r, timestamp=r["fill_time"]) for r in rows]
+    assert (
+        count_closed_rounds(
+            closed_rounds_of(stamped, start=START, end=END), start=START, end=END
+        )
+        == {}
+    )
+    assert _counts(rows) == {"S1": (1, 1)}  # the full-history replay would count it

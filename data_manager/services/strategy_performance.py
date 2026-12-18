@@ -9,7 +9,7 @@ from typing import Any
 
 from data_manager.services.fill_dedupe import drop_order_level_fills
 from data_manager.services.pnl_calculator import CLOSE_EVENT_TYPES, PnlCalculator
-from data_manager.services.round_book import replay_book
+from data_manager.services.round_book import _when, replay_book
 
 
 def _number(value: Any) -> float | None:
@@ -35,13 +35,30 @@ def _event_net_r(row: dict[str, Any]) -> float:
 
 
 def closed_rounds_of(
-    rows: list[dict[str, Any]], exchange_history: dict[str, Any] | None = None
+    rows: list[dict[str, Any]],
+    exchange_history: dict[str, Any] | None = None,
+    *,
+    start: datetime | None = None,
+    end: datetime | None = None,
 ) -> list[tuple[str, datetime, bool]]:
     """Every closed round of the round book as ``(strategy, closed at, won)``.
 
     The same ``replay_book`` call ``build_report`` makes for CIO's ``compute_closed_rounds``, with the same
-    inputs (fills and the exchange history for synthetic exits), so the two agree on a round (#820).
+    inputs: the exchange history for synthetic exits and only the fills inside the window, so a round that
+    opened before ``start`` is not a round here, as it is not one for CIO (#820).
     """
+    if start is not None and end is not None:
+        rows = [
+            row
+            for row in rows
+            if (
+                at := _when(
+                    {"timestamp": row["timestamp"]} if row.get("timestamp") else row
+                )
+            )
+            is not None
+            and start <= at < end
+        ]
     book = replay_book(rows, exchange_history=exchange_history)
     return [(c.strategy_id, c.closed_at, c.realized > 0) for c in book.closed]
 
