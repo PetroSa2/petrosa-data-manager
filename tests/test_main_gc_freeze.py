@@ -68,8 +68,52 @@ async def test_start_freezes_once_before_api_task_and_db_init(monkeypatch, caplo
         if app.loop_lag_monitor_task is not None:
             app.loop_lag_monitor_task.cancel()
 
-    assert order.count("freeze") == 1
+    # Once for the import-time heap, once more for the warmed analytics imports.
+    assert order.count("freeze") == 2
+    first = order.index("freeze")
+    last = len(order) - 1 - order[::-1].index("freeze")
     for later in ("monitor", "warm", "summary", "after_api"):
-        assert order.index("freeze") < order.index(later)
-    assert order.index("freeze") < order.index("api_done")
+        assert first < order.index(later)
+    assert order.index("warm") < last < order.index("summary")
+    assert last < order.index("api_done")
     assert any(r.getMessage().startswith("GC_FREEZE frozen=") for r in caplog.records)
+
+
+_WARMED: list[list[int]] = []
+
+
+@pytest.mark.asyncio
+async def test_objects_loaded_by_the_warm_imports_are_frozen(monkeypatch):
+    """The warmed modules must not stay in the heap every full collection scans (#1006)."""
+
+    def fake_warm():
+        _WARMED[:] = [[i] for i in range(500)]
+
+    def stop_after_summary(self):
+        raise _StopStart
+
+    async def fake_summary(shutdown_event):
+        return None
+
+    monkeypatch.setattr(main_module.constants, "DEPLOYMENT_TIER", "qa")
+    monkeypatch.setattr(main_module.constants, "ENABLE_API", False)
+    monkeypatch.setattr(main_module, "initialize_readiness_metrics", lambda: None)
+    monkeypatch.setattr(main_module, "start_http_server", lambda port: None)
+    monkeypatch.setattr(main_module, "_warm_analytics_imports", fake_warm)
+    monkeypatch.setattr(main_module, "summary_loop", fake_summary)
+    monkeypatch.setattr(
+        main_module.DataManagerApp, "_start_mongo_data_size_loop", stop_after_summary
+    )
+
+    app = main_module.DataManagerApp()
+    try:
+        with pytest.raises(_StopStart):
+            await app.start()
+        tracked = {id(obj) for obj in gc.get_objects()}
+        assert _WARMED
+        assert not any(id(obj) in tracked for obj in _WARMED)
+    finally:
+        gc.unfreeze()
+        _WARMED.clear()
+        if app.loop_lag_monitor_task is not None:
+            app.loop_lag_monitor_task.cancel()
