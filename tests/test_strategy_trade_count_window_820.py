@@ -13,6 +13,15 @@ from data_manager.services.strategy_stats_exchange import (
 END = datetime(2026, 12, 18, 7, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_counts_state(monkeypatch):
+    import data_manager.api.routes.strategy_performance as route
+
+    monkeypatch.setattr(route, "_counts_cache", {})
+    monkeypatch.setattr(route, "_counts_tasks", {})
+    monkeypatch.setattr(route, "_counts_failed_at", None)
+
+
 def _ms(hours_ago: float) -> int:
     return int((END - timedelta(hours=hours_ago)).timestamp() * 1000)
 
@@ -159,6 +168,8 @@ async def test_slow_replay_serves_the_last_nearby_window_result_and_labels_it(
     await route._apply_round_counts(report, object(), END, END)
     assert report["strategies"][0]["trade_count"] == 2
     assert report["trade_count_source"] == "round_replay_window_stale"
+    assert report["trade_count_window_shift_minutes"] == {"from": -5, "to": -5}
+    assert report["trade_count_age_seconds"] >= 0
     hold.set()
     await asyncio.gather(*route._counts_tasks.values())
 
@@ -200,3 +211,128 @@ async def test_window_fills_reads_only_the_window_and_adds_uncopied_mongo(
     assert seen["cap"] == analysis._ROUND_MAX_FILLS
     assert seen["mongo_query"]["mysql_copied_at"] == {"$exists": False}
     assert seen["mongo_query"]["timestamp"] == {"$gte": start, "$lte": end}
+
+
+def _day(end):
+    return end - timedelta(hours=24), end
+
+
+@pytest.mark.asyncio
+async def test_a_second_window_starts_no_second_replay_while_one_runs(monkeypatch):
+    import asyncio
+
+    import data_manager.api.routes.strategy_performance as route
+
+    hold = asyncio.Event()
+    calls = []
+
+    async def slow(_mongo, start, end, **_kw):
+        calls.append((start, end))
+        await hold.wait()
+        return {"a": (1, 0)}
+
+    monkeypatch.setattr(route, "_COUNTS_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(route, "_round_counts", slow)
+    assert await route._windowed_counts(object(), *_day(END)) is None
+    # a window 1 h later and one 3 days long: both past the cap, so neither starts a replay
+    later = _day(END + timedelta(hours=1))
+    assert await route._windowed_counts(object(), *later) is None
+    longer = (END - timedelta(days=3), END)
+    assert await route._windowed_counts(object(), *longer) is None
+    await asyncio.sleep(0)
+    assert len(calls) == 1
+    assert len(route._counts_tasks) == 1
+    hold.set()
+    await asyncio.gather(*route._counts_tasks.values())
+
+
+@pytest.mark.asyncio
+async def test_same_window_twice_shares_one_replay(monkeypatch):
+    import asyncio
+
+    import data_manager.api.routes.strategy_performance as route
+
+    hold = asyncio.Event()
+    calls = []
+
+    async def slow(_mongo, start, end, **_kw):
+        calls.append(start)
+        await hold.wait()
+        return {"a": (4, 2)}
+
+    monkeypatch.setattr(route, "_COUNTS_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(route, "_round_counts", slow)
+    await asyncio.gather(
+        route._windowed_counts(object(), *_day(END)),
+        route._windowed_counts(object(), *_day(END)),
+    )
+    hold.set()
+    await asyncio.gather(*route._counts_tasks.values())
+    counts, source, _age, shift = await route._windowed_counts(object(), *_day(END))
+    assert calls == [END - timedelta(hours=24)]
+    assert counts == {"a": (4, 2)}
+    assert source == "round_replay_window"
+    assert shift == {"from": 0, "to": 0}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_replay_blocks_new_replays_for_the_backoff(monkeypatch):
+    import asyncio
+
+    import data_manager.api.routes.strategy_performance as route
+
+    calls = []
+
+    async def down(_mongo, start, _end, **_kw):
+        calls.append(start)
+        raise RuntimeError("mysql down")
+
+    clock = [1000.0]
+    monkeypatch.setattr(route.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(route, "_round_counts", down)
+    assert await route._windowed_counts(object(), *_day(END)) is None
+    await asyncio.gather(*route._counts_tasks.values())
+    assert route._counts_failed_at == 1000.0
+    clock[0] += route._COUNTS_FAILURE_BACKOFF_SECONDS - 1
+    next_window = _day(END + timedelta(minutes=1))
+    assert await route._windowed_counts(object(), *next_window) is None
+    assert route._counts_tasks == {}
+    assert len(calls) == 1
+    clock[0] += 2
+    await route._windowed_counts(object(), *_day(END + timedelta(minutes=2)))
+    await asyncio.gather(*route._counts_tasks.values())
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_cache_keeps_the_newest_16_windows(monkeypatch):
+    import data_manager.api.routes.strategy_performance as route
+
+    async def quick(_mongo, _start, _end, **_kw):
+        return {"a": (1, 0)}
+
+    clock = [1000.0]
+    monkeypatch.setattr(route.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(route, "_round_counts", quick)
+    keys = [(i, i + 1440) for i in range(18)]
+    for key in keys:
+        await route._fill_counts(key, object(), END, END)
+        clock[0] += 1
+    assert len(route._counts_cache) == 16
+    assert set(route._counts_cache) == set(keys[2:])
+
+
+@pytest.mark.asyncio
+async def test_the_whole_replay_is_cut_at_the_budget(monkeypatch):
+    import asyncio
+
+    import data_manager.api.routes.strategy_performance as route
+
+    async def forever(_mongo, _start, _end, **_kw):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(route, "_COUNTS_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(route, "_round_counts", forever)
+    await asyncio.wait_for(route._fill_counts((1, 2), object(), END, END), 2.0)
+    assert route._counts_failed_at is not None
+    assert route._counts_cache == {}

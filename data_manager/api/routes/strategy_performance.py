@@ -138,14 +138,21 @@ async def _round_counts(
     return count_closed_rounds(rounds, start=start, end=end)
 
 
-# The windowed replay (read 10-20 s live) is far slower than the snapshot read this route needs to stay under 2 s.
-# The route waits this long for it; the replay keeps running in the background, with its own budget, and fills
-# the cache.
-_COUNTS_BUDGET_SECONDS = 60.0
+# The windowed replay (read 10-40 s live) is far slower than the snapshot read this route needs to stay under 2 s.
+# The route waits this long for it; the replay keeps running in the background and fills the cache.
+_COUNTS_BUDGET_SECONDS = (
+    60.0  # the whole background replay: read, history and replay together
+)
 _COUNTS_WAIT_SECONDS = 0.5
 _COUNTS_FRESH_SECONDS = 300.0
-# While a new replay runs, a result whose window start and end are each within this many minutes of the request
-# (and that is at most this old) is served and labelled.
+# At most this many background replays at once, whatever windows callers ask for: the replay CPU all goes to the
+# one-worker analytics executor and each replay holds up to 50k fills in memory (#1006). A new window past the
+# cap starts nothing and is answered stale or ``episodes_fallback``.
+_COUNTS_MAX_RUNNING = 1
+# After a failed replay (MySQL down, budget spent) no new one starts for this long.
+_COUNTS_FAILURE_BACKOFF_SECONDS = 45.0
+# While no fresh result exists, a result whose window start and end are each within this many minutes of the
+# request (and that is at most this old) is served as ``round_replay_window_stale``.
 _COUNTS_STALE_MINUTES = 15
 _COUNTS_STALE_SECONDS = 900.0
 _COUNTS_CACHE_SIZE = 16
@@ -153,21 +160,27 @@ _COUNTS_CACHE_SIZE = 16
 # CIO polls for windows whose ends differ by more than the stale limit.
 _counts_cache: dict[tuple[int, int], tuple[float, dict[str, tuple[int, int]]]] = {}
 _counts_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+_counts_failed_at: float | None = None
 
 
 async def _fill_counts(
     key: tuple[int, int], mongodb: Any, start: datetime, end: datetime
 ) -> None:
+    global _counts_failed_at
     try:
-        _counts_cache[key] = (
-            time.monotonic(),
-            await _round_counts(mongodb, start, end, budget=_COUNTS_BUDGET_SECONDS),
-        )
+        # One deadline for the whole replay. shortcut: a step already in a worker thread runs on after the
+        # deadline (threads cannot be stopped); the cap frees, so at most one such leftover can overlap a new run.
+        async with asyncio.timeout(_COUNTS_BUDGET_SECONDS):
+            counts = await _round_counts(
+                mongodb, start, end, budget=_COUNTS_BUDGET_SECONDS
+            )
+        _counts_cache[key] = (time.monotonic(), counts)
         for old in sorted(_counts_cache, key=lambda k: _counts_cache[k][0])[
             :-_COUNTS_CACHE_SIZE
         ]:
             del _counts_cache[old]
     except Exception as exc:
+        _counts_failed_at = time.monotonic()
         logger.warning(
             "strategy performance: round replay failed: %s", type(exc).__name__
         )
@@ -175,35 +188,54 @@ async def _fill_counts(
         _counts_tasks.pop(key, None)
 
 
+def _may_start(key: tuple[int, int]) -> bool:
+    if key in _counts_tasks or len(_counts_tasks) >= _COUNTS_MAX_RUNNING:
+        return False
+    return (
+        _counts_failed_at is None
+        or time.monotonic() - _counts_failed_at >= _COUNTS_FAILURE_BACKOFF_SECONDS
+    )
+
+
 async def _windowed_counts(
     mongodb: Any, start: datetime, end: datetime
-) -> tuple[dict[str, tuple[int, int]], str, float] | None:
-    """``(counts, source, age in seconds)`` for the window, or None when no replay result is available yet."""
+) -> tuple[dict[str, tuple[int, int]], str, float, dict[str, int]] | None:
+    """``(counts, source, age in seconds, shift)`` for the window, or None when no replay result is there.
+
+    ``shift`` is how many minutes the counted window's start and end differ from the requested ones (counted
+    minus requested): 0 and 0 for this window, each at most ``_COUNTS_STALE_MINUTES`` for a stale result.
+    """
     key = (int(start.timestamp() // 60), int(end.timestamp() // 60))
-    now = time.monotonic()
     hit = _counts_cache.get(key)
-    if hit is not None and now - hit[0] < _COUNTS_FRESH_SECONDS:
-        return hit[1], "round_replay_window", now - hit[0]
+    if hit is not None and time.monotonic() - hit[0] < _COUNTS_FRESH_SECONDS:
+        return hit[1], "round_replay_window", time.monotonic() - hit[0], _NO_SHIFT
+    if _may_start(key):
+        _counts_tasks[key] = asyncio.create_task(_fill_counts(key, mongodb, start, end))
     task = _counts_tasks.get(key)
-    if task is None:
-        task = _counts_tasks[key] = asyncio.create_task(
-            _fill_counts(key, mongodb, start, end)
-        )
-    done, _ = await asyncio.wait({task}, timeout=_COUNTS_WAIT_SECONDS)
-    hit = _counts_cache.get(key)
-    if done and hit is not None:
-        return hit[1], "round_replay_window", time.monotonic() - hit[0]
+    if task is not None:
+        done, _ = await asyncio.wait({task}, timeout=_COUNTS_WAIT_SECONDS)
+        hit = _counts_cache.get(key)
+        if done and hit is not None:
+            return hit[1], "round_replay_window", time.monotonic() - hit[0], _NO_SHIFT
     stale = [
-        (at, counts)
+        (at, counts, k0 - key[0], k1 - key[1])
         for (k0, k1), (at, counts) in _counts_cache.items()
         if abs(k0 - key[0]) <= _COUNTS_STALE_MINUTES
         and abs(k1 - key[1]) <= _COUNTS_STALE_MINUTES
         and time.monotonic() - at <= _COUNTS_STALE_SECONDS
     ]
     if stale:
-        at, counts = max(stale, key=lambda item: item[0])
-        return counts, "round_replay_window_stale", time.monotonic() - at
+        at, counts, d0, d1 = max(stale, key=lambda item: item[0])
+        return (
+            counts,
+            "round_replay_window_stale",
+            time.monotonic() - at,
+            {"from": d0, "to": d1},
+        )
     return None
+
+
+_NO_SHIFT = {"from": 0, "to": 0}
 
 
 async def _apply_round_counts(
@@ -213,9 +245,10 @@ async def _apply_round_counts(
 
     Only ``trade_count`` changes: P&L, fees, win rate, payoff, expectancy and the ledger tie-out stay those of the
     ground-truth episodes. A snapshot-mode report (no window) is left alone. ``trade_count_source`` says where the
-    count came from: the replay of this window, a replay of a window whose ends are within 15 min of this one
-    (``trade_count_age_seconds`` tells how old), or ``episodes_fallback`` (the episode count) while no replay has
-    finished. shortcut: a strategy CIO counts but the episodes do not know has no row, so it is not added.
+    count came from: the replay of this window, ``round_replay_window_stale`` (a replay of another window whose
+    start and end are each up to 15 min away; ``trade_count_window_shift_minutes`` says by how much, counted minus
+    requested, and ``trade_count_age_seconds`` how old it is), or ``episodes_fallback`` (the episode count) while
+    no replay result is there. shortcut: a strategy CIO counts but the episodes do not know has no row, so it is not added.
     """
     if report.get("window_mode") != "requested":
         return
@@ -226,11 +259,12 @@ async def _apply_round_counts(
     if result is None:
         report["trade_count_source"] = "episodes_fallback"
         return
-    counts, source, age = result
+    counts, source, age, shift = result
     for row in report.get("strategies") or []:
         row["trade_count"] = counts.get(str(row.get("strategy_id")), (0, 0))[0]
     report["trade_count_source"] = source
     report["trade_count_age_seconds"] = round(age, 1)
+    report["trade_count_window_shift_minutes"] = dict(shift)
 
 
 @router.get("/strategy/performance")
