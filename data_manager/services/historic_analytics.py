@@ -117,6 +117,27 @@ def read_execution_events(
     return selected, _watermark(selected)
 
 
+def read_traded_strategy_ids(
+    mysql: Any, *, limit: int = MAX_ANALYTICS_ROWS
+) -> list[str]:
+    """The strategy ids of the newest fills, reading only that column (dm#1100).
+
+    The performance seed needs the ids, not the rows. ``read_execution_events`` selects the JSON ``payload``
+    of every fill, about 7 s live for 5,000 fills, and its cost grows with the table.
+    """
+    rows, _ = mysql.find_paginated(
+        "execution_events",
+        filter_dict={"event_type": sorted(FILL_EVENT_TYPES)},
+        sort_list=[("timestamp", -1)],
+        limit=limit,
+        columns=("strategy_id",),
+        include_total=False,
+    )
+    return list(
+        dict.fromkeys(str(r["strategy_id"]) for r in rows if r.get("strategy_id"))
+    )
+
+
 def read_table(
     mysql: Any, table: str, *, limit: int = MAX_ANALYTICS_ROWS
 ) -> list[dict[str, Any]]:

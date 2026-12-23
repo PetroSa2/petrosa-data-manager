@@ -146,8 +146,31 @@ async def _traded_strategy_ids(adapter: Any) -> list[str]:
     Reads through the same shared, versioned cache as the refresh's computes, so it adds no extra
     database round trip within a cache period.
     """
-    from data_manager.api.routes.analysis import _load_execution_events
+    from time import monotonic
 
+    from data_manager.api.routes.analysis import _load_execution_events
+    from data_manager.services.historic_analytics import (
+        get_mysql_adapter,
+        read_traded_strategy_ids,
+    )
+    from data_manager.services.report_precompute import record_report_stage
+
+    mysql = get_mysql_adapter(db_manager)
+    if mysql is not None:
+        # dm#1100: the ids only. The full fills read (JSON payload per fill) took about 7 s and failed the seed
+        # on a cold pod; its cost grows with the table, the ids read does not carry the payload.
+        started = monotonic()
+        ids = await asyncio.to_thread(read_traded_strategy_ids, mysql)
+        duration = monotonic() - started
+        record_report_stage(
+            "performance", "seed_strategy_ids_read", duration, source="refresh"
+        )
+        logger.info(
+            "performance_snapshot: seed source=execution_events ids=%d duration=%.3fs",
+            len(ids),
+            duration,
+        )
+        return ids
     rows, _latest = await _load_execution_events(adapter)
     return [str(row["strategy_id"]) for row in rows if row.get("strategy_id")]
 
