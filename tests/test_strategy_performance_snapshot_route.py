@@ -168,3 +168,27 @@ async def test_slow_mysql_read_times_out_on_request_but_succeeds_in_refresh(
         ps.snapshot_refresh_active.reset(token)
     assert loaded == rows
     assert latest == "fill-1"
+
+
+@pytest.mark.asyncio
+async def test_refresh_mysql_read_slower_than_one_dependency_timeout_succeeds(
+    monkeypatch,
+):
+    """dm#1100, live shape: the fills read takes about 7 s (JSON payload), the dependency timeout is 5 s."""
+    monkeypatch.setattr(constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.3)
+    rows = [{"strategy_id": "S1", "event_type": "filled", "timestamp": 1}]
+
+    def slow_read(_mysql, **_kwargs):
+        time.sleep(0.45)
+        return rows, "fill-1"
+
+    monkeypatch.setattr(historic_analytics, "get_mysql_adapter", lambda _db: object())
+    monkeypatch.setattr(historic_analytics, "read_execution_events", slow_read)
+    monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
+    token = ps.snapshot_refresh_active.set(True)
+    try:
+        loaded, latest = await analysis._load_execution_events_once(None, "S1")
+    finally:
+        ps.snapshot_refresh_active.reset(token)
+    assert loaded == rows
+    assert latest == "fill-1"

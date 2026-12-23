@@ -198,6 +198,16 @@ def _execution_events_timeout() -> float:
     return _PERFORMANCE_EXECUTION_EVENTS_TIMEOUT_SECONDS
 
 
+def _execution_events_mysql_timeout() -> float:
+    """The MySQL fills read deadline. The refresh gets the seed budget: the read (JSON payload per fill) takes
+    longer than one dependency timeout (dm#1100: about 7 s live against 5 s), so a 5 s cap failed every pass."""
+    if performance_snapshots.snapshot_refresh_active.get():
+        return performance_snapshots.compute_cap_seconds()
+    return min(
+        constants.ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS, _execution_events_timeout()
+    )
+
+
 ROUND_BOOK_ORPHANED_LOTS = Gauge(
     "data_manager_round_book_orphaned_lots", "Orphaned round-book lots", ["strategy_id"]
 )
@@ -1035,10 +1045,7 @@ async def _load_execution_events_once(
                         ),
                     )
                 ),
-                min(
-                    constants.ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS,
-                    _execution_events_timeout(),
-                ),
+                _execution_events_mysql_timeout(),
             )
         except TimeoutError as exc:
             raise _AnalyticsDependencyTimeout(
