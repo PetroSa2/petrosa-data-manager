@@ -43,6 +43,19 @@ GENERIC_POLICY: dict[str, dict[str, set[str]]] = {
     },
 }
 
+# dm#1104: writes only the named service may make through the generic routes.
+# The service is the verified identity (enforce) or the claimed one (audit).
+SERVICE_POLICY: dict[str, dict[str, dict[str, set[str]]]] = {
+    "mongodb": {
+        "tradeengine": {
+            "positions": {"insert", "update", "upsert"},
+            "strategy_positions": {"insert", "update"},
+            "exchange_positions": {"insert", "update"},
+            "position_contributions": {"insert", "update"},
+        },
+    },
+}
+
 _POLICY_REGISTRY_KEYS = {
     key for key in REGISTRY if key not in GENERIC_POLICY["mongodb"]
 }
@@ -59,8 +72,13 @@ def _operations_for(database: str, collection: str) -> set[str]:
     return set()
 
 
-def check_generic(database: str, collection: str, op: str) -> bool:
+def check_generic(
+    database: str, collection: str, op: str, service: str | None = None
+) -> bool:
     """Return whether a generic gateway operation is allowlisted."""
+    scoped = SERVICE_POLICY.get(database, {}).get(service or "", {})
+    if op in scoped.get(collection, ()):
+        return True
     return op in _operations_for(database, collection) or (
         database == "mysql"
         and collection
@@ -99,7 +117,8 @@ def authorize_generic(
             ),
         )
 
-    allowed = check_generic(database, collection, op)
+    service = getattr(request.state, "gateway_service", None)
+    allowed = check_generic(database, collection, op, service)
     verified = getattr(request.state, "gateway_auth_verified", True)
     decision = "allowed" if allowed else "denied"
     if not verified and auth_mode() == "audit":
@@ -119,4 +138,10 @@ def authorize_generic(
             )
 
 
-__all__ = ["DENY_BY_DESIGN", "GENERIC_POLICY", "authorize_generic", "check_generic"]
+__all__ = [
+    "DENY_BY_DESIGN",
+    "GENERIC_POLICY",
+    "SERVICE_POLICY",
+    "authorize_generic",
+    "check_generic",
+]
