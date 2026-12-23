@@ -164,3 +164,12 @@ def test_auth_counter_label_is_bounded(monkeypatch):
     client.get("/", headers={"X-Petrosa-Service": "petrosa-cio"})
     assert _auth_count("unknown", "unverified") == u0 + 1
     assert _auth_count("cio", "unverified") == a0 + 1
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_is_visible_at_info(monkeypatch, caplog):
+    monkeypatch.setenv("DM_AUTH_MODE", "audit")
+    with caplog.at_level("INFO", logger="data_manager.api.gateway_auth"):
+        await gateway_auth.require_service(_request("/orders/1", "/orders/{id}"))
+
+    assert any("gateway_auth_unverified" in r.message for r in caplog.records)
