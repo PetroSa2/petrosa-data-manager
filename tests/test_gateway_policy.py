@@ -63,6 +63,15 @@ TRADEENGINE_WRITES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _reset_gateway_settings():
+    from data_manager.api import gateway_auth
+
+    gateway_auth._settings.cache_clear()
+    yield
+    gateway_auth._settings.cache_clear()
+
+
 def _enforce(monkeypatch):
     from types import SimpleNamespace
 
