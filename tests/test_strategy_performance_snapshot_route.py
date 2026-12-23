@@ -173,6 +173,7 @@ async def test_slow_mysql_read_times_out_on_request_but_succeeds_in_refresh(
 @pytest.mark.asyncio
 async def test_refresh_mysql_read_slower_than_one_dependency_timeout_succeeds(
     monkeypatch,
+    caplog,
 ):
     """dm#1100, live shape: the fills read takes about 7 s (JSON payload), the dependency timeout is 5 s."""
     monkeypatch.setattr(constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.3)
@@ -192,3 +193,5 @@ async def test_refresh_mysql_read_slower_than_one_dependency_timeout_succeeds(
         ps.snapshot_refresh_active.reset(token)
     assert loaded == rows
     assert latest == "fill-1"
+    # LOG_LEVEL is WARNING live: a read past half its budget logs its duration as a warning (dm#1100).
+    assert "stage=mysql_fills_read outcome=slow" in caplog.text

@@ -1032,6 +1032,8 @@ async def _load_execution_events_once(
             ), cached[1]
         from data_manager.services.historic_analytics import read_execution_events
 
+        read_started = monotonic()
+        read_budget = _execution_events_mysql_timeout()
         try:
             rows, latest_fill_id = await asyncio.wait_for(
                 asyncio.shield(
@@ -1045,12 +1047,34 @@ async def _load_execution_events_once(
                         ),
                     )
                 ),
-                _execution_events_mysql_timeout(),
+                read_budget,
             )
         except TimeoutError as exc:
+            logger.warning(
+                "performance: stage=mysql_fills_read outcome=timeout duration=%.3fs budget=%.1fs",
+                monotonic() - read_started,
+                read_budget,
+            )
             raise _AnalyticsDependencyTimeout(
                 "execution_events MySQL read timed out"
             ) from exc
+        read_seconds = monotonic() - read_started
+        record_report_stage(
+            "performance",
+            "mysql_fills_read",
+            read_seconds,
+            source="refresh"
+            if performance_snapshots.snapshot_refresh_active.get()
+            else "on_demand",
+        )
+        if read_seconds > read_budget / 2:
+            # dm#1100: LOG_LEVEL is WARNING in production, so a read using over half its budget is the visible signal.
+            logger.warning(
+                "performance: stage=mysql_fills_read outcome=slow rows=%d duration=%.3fs budget=%.1fs",
+                len(rows),
+                read_seconds,
+                read_budget,
+            )
         _EXECUTION_EVENTS_CACHE = (id(mysql), latest_fill_id, cache_strategy_id, rows)
         _EXECUTION_EVENTS_CACHE_AT = monotonic()
         return (
