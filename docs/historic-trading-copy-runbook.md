@@ -29,6 +29,12 @@ uv run python -m data_manager.maintenance.historic_copy_proof \
 The proof must return an empty `failures` list for both collections before any
 retention policy is enabled.
 
+After any repair or backfill of old `execution_events` rows (this copy,
+`repair_921`, `backfill_events_to_mysql`), the strategy performance read keeps
+its cached fills: it reads incrementally in a 24 h window and does a full
+refresh every 6 h. Restart the data-manager pod or wait 6 h to see the updated
+performance numbers.
+
 ## Typed Trading-State Recovery
 
 The `/api/v1/trading` positions and daily-P&L writers store private
