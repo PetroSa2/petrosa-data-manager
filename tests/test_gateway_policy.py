@@ -204,3 +204,77 @@ def test_an_encoded_newline_in_the_url_stays_on_one_log_line(monkeypatch, caplog
     ]
     assert len(lines) == 1
     assert len(lines[0].splitlines()) == 1
+
+
+def _series() -> dict[tuple[str, ...], float]:
+    """Every series of the gateway request counter, by its label values."""
+    names = ("service", "database", "collection", "op", "decision")
+    return {
+        tuple(sample.labels[name] for name in names): sample.value
+        for metric in gateway_auth.GATEWAY_REQUESTS.collect()
+        for sample in metric.samples
+        if sample.name.endswith("_total")
+    }
+
+
+def _count(service: str | None, database: str, collection: str, op: str) -> None:
+    """One generic request in audit mode, as the gateway would see it."""
+    request = Request({"type": "http", "headers": []})
+    request.state.gateway_service = service or "none"
+    request.state.gateway_auth_verified = False
+    authorize_generic(request, database, collection, op)
+
+
+@pytest.fixture
+def _audit(monkeypatch):
+    monkeypatch.setenv("DM_AUTH_MODE", "audit")
+    monkeypatch.setenv("DM_SERVICE_TOKENS", '{"cio":"c","tradeengine":"t"}')
+    gateway_auth._settings.cache_clear()
+    gateway_auth.GATEWAY_REQUESTS.clear()
+    yield
+    gateway_auth.GATEWAY_REQUESTS.clear()
+
+
+def test_a_thousand_fake_names_create_a_fixed_number_of_series(_audit):
+    """dm#1120: no label value may come from the caller's own text."""
+    for i in range(1000):
+        _count(f"fake-{i}", f"db{i}", f"made_up_{i}", "read")
+        _count(f"fake-{i}", "mongodb", f"klines_{i}", "read")
+        _count(f"fake-{i}", "mysql", f"table_{i}", "read")
+
+    assert _series() == {
+        ("unknown", "other", "other", "read", "denied"): 1000,
+        ("unknown", "mongodb", "klines_*", "read", "unverified"): 1000,
+        ("unknown", "mysql", "other", "read", "unverified"): 1000,
+    }
+
+
+def test_known_names_keep_their_own_labels(_audit):
+    _count("tradeengine", "mongodb", "positions", "insert")
+    _count("petrosa-cio", "mongodb", "leverage_status", "read")
+    _count(None, "mongodb", "trading_configs_x", "delete")
+
+    assert set(_series()) == {
+        ("tradeengine", "mongodb", "positions", "insert", "unverified"),
+        ("cio", "mongodb", "leverage_status", "read", "denied"),
+        ("none", "mongodb", "trading_configs_*", "delete", "unverified"),
+    }
+
+
+def test_every_policy_and_registry_collection_has_a_label():
+    label = gateway_policy._metric_collection
+    for name in REGISTRY:
+        assert label(name) == name
+    policies = [
+        *gateway_policy.GENERIC_POLICY.values(),
+        *gateway_policy.SERVICE_POLICY["mongodb"].values(),
+    ]
+    for name in {name for policy in policies for name in policy} - {"*"}:
+        assert label(name) == name
+    assert label("klines_15m") == "klines_*"
+    assert label("*") == "other"
+
+
+def test_an_unknown_operation_is_counted_as_other(_audit):
+    _count("cio", "mongodb", "signals", "made_up")
+    assert set(_series()) == {("cio", "mongodb", "signals", "other", "denied")}

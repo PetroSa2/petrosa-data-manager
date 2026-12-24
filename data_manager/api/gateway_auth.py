@@ -131,8 +131,14 @@ async def require_service(request: Request) -> str:
 def record_gateway_request(
     request: Request, database: str, collection: str, op: str, decision: str
 ) -> None:
-    """Record a generic gateway decision without exposing credentials."""
-    service = getattr(request.state, "gateway_service", "none")
+    """Record a generic gateway decision without exposing credentials.
+
+    The service is caller-controlled, so its label is bounded here. The caller of this function
+    bounds the other labels.
+    """
+    service = _metric_service(
+        getattr(request.state, "gateway_service", "none"), _settings()[1]
+    )
     GATEWAY_REQUESTS.labels(service, database, collection, op, decision).inc()
 
 
