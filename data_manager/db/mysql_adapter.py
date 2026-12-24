@@ -1405,6 +1405,7 @@ class MySQLAdapter(BaseAdapter):
         offset: int = 0,
         descending: bool = False,
         columns: Sequence[str] | None = None,
+        event_types: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query records within time range.
 
@@ -1427,6 +1428,8 @@ class MySQLAdapter(BaseAdapter):
 
             if symbol:
                 query = query.where(table.c.symbol == symbol)
+            if event_types:
+                query = query.where(table.c.event_type.in_(list(event_types)))
 
             query = query.order_by(time_col.desc() if descending else time_col)
 

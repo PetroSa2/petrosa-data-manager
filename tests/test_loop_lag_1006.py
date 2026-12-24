@@ -96,7 +96,7 @@ async def test_cancelled_caller_does_not_cancel_the_shared_read(monkeypatch):
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE_AT", 0.0)
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_MYSQL_READS", {})
-    monkeypatch.setattr(historic, "read_execution_events", slow_read)
+    monkeypatch.setattr(historic, "read_execution_events_incremental", slow_read)
     monkeypatch.setattr(
         api_module,
         "db_manager",

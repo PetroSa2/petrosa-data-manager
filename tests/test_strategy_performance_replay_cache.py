@@ -483,7 +483,7 @@ async def test_forced_mongodb_execution_event_read_bypasses_mysql(
     mongodb = api_module.db_manager.mongodb_adapter
     mysql_reader = Mock(side_effect=AssertionError("MySQL should be bypassed"))
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events",
+        "data_manager.services.historic_analytics.read_execution_events_incremental",
         mysql_reader,
     )
 
@@ -677,7 +677,8 @@ async def test_mysql_execution_events_cache_reuses_recent_read(
 
     reader = Mock(side_effect=read_events)
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", reader
+        "data_manager.services.historic_analytics.read_execution_events_incremental",
+        reader,
     )
 
     first = await analysis._load_execution_events(mongodb, "alpha")
@@ -706,7 +707,8 @@ async def test_mysql_execution_events_cache_is_scoped_to_each_strategy(
 
     reader = Mock(side_effect=read_events)
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", reader
+        "data_manager.services.historic_analytics.read_execution_events_incremental",
+        reader,
     )
 
     alpha, _ = await analysis._load_execution_events(mongodb, "alpha")
@@ -746,7 +748,8 @@ async def test_mysql_execution_events_in_flight_is_scoped_to_each_strategy(
         )
 
     monkeypatch.setattr(
-        "data_manager.services.historic_analytics.read_execution_events", read_events
+        "data_manager.services.historic_analytics.read_execution_events_incremental",
+        read_events,
     )
     alpha_task = asyncio.create_task(analysis._load_execution_events(mongodb, "alpha"))
     beta_task = asyncio.create_task(analysis._load_execution_events(mongodb, "beta"))

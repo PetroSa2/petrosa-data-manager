@@ -179,8 +179,8 @@ async def test_legacy_strategy_performance_uses_mysql_without_mongodb():
     assert result["stats"]["consecutive_losses"] == 0
     assert result["metadata"]["history_source"] == "execution_events_mysql"
     assert result["metadata"]["history_status"] == "zero_sample"
+    # dm#1103: one fills read shared by every strategy, filtered per strategy in memory.
     assert mysql.calls[0][1]["filter_dict"] == {
-        "strategy_id": "active",
         "event_type": ["filled", "partial_fill"],
     }
     assert mysql.calls[0][1]["include_total"] is False
