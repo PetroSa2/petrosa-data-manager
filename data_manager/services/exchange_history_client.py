@@ -16,6 +16,10 @@ exhausted, both with ``Retry-After``); the client waits as told and retries a bo
 number of times. Any other non-200 answer, or the retries running out, raises
 :class:`ExchangeHistoryError` with the status and the route's error code, so a caller
 reports the gap instead of a partial history.
+
+The client also paces itself (dm#1116): every request in this process takes the next slot
+of one shared :class:`RequestPacer`, so a long walk stays below the guard instead of
+running into it. The retries stay as the safety net, because two pods share the guard.
 """
 
 from __future__ import annotations
@@ -42,6 +46,40 @@ PAGE_ROWS = 1000
 MAX_RETRIES = 5
 MAX_RETRY_WAIT_SECONDS = 60.0
 _RETRY_STATUSES = frozenset({429, 503})
+# One request per 1.4 s is about 43 per minute; tradeengine admits 48 in any 60 s.
+MIN_REQUEST_INTERVAL_SECONDS = 1.4
+
+
+class RequestPacer:
+    """Hands out request slots at least ``interval_seconds`` apart.
+
+    A slot is reserved before the first await, so concurrent callers on the event loop
+    never get the same one. Even spacing, not a burst allowance: a burst of the full
+    budget would sit exactly on the guard's limit.
+    """
+
+    def __init__(
+        self,
+        interval_seconds: float,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._interval = interval_seconds
+        self._clock = clock
+        self._sleep = sleep
+        self._next_slot = float("-inf")
+
+    async def wait_turn(self) -> None:
+        """Return when the caller may send its request."""
+        now = self._clock()
+        slot = max(now, self._next_slot)
+        self._next_slot = slot + self._interval
+        if slot > now:
+            await self._sleep(slot - now)
+
+
+# Shared by every client in the process: each computation builds its own client.
+_PACER = RequestPacer(MIN_REQUEST_INTERVAL_SECONDS)
 
 
 class ExchangeHistoryError(RuntimeError):
@@ -73,6 +111,7 @@ class ExchangeHistoryClient:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._sleep = sleep
+        self._pacer = _PACER
         self._base_url = (
             base_url or os.environ.get("TRADEENGINE_URL") or DEFAULT_BASE_URL
         ).rstrip("/")
@@ -152,9 +191,10 @@ class ExchangeHistoryClient:
         params: dict[str, Any],
         headers: dict[str, str],
     ) -> httpx.Response:
-        """GET, waiting out the route's rate guard a bounded number of times."""
+        """GET at the shared pace, waiting out the rate guard a bounded number of times."""
         attempt = 0
         while True:
+            await self._pacer.wait_turn()
             response = await http.get(
                 f"{self._base_url}{path}", params=params, headers=headers
             )

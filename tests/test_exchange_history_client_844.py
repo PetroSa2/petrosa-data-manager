@@ -7,11 +7,13 @@ import json
 import httpx
 import pytest
 
+from data_manager.services import exchange_history_client as module
 from data_manager.services.exchange_history_client import (
     PAGE_ROWS,
     SPAN_MS,
     ExchangeHistoryClient,
     ExchangeHistoryError,
+    RequestPacer,
 )
 
 PAIR = "test-pair-value"
@@ -62,6 +64,7 @@ class _Route:
 @pytest.fixture(autouse=True)
 def _tokens(monkeypatch):
     monkeypatch.setenv("DM_SERVICE_TOKENS", json.dumps({"tradeengine": PAIR}))
+    monkeypatch.setattr(module, "_PACER", RequestPacer(0.0))  # no real waits
 
 
 def _client(route) -> ExchangeHistoryClient:

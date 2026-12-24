@@ -411,9 +411,17 @@ async def compute_ground_truth(
     end_ms = int(end.timestamp() * 1000)
     fills: list[dict[str, Any]] = []
     orders: list[dict[str, Any]] = []
+    history_started = time.monotonic()
     for symbol in sorted(symbols):
         fills += await client.fills(symbol, start_ms, end_ms)
         orders += await client.orders(symbol, start_ms, end_ms)
+    logger.info(
+        "ground truth: exchange history read in %.1f s (symbols=%d, fills=%d, orders=%d)",
+        time.monotonic() - history_started,
+        len(symbols),
+        len(fills),
+        len(orders),
+    )
 
     # The ledger's entry orders are a second source for order -> strategy; the
     # journal wins, and an order claimed by two strategies stays unmapped.
