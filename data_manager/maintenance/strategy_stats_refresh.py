@@ -7,7 +7,8 @@ what CIO sees until the ``strategy_stats_source`` switch says ``ground_truth``.
 
 Exchange weight: the reads go through tradeengine's history routes, which admit them under their own guard of
 10 % of the account's per-minute weight (PetroSa2/petrosa-tradeengine#833), so trading's 90 % is never used by
-this job. A run takes about 2 min.
+this job. The client paces the reads below that guard (petrosa-data-manager#1116): with 10 symbols a run makes
+about 100 calls and takes about 2.5 min, inside ``RUN_BUDGET_SECONDS``.
 
 Leadership follows the candle warm-up pattern (petrosa-data-manager#848/#849): the loop never exits on
 leadership; a follower waits and re-checks every lease heartbeat, and ``on_active`` reports the state to the
