@@ -198,7 +198,7 @@ async def test_unverified_audit_line_names_caller_ip_and_user_agent(
         monkeypatch, caplog, [(b"user-agent", b"python-httpx/0.29.0")]
     )
     assert lines == [
-        "gateway_auth_unverified service=none path=/orders/{id} "
+        "gateway_auth_unverified service='none' path='/orders/{id}' "
         "client_ip=10.1.2.3 user_agent='python-httpx/0.29.0'"
     ]
 
@@ -238,3 +238,37 @@ async def test_unverified_audit_line_escapes_and_cuts_the_user_agent(
     assert "\n" not in lines[0]
     logged = lines[0].split("user_agent=", 1)[1]
     assert len(logged) <= gateway_auth._USER_AGENT_LOG_MAX + 3
+
+
+FORGED = "evil\nINFO forged service=cio"
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_escapes_and_cuts_the_service(monkeypatch, caplog):
+    """dm#1117: a newline in the service header must not start a second log line."""
+    header = (FORGED + "x" * 500).encode()
+    lines = await _audit_lines(monkeypatch, caplog, [(b"x-petrosa-service", header)])
+    assert len(lines) == 1
+    assert len(lines[0].splitlines()) == 1
+    assert r"service='evil\nINFO forged service=cio" in lines[0]
+    logged = lines[0].split("service=", 1)[1].split(" path=", 1)[0]
+    # The two quotes and the escaped newline add three characters.
+    assert len(logged) == gateway_auth.CLIENT_VALUE_LOG_MAX + 3
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_escapes_and_cuts_a_raw_path(monkeypatch, caplog):
+    """dm#1117: without a route template the logged path is the caller's own text.
+
+    The URL parser drops CR and LF; other line separators reach the log.
+    """
+    monkeypatch.setenv("DM_AUTH_MODE", "audit")
+    with caplog.at_level("DEBUG", logger="data_manager.api.gateway_auth"):
+        await gateway_auth.require_service(
+            _request("/evil\u2028INFO forged" + "x" * 500)
+        )
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 1
+    assert len(lines[0].splitlines()) == 1
+    assert r"path='/evil\u2028INFO forged" in lines[0]
+    assert "x" * gateway_auth._PATH_LOG_MAX not in lines[0]

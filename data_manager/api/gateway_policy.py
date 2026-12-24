@@ -7,7 +7,11 @@ import logging
 from fastapi import HTTPException, Request
 
 import constants
-from data_manager.api.gateway_auth import auth_mode, record_gateway_request
+from data_manager.api.gateway_auth import (
+    CLIENT_VALUE_LOG_MAX,
+    auth_mode,
+    record_gateway_request,
+)
 from data_manager.persistence_registry import REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -110,7 +114,9 @@ def authorize_generic(
     ):
         record_gateway_request(request, database, collection, op, "denied")
         logger.warning(
-            "generic_mysql_write_rejected collection=%s op=%s", collection, op
+            "generic_mysql_write_rejected collection=%r op=%r",
+            collection[:CLIENT_VALUE_LOG_MAX],
+            op[:CLIENT_VALUE_LOG_MAX],
         )
         raise HTTPException(
             status_code=403,
@@ -129,10 +135,10 @@ def authorize_generic(
     record_gateway_request(request, database, collection, op, decision)
     if not allowed:
         logger.warning(
-            "gateway_policy_denied database=%s collection=%s op=%s",
-            database,
-            collection,
-            op,
+            "gateway_policy_denied database=%r collection=%r op=%r",
+            database[:CLIENT_VALUE_LOG_MAX],
+            collection[:CLIENT_VALUE_LOG_MAX],
+            op[:CLIENT_VALUE_LOG_MAX],
         )
         if auth_mode() == "enforce":
             raise HTTPException(
