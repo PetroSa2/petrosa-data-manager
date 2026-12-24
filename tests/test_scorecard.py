@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -240,16 +241,28 @@ async def test_scorecard_all_source_failures_are_unavailable() -> None:
 
 @pytest.mark.asyncio
 async def test_scorecard_production_sized_read_stays_within_budget() -> None:
-    import time
+    size = 10_000
+    queries: list[str] = []
+    rows_read = 0
 
-    rows = [_close("1", position_id=f"p{index}") for index in range(10_000)]
+    class Rows(list[dict]):
+        def __iter__(self) -> Iterator[dict]:
+            nonlocal rows_read
+            for row in super().__iter__():
+                rows_read += 1
+                yield row
+
+    rows = Rows(_close("1", position_id=f"p{index}") for index in range(size))
 
     class Mongo:
         async def find_filtered(self, collection: str, **kwargs: object) -> list[dict]:
+            queries.append(collection)
             return rows if collection == "execution_events" else []
 
-    started = time.monotonic()
     result = await ScorecardService(Mongo())._read_collections(None, None)
 
-    assert len(result["execution_events"]) == 10_000
-    assert time.monotonic() - started < 2.0
+    # The budget is work done, not time, so a slow runner cannot fail the test (#1130).
+    assert len(result["execution_events"]) == size
+    assert "__source_errors" not in result
+    assert len(queries) == 5  # one per collection, however many rows there are
+    assert rows_read <= size  # at most one pass over the rows
