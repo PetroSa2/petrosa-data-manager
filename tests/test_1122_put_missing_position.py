@@ -1,6 +1,7 @@
 """petrosa-data-manager#1122: PUT /positions/{id} updates an existing row and never creates one."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -16,8 +17,8 @@ IDENTITY = {"strategy_id": "s1", "decision_id": "d1"}
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setenv("PETROSA_TRADING_MYSQL_COPY_ENABLED", "true")
-    database = AsyncMongoMockClient().put_missing
-    mongo = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
+    database: Any = AsyncMongoMockClient().put_missing
+    mongo: Any = SimpleNamespace(db=database, _prepare_for_bson=lambda value: value)
     repo = TradingStateRepository(None, mongo)
     copies: list[bool] = []
     monkeypatch.setattr(module, "_repo", lambda: repo)
