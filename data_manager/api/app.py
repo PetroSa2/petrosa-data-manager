@@ -33,6 +33,7 @@ from data_manager.api.routes import (
     dr_status,
     drawdown,
     envelopes,
+    execution_event_backfill,
     fidelity,
     generic,
     ground_truth,
@@ -411,6 +412,7 @@ def create_app() -> FastAPI:
     # CIO gate decision log, 7-day TTL (#1046). Router carries its own prefix.
     app.include_router(decision_log.router)
     app.include_router(position_corrections.router)
+    app.include_router(execution_event_backfill.router)
     # Lifecycle reconstruction join (#603 P4.3).
     app.include_router(lifecycle.router, prefix="/api/v1", tags=["Lifecycle"])
     # Portfolio drawdown vs characterization envelope (#602 P4.2).
