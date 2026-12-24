@@ -461,12 +461,15 @@ async def create_position(body: TradingDocument):
 @router.put("/positions/{position_id}")
 @_database_errors_as_503
 async def replace_position(position_id: str, body: TradingDocument):
+    """Set the given fields on an existing position. A missing id is a 404: only POST creates a row (#1122)."""
     repo = _repo()
     current = await repo.get_position(position_id)
+    if current is None:
+        raise HTTPException(status_code=404, detail="position not found")
     data = body.model_dump(exclude_none=True)
-    if current and current.get("status") == "closed" and data.get("status") == "open":
+    if current.get("status") == "closed" and data.get("status") == "open":
         raise HTTPException(status_code=409, detail="cannot reopen closed position")
-    await repo.update_position(position_id, data, upsert=True)
+    await repo.update_position(position_id, data)
     _schedule_mysql_copy()
     return {**data, "position_id": position_id}
 
