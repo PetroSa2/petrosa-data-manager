@@ -43,16 +43,19 @@ GENERIC_POLICY: dict[str, dict[str, set[str]]] = {
     },
 }
 
-# dm#1104: writes only the named service may make through the generic routes.
-# The service is the verified identity (enforce) or the claimed one (audit).
+# dm#1104, dm#1109: operations only the named services may make through the
+# generic routes. The service is the verified identity (enforce) or the
+# claimed one (audit). The QA identity makes the same calls as production.
+_TRADEENGINE_POLICY: dict[str, set[str]] = {
+    "positions": {"read", "insert", "update", "upsert"},
+    "strategy_positions": {"read", "insert", "update"},
+    "exchange_positions": {"insert", "update"},
+    "position_contributions": {"read", "insert", "update"},
+}
 SERVICE_POLICY: dict[str, dict[str, dict[str, set[str]]]] = {
     "mongodb": {
-        "tradeengine": {
-            "positions": {"insert", "update", "upsert"},
-            "strategy_positions": {"insert", "update"},
-            "exchange_positions": {"insert", "update"},
-            "position_contributions": {"insert", "update"},
-        },
+        "tradeengine": _TRADEENGINE_POLICY,
+        "tradeengine-qa": _TRADEENGINE_POLICY,
     },
 }
 
