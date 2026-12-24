@@ -7,9 +7,10 @@ import logging
 import os
 import re
 import time
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, date, datetime, timezone
 from functools import wraps
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
@@ -120,9 +121,15 @@ def _repo() -> TradingStateRepository:
     return TradingStateRepository(manager.mysql_adapter, manager.mongodb_adapter)
 
 
-def _database_errors_as_503(handler):
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _database_errors_as_503(
+    handler: Callable[_P, Awaitable[_T]],
+) -> Callable[_P, Coroutine[Any, Any, _T]]:
     @wraps(handler)
-    async def wrapped(*args, **kwargs):
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
         try:
             return await handler(*args, **kwargs)
         except HTTPException:
