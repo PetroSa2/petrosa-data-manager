@@ -220,7 +220,7 @@ async def backfill_fill(
     body: FillBackfill,
     dry_run: bool = True,
     caller: str = Depends(require_backfill_caller),
-):
+) -> dict[str, Any]:
     mongodb, mysql = _adapters()
     event = body.event(caller)
     event_id = execution_event_id(event)
