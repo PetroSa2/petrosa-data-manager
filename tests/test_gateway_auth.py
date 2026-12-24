@@ -173,3 +173,68 @@ async def test_unverified_audit_line_is_visible_at_info(monkeypatch, caplog):
         await gateway_auth.require_service(_request("/orders/1", "/orders/{id}"))
 
     assert any("gateway_auth_unverified" in r.message for r in caplog.records)
+
+
+async def _audit_lines(monkeypatch, caplog, headers, client=("10.1.2.3", 40000)):
+    monkeypatch.setenv("DM_AUTH_MODE", "audit")
+    monkeypatch.setenv("DM_SERVICE_TOKENS", '{"cio":"expected-token"}')
+    request = _request("/orders/1", "/orders/{id}")
+    request.scope["headers"] = headers
+    request.scope["client"] = client
+    with caplog.at_level("DEBUG"):
+        await gateway_auth.require_service(request)
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if "gateway_auth_unverified" in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_names_caller_ip_and_user_agent(
+    monkeypatch, caplog
+):
+    lines = await _audit_lines(
+        monkeypatch, caplog, [(b"user-agent", b"python-httpx/0.29.0")]
+    )
+    assert lines == [
+        "gateway_auth_unverified service=none path=/orders/{id} "
+        "client_ip=10.1.2.3 user_agent='python-httpx/0.29.0'"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_never_logs_credentials(monkeypatch, caplog):
+    lines = await _audit_lines(
+        monkeypatch,
+        caplog,
+        [
+            (b"x-petrosa-service", b"cio"),
+            (b"authorization", b"Bearer presented-token"),
+            (b"x-other", b"other-header-value"),
+            (b"user-agent", b"probe/1"),
+        ],
+    )
+    assert len(lines) == 1
+    assert "client_ip=10.1.2.3 user_agent='probe/1'" in lines[0]
+    for secret in ("presented-token", "expected-token", "Bearer", "other-header-value"):
+        assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_without_client_or_user_agent(monkeypatch, caplog):
+    lines = await _audit_lines(monkeypatch, caplog, [], client=None)
+    assert len(lines) == 1
+    assert lines[0].endswith("client_ip=None user_agent=''")
+
+
+@pytest.mark.asyncio
+async def test_unverified_audit_line_escapes_and_cuts_the_user_agent(
+    monkeypatch, caplog
+):
+    agent = b"a\ngateway_auth_unverified service=forged " + b"x" * 500
+    lines = await _audit_lines(monkeypatch, caplog, [(b"user-agent", agent)])
+    assert len(lines) == 1
+    assert "\n" not in lines[0]
+    logged = lines[0].split("user_agent=", 1)[1]
+    assert len(logged) <= gateway_auth._USER_AGENT_LOG_MAX + 3
