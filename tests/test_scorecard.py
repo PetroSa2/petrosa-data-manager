@@ -201,23 +201,23 @@ async def test_scorecard_read_timeout_is_explicit_and_bounded(
 async def test_scorecard_reads_are_concurrent_within_the_shared_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import time
+    all_started = asyncio.Barrier(5)
 
     class Mongo:
         async def find_filtered(self, collection: str, **kwargs: object) -> list[dict]:
-            await asyncio.sleep(0.01)
+            await all_started.wait()  # reads made one by one never get past this
             return []
 
     import data_manager.services.scorecard_service as scorecard_module
 
+    # Only reached when the reads are not concurrent, so a slow runner cannot fail the test (#1128).
     monkeypatch.setattr(
-        scorecard_module.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 0.05
+        scorecard_module.constants, "ANALYTICS_DEPENDENCY_TIMEOUT_SECONDS", 2.0
     )
-    started = time.monotonic()
     result = await ScorecardService(Mongo()).calculate(minimum_trades=1)
 
     assert result["groups"] == []
-    assert time.monotonic() - started < 0.05
+    assert "source_errors" not in result
 
 
 @pytest.mark.asyncio
