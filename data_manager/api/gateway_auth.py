@@ -32,6 +32,9 @@ _EXEMPT_PATHS = frozenset({"/metrics", "/docs", "/openapi.json"})
 _AUDIT_LOGGED: OrderedDict[tuple[str, str], float] = OrderedDict()
 _AUDIT_LOGGED_MAX = 1024
 _USER_AGENT_LOG_MAX = 120
+_PATH_LOG_MAX = 120
+# Cap for a client-supplied name (service, database, collection, op) in a log line.
+CLIENT_VALUE_LOG_MAX = 64
 
 
 @lru_cache(maxsize=1)
@@ -67,15 +70,16 @@ def _metric_service(service: str, tokens: dict[str, str]) -> str:
 def _audit_unverified(service: str, path: str, request: Request) -> None:
     """Log an unverified caller at most once per service and route in 300 s.
 
-    The User-Agent is caller-controlled: it is cut and logged with %r so it cannot forge a line.
+    The service, the path (raw when no route matched) and the User-Agent are caller-controlled: each is
+    cut and logged with %r so it cannot forge a line.
     """
     now = time.monotonic()
     key = (service, path)
     if now - _AUDIT_LOGGED.get(key, 0) >= 300:
         logger.info(
-            "gateway_auth_unverified service=%s path=%s client_ip=%s user_agent=%r",
-            service,
-            path,
+            "gateway_auth_unverified service=%r path=%r client_ip=%s user_agent=%r",
+            service[:CLIENT_VALUE_LOG_MAX],
+            path[:_PATH_LOG_MAX],
             request.client.host if request.client else None,
             request.headers.get("User-Agent", "")[:_USER_AGENT_LOG_MAX],
         )
@@ -138,6 +142,7 @@ def auth_mode() -> str:
 
 
 __all__ = [
+    "CLIENT_VALUE_LOG_MAX",
     "GATEWAY_AUTH_REQUESTS",
     "GATEWAY_REQUESTS",
     "auth_mode",
