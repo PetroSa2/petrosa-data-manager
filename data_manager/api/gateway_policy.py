@@ -12,7 +12,7 @@ from data_manager.api.gateway_auth import (
     auth_mode,
     record_gateway_request,
 )
-from data_manager.persistence_registry import REGISTRY
+from data_manager.persistence_registry import PREFIX_REGISTRY, REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,55 @@ _POLICY_REGISTRY_KEYS = {
 }
 DENY_BY_DESIGN = frozenset(_POLICY_REGISTRY_KEYS)
 
+# dm#1120: the metric labels are built from these fixed sets, never from the caller's own text.
+_METRIC_OPS = frozenset({"read", "insert", "upsert", "update", "delete", "batch"})
+_POLICY_NAMES = {
+    name
+    for policy in (
+        *GENERIC_POLICY.values(),
+        *(
+            scoped
+            for services in SERVICE_POLICY.values()
+            for scoped in services.values()
+        ),
+    )
+    for name in policy
+}
+_METRIC_COLLECTIONS = frozenset(REGISTRY) | {
+    name for name in _POLICY_NAMES if not name.endswith("*")
+}
+# Longest first, so a name gets its closest family. The MySQL catch-all "*" is not a family.
+_METRIC_FAMILIES = tuple(
+    sorted(
+        {name[:-1] for name in _POLICY_NAMES if name.endswith("*") and name != "*"}
+        | {prefix for prefix, _ in PREFIX_REGISTRY},
+        key=lambda prefix: (-len(prefix), prefix),
+    )
+)
+
+
+def _metric_collection(collection: str) -> str:
+    """The collection's own name if known, its family (``klines_*``), or ``other``."""
+    if collection in _METRIC_COLLECTIONS:
+        return collection
+    for prefix in _METRIC_FAMILIES:
+        if collection.startswith(prefix):
+            return f"{prefix}*"
+    return "other"
+
+
+def _record(
+    request: Request, database: str, collection: str, op: str, decision: str
+) -> None:
+    """Count a decision under bounded labels."""
+    record_gateway_request(
+        request,
+        database if database in GENERIC_POLICY else "other",
+        _metric_collection(collection),
+        op if op in _METRIC_OPS else "other",
+        decision,
+    )
+
 
 def _operations_for(database: str, collection: str) -> set[str]:
     database_policy = GENERIC_POLICY.get(database, {})
@@ -112,7 +161,7 @@ def authorize_generic(
         and op != "read"
         and not constants.GENERIC_MYSQL_WRITES_ENABLED
     ):
-        record_gateway_request(request, database, collection, op, "denied")
+        _record(request, database, collection, op, "denied")
         logger.warning(
             "generic_mysql_write_rejected collection=%r op=%r",
             collection[:CLIENT_VALUE_LOG_MAX],
@@ -132,7 +181,7 @@ def authorize_generic(
     decision = "allowed" if allowed else "denied"
     if not verified and auth_mode() == "audit":
         decision = "unverified" if allowed else "denied"
-    record_gateway_request(request, database, collection, op, decision)
+    _record(request, database, collection, op, decision)
     if not allowed:
         logger.warning(
             "gateway_policy_denied database=%r collection=%r op=%r",
