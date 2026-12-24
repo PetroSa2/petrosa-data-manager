@@ -63,6 +63,13 @@ TRADEENGINE_WRITES = [
 ]
 
 
+TRADEENGINE_READS = [
+    ("positions", "read"),
+    ("strategy_positions", "read"),
+    ("position_contributions", "read"),
+]
+
+
 @pytest.fixture(autouse=True)
 def _reset_gateway_settings():
     from data_manager.api import gateway_auth
@@ -78,22 +85,27 @@ def _enforce(monkeypatch):
     from data_manager.api import gateway_auth
 
     monkeypatch.setenv("DM_AUTH_MODE", "enforce")
-    monkeypatch.setenv("DM_SERVICE_TOKENS", '{"tradeengine":"t","cio":"c"}')
+    monkeypatch.setenv(
+        "DM_SERVICE_TOKENS", '{"tradeengine":"t","tradeengine-qa":"q","cio":"c"}'
+    )
     gateway_auth._settings.cache_clear()
     return lambda service: SimpleNamespace(
         state=SimpleNamespace(gateway_service=service, gateway_auth_verified=True)
     )
 
 
-@pytest.mark.parametrize(("collection", "op"), TRADEENGINE_WRITES)
-def test_tradeengine_position_writes_pass_under_enforce(monkeypatch, collection, op):
+@pytest.mark.parametrize("service", ["tradeengine", "tradeengine-qa"])
+@pytest.mark.parametrize(("collection", "op"), TRADEENGINE_WRITES + TRADEENGINE_READS)
+def test_tradeengine_position_writes_pass_under_enforce(
+    monkeypatch, service, collection, op
+):
     from data_manager.api.gateway_policy import authorize_generic
 
-    request = _enforce(monkeypatch)("tradeengine")
+    request = _enforce(monkeypatch)(service)
     assert authorize_generic(request, "mongodb", collection, op) is None
 
 
-@pytest.mark.parametrize(("collection", "op"), TRADEENGINE_WRITES)
+@pytest.mark.parametrize(("collection", "op"), TRADEENGINE_WRITES + TRADEENGINE_READS)
 def test_other_service_position_writes_stay_denied_under_enforce(
     monkeypatch, collection, op
 ):
@@ -112,6 +124,9 @@ def test_other_service_position_writes_stay_denied_under_enforce(
         ("strategy_positions", "upsert"),
         ("exchange_positions", "delete"),
         ("position_contributions", "upsert"),
+        ("exchange_positions", "read"),
+        ("leverage_status", "read"),
+        ("leverage_status", "upsert"),
         ("daily_pnl", "update"),
         ("cio_gate_decisions", "insert"),
     ],
