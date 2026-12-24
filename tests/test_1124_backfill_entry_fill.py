@@ -315,3 +315,98 @@ def test_only_verified_tradeengine_or_operator(
 )
 def test_invalid_body_is_422(client, change):
     assert _post(client, **change).status_code == 422
+
+
+# Warnings about the order's `placed` event (#1126): they inform, they never refuse.
+
+PLACED: dict[str, Any] = {
+    "_id": "16906815077:placed",
+    "order_id": "16906815077",
+    "event_type": "placed",
+    "symbol": "BTCUSDT",
+    "side": "buy",
+    "qty": 0.02,
+    "reason": "order_accepted",
+    "decision_id": "dec-1",
+    "strategy_id": "ema_alignment_bullish",
+}
+
+
+async def _store_placed(store, where: str, **change: Any) -> None:
+    row = {**PLACED, **change}
+    if where == "mongo":
+        await store.mongodb_adapter.db.execution_events.insert_one(row)
+    else:
+        store.mysql_adapter.rows[row.pop("_id")] = row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["mongo", "mysql"])
+@pytest.mark.parametrize("query", ["", "?dry_run=false"])
+@pytest.mark.parametrize(
+    "change,warnings",
+    [
+        ({}, []),
+        ({"symbol": None}, []),
+        ({"strategy_id": "rsi_reversal"}, ["strategy_mismatch"]),
+        ({"strategy_id": "unknown"}, ["strategy_mismatch"]),
+        ({"symbol": "ETHUSDT"}, ["no_placed_event"]),
+    ],
+    ids=["same", "no-symbol", "other-strategy", "unknown-strategy", "other-symbol"],
+)
+async def test_reply_warns_about_the_placed_event(
+    store, client, where, query, change, warnings
+):
+    await _store_placed(store, where, **change)
+    response = _post(client, query=query)
+    assert response.status_code == 200
+    assert response.json()["verdict"] == ("applied" if query else "would_apply")
+    assert response.json()["warnings"] == warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["", "?dry_run=false"])
+async def test_no_placed_event_is_a_warning_not_a_refusal(store, client, query):
+    response = _post(client, query=query)
+    assert response.status_code == 200
+    assert response.json()["warnings"] == ["no_placed_event"]
+    assert len(await _rows(store)) == (1 if query else 0)
+
+
+def test_no_placed_event_without_mysql(store, client):
+    store.mysql_adapter = None
+    assert _post(client).json()["warnings"] == ["no_placed_event"]
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_backfill_warns_the_same(store, client):
+    await _store_placed(store, "mongo", strategy_id="rsi_reversal")
+    replies = [_post(client).json() for _ in range(2)]
+    assert [r["verdict"] for r in replies] == ["applied", "noop"]
+    assert [r["warnings"] for r in replies] == [["strategy_mismatch"]] * 2
+
+
+@pytest.mark.asyncio
+async def test_warnings_are_not_stored_on_the_event(store, client):
+    response = _post(client)
+    assert "warnings" not in response.json()["event"]
+    (row,) = await _rows(store)
+    assert "warnings" not in row
+    assert "warnings" not in row["payload"]
+
+
+def test_mysql_failure_in_the_warning_lookup_does_not_refuse_a_noop(store, client):
+    """The first fill check stops at Mongo on a repeat, so MySQL is asked for the warning only."""
+    assert _post(client).json()["verdict"] == "applied"
+    store.mysql_adapter.error = RuntimeError("mysql down")
+    response = _post(client)
+    assert response.status_code == 200
+    assert response.json()["verdict"] == "noop"
+    assert response.json()["warnings"] == ["placed_event_not_checked"]
+
+
+@pytest.mark.asyncio
+async def test_a_stored_fill_is_still_refused_before_any_warning(store, client):
+    await _store_placed(store, "mongo", strategy_id="rsi_reversal")
+    assert _post(client).status_code == 200
+    assert _post(client, price=101.0).status_code == 409

@@ -6,6 +6,9 @@ already stored, so an order is never booked twice. The row keeps the ``_id`` the
 fill; the unique ``_id`` settles concurrent calls, and ``ExecutionEventsRecopy`` copies the row to MySQL with
 that ``_id`` as ``event_key``.
 
+The reply lists ``warnings`` about the order's ``placed`` event (#1126). They never refuse a call: that event may
+have expired.
+
 The live P&L book of a running pod does not see the row; it is read when the pod seeds itself at the next start.
 """
 
@@ -193,6 +196,48 @@ async def _stored_fills(
     return [row for row in found if row.get("symbol") in (body.symbol, None, "")]
 
 
+async def _placed_event_warnings(
+    mongodb: Any, mysql: Any, body: FillBackfill
+) -> list[str]:
+    """What the order's ``placed`` event says against the body. Warnings only, so a MySQL error is one too."""
+    symbols = [body.symbol, None, ""]
+    rows: list[dict[str, Any]] = (
+        await mongodb.db[COLLECTION]
+        .find(
+            {
+                "order_id": body.order_id,
+                "event_type": "placed",
+                "symbol": {"$in": symbols},
+            }
+        )
+        .limit(10)
+        .to_list(length=10)
+    )
+    if not rows and mysql is not None:
+        try:
+            # By primary key: only fills have the symbol or a trade id in their id (see fill_dedupe).
+            found, _ = await asyncio.to_thread(
+                mysql.find_paginated,
+                COLLECTION,
+                filter_dict={"event_key": [f"{body.order_id}:placed"]},
+                limit=1,
+                include_total=False,
+            )
+        except Exception:
+            logger.warning(
+                "placed event of order %s not checked in MySQL",
+                body.order_id,
+                exc_info=True,
+            )
+            return ["placed_event_not_checked"]
+        rows = [row for row in found if row.get("symbol") in symbols]
+    if not rows:
+        return ["no_placed_event"]
+    if all(row.get("strategy_id") != body.strategy_id for row in rows):
+        return ["strategy_mismatch"]
+    return []
+
+
 def _is_same_backfill(rows: list[dict[str, Any]], body: FillBackfill) -> bool:
     """True when the only stored fill is this very backfill; 409 when any other fill is stored."""
     if not rows:
@@ -231,10 +276,14 @@ async def backfill_fill(
             "idempotency_key": event.payload["idempotency_key"],
             "verdict": verdict,
             "dry_run": dry_run,
+            "warnings": warnings,
             "event": event.model_dump(mode="json", exclude_none=True),
         }
 
-    if _is_same_backfill(await _stored_fills(mongodb, mysql, body), body):
+    same = _is_same_backfill(await _stored_fills(mongodb, mysql, body), body)
+    # Read before the write: nothing may fail between a stored fill and its reply.
+    warnings = await _placed_event_warnings(mongodb, mysql, body)
+    if same:
         return result("noop")
     if dry_run:
         return result("would_apply")
@@ -249,10 +298,11 @@ async def backfill_fill(
             return result("noop")
         raise HTTPException(status_code=409, detail="concurrent write; retry") from exc
     logger.info(
-        "execution_event_backfilled event_id=%s decision_id=%s strategy_id=%s caller=%s",
+        "execution_event_backfilled event_id=%s decision_id=%s strategy_id=%s caller=%s warnings=%s",
         event_id,
         body.decision_id,
         body.strategy_id,
         caller,
+        ",".join(warnings) or "none",
     )
     return result("applied")
