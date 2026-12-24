@@ -154,7 +154,9 @@ async def test_slow_mysql_read_times_out_on_request_but_succeeds_in_refresh(
         return rows, "fill-1"
 
     monkeypatch.setattr(historic_analytics, "get_mysql_adapter", lambda _db: object())
-    monkeypatch.setattr(historic_analytics, "read_execution_events", slow_read)
+    monkeypatch.setattr(
+        historic_analytics, "read_execution_events_incremental", slow_read
+    )
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
 
     with pytest.raises(analysis._AnalyticsDependencyTimeout):
@@ -184,7 +186,9 @@ async def test_refresh_mysql_read_slower_than_one_dependency_timeout_succeeds(
         return rows, "fill-1"
 
     monkeypatch.setattr(historic_analytics, "get_mysql_adapter", lambda _db: object())
-    monkeypatch.setattr(historic_analytics, "read_execution_events", slow_read)
+    monkeypatch.setattr(
+        historic_analytics, "read_execution_events_incremental", slow_read
+    )
     monkeypatch.setattr(analysis, "_EXECUTION_EVENTS_CACHE", None)
     token = ps.snapshot_refresh_active.set(True)
     try:
