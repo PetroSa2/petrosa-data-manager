@@ -31,6 +31,7 @@ _EXEMPT_PREFIXES = ("/health/",)
 _EXEMPT_PATHS = frozenset({"/metrics", "/docs", "/openapi.json"})
 _AUDIT_LOGGED: OrderedDict[tuple[str, str], float] = OrderedDict()
 _AUDIT_LOGGED_MAX = 1024
+_USER_AGENT_LOG_MAX = 120
 
 
 @lru_cache(maxsize=1)
@@ -63,11 +64,21 @@ def _metric_service(service: str, tokens: dict[str, str]) -> str:
     return "unknown"
 
 
-def _audit_unverified(service: str, path: str) -> None:
+def _audit_unverified(service: str, path: str, request: Request) -> None:
+    """Log an unverified caller at most once per service and route in 300 s.
+
+    The User-Agent is caller-controlled: it is cut and logged with %r so it cannot forge a line.
+    """
     now = time.monotonic()
     key = (service, path)
     if now - _AUDIT_LOGGED.get(key, 0) >= 300:
-        logger.info("gateway_auth_unverified service=%s path=%s", service, path)
+        logger.info(
+            "gateway_auth_unverified service=%s path=%s client_ip=%s user_agent=%r",
+            service,
+            path,
+            request.client.host if request.client else None,
+            request.headers.get("User-Agent", "")[:_USER_AGENT_LOG_MAX],
+        )
         _AUDIT_LOGGED.pop(key, None)
         _AUDIT_LOGGED[key] = now
         while len(_AUDIT_LOGGED) > _AUDIT_LOGGED_MAX:
@@ -107,7 +118,7 @@ async def require_service(request: Request) -> str:
             status_code=401, detail="valid service authentication required"
         )
 
-    _audit_unverified(service, _audit_route(request))
+    _audit_unverified(service, _audit_route(request), request)
     request.state.gateway_service = service
     request.state.gateway_auth_verified = False
     return service
