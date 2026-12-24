@@ -1030,9 +1030,7 @@ async def _load_execution_events_once(
                 if strategy_id is None or not source_wide
                 else _filter_strategy_rows(rows, strategy_id)
             ), cached[1]
-        from data_manager.services.historic_analytics import (
-            read_execution_events_incremental,
-        )
+        from data_manager.services.historic_analytics import read_execution_events
 
         read_started = monotonic()
         read_budget = _execution_events_mysql_timeout()
@@ -1042,7 +1040,7 @@ async def _load_execution_events_once(
                     _mysql_read_once(
                         (id(mysql), cache_strategy_id),
                         lambda: asyncio.to_thread(
-                            read_execution_events_incremental,
+                            read_execution_events,
                             mysql,
                             strategy_id=cache_strategy_id,
                             limit=_ROUND_MAX_FILLS,
