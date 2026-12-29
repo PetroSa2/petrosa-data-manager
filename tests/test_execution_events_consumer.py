@@ -588,6 +588,7 @@ def _patch_business_metrics(monkeypatch):
     names = (
         "execution_fills_total",
         "execution_fill_pnl_total",
+        "execution_fill_pnl_loss_total",
         "execution_fill_fee_total",
         "execution_fill_wins_total",
         "execution_fill_losses_total",
@@ -616,6 +617,7 @@ async def test_fill_emits_business_metrics_on_insert(
     assert attrs["side"] == "buy"
 
     mocks["execution_fill_pnl_total"].add.assert_called_once_with(12.5, attrs)
+    mocks["execution_fill_pnl_loss_total"].add.assert_not_called()
     mocks["execution_fill_fee_total"].add.assert_called_once_with(0.0065, attrs)
     mocks["execution_fill_wins_total"].add.assert_called_once_with(1, attrs)
     mocks["execution_fill_losses_total"].add.assert_not_called()
@@ -631,6 +633,10 @@ async def test_loss_fill_increments_losses_counter(
 
     mocks["execution_fill_losses_total"].add.assert_called_once()
     mocks["execution_fill_wins_total"].add.assert_not_called()
+    # #1134: the loss amount is recorded as a positive number.
+    mocks["execution_fill_pnl_loss_total"].add.assert_called_once()
+    assert mocks["execution_fill_pnl_loss_total"].add.call_args.args[0] == 4.0
+    mocks["execution_fill_pnl_total"].add.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1195,3 +1201,55 @@ async def test_pre_rollout_order_level_fill_redelivered_is_a_duplicate(
         ("BTCUSDT", pytest.approx(1.0)),
         ("ETHUSDT", pytest.approx(1.0)),
     ]
+
+
+@pytest.mark.asyncio
+async def test_gain_and_loss_fills_both_recorded_non_negative(
+    execution_events_consumer, monkeypatch
+):
+    """#1134: one gain and one loss; every value added is >= 0 and net is right."""
+    mocks = _patch_business_metrics(monkeypatch)
+    for pnl in (12.5, -4.25):
+        msg = _build_msg(_exec_payload(event_type="filled", pnl=pnl))
+        await execution_events_consumer._process_message(msg)
+
+    gains = [c.args[0] for c in mocks["execution_fill_pnl_total"].add.call_args_list]
+    losses = [
+        c.args[0] for c in mocks["execution_fill_pnl_loss_total"].add.call_args_list
+    ]
+    assert gains == [12.5]
+    assert losses == [4.25]
+    assert sum(gains) - sum(losses) == 8.25
+
+
+def test_real_otel_counters_keep_loss_that_a_signed_add_would_drop(monkeypatch):
+    """#1134: a real OTel Counter drops negative adds; the loss counter keeps them."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    import data_manager.consumer.execution_events_consumer as mod
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])  # keep a reference
+    meter = provider.get_meter("t")
+    counters = dict(
+        zip(
+            [n for n, _ in mod._FILL_COUNTER_SPECS],
+            mod._create_fill_counters(meter),
+            strict=True,
+        )
+    )
+    counters["data_manager_execution_fill_pnl_total"].add(-4.0)  # dropped by OTel
+    counters["data_manager_execution_fill_pnl_loss_total"].add(4.0)
+    data = reader.get_metrics_data()
+    values = {
+        m.name: m.data.data_points[0].value
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for m in sm.metrics
+    }
+    assert "data_manager_execution_fill_pnl_total" not in values or (
+        values["data_manager_execution_fill_pnl_total"] == 0
+    )
+    assert values["data_manager_execution_fill_pnl_loss_total"] == 4.0

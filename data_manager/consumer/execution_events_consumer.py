@@ -99,7 +99,11 @@ _FILL_COUNTER_SPECS = (
     ),
     (
         "data_manager_execution_fill_pnl_total",
-        "Cumulative realized PnL across persisted fills (quote currency)",
+        "Cumulative realized gains (positive PnL only) across persisted fills (quote currency)",
+    ),
+    (
+        "data_manager_execution_fill_pnl_loss_total",
+        "Cumulative realized losses (absolute value of negative PnL) across persisted fills (quote currency)",
     ),
     (
         "data_manager_execution_fill_fee_total",
@@ -126,6 +130,7 @@ def _create_fill_counters(meter: Any) -> tuple[Any, ...]:
 (
     execution_fills_total,
     execution_fill_pnl_total,
+    execution_fill_pnl_loss_total,
     execution_fill_fee_total,
     execution_fill_wins_total,
     execution_fill_losses_total,
@@ -146,7 +151,7 @@ def _create_fill_counters(meter: Any) -> tuple[Any, ...]:
 # labels. One unlabelled series is pre-created too, so
 # `data_manager_execution_fills_total` itself exists however the labelled
 # series are queried. Series per counter: `1 + 3 * (len(SUPPORTED_PAIRS) + 1)`
-# (28 with the default 8 pairs), i.e. 140 for the five counters. A
+# (28 with the default 8 pairs), i.e. 168 for the six counters. A
 # PetroSa2/petrosa_k8s series-allowlist entry should use these counts; keep
 # this in sync with README.md.
 _FILL_SIDES = ("buy", "sell")
@@ -154,6 +159,7 @@ _OTHER_LABEL = "other"
 _FILL_COUNTERS = (
     execution_fills_total,
     execution_fill_pnl_total,
+    execution_fill_pnl_loss_total,
     execution_fill_fee_total,
     execution_fill_wins_total,
     execution_fill_losses_total,
@@ -232,10 +238,13 @@ def _emit_fill_business_metrics(event: "ExecutionEvent") -> None:
     pnl = event.pnl
     if pnl is not None:
         pnl_value = float(pnl)
-        execution_fill_pnl_total.add(pnl_value, attrs)
+        # An OTel Counter drops negative adds (#1134), so gains and losses go
+        # to two counters. Net PnL = pnl_total - pnl_loss_total.
         if pnl_value > 0:
+            execution_fill_pnl_total.add(pnl_value, attrs)
             execution_fill_wins_total.add(1, attrs)
         elif pnl_value < 0:
+            execution_fill_pnl_loss_total.add(-pnl_value, attrs)
             execution_fill_losses_total.add(1, attrs)
 
 
