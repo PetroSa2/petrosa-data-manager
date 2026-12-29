@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import datetime, timezone
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -723,8 +724,8 @@ def _assert_preinitialized(provider, reader, mod):
     )
     assert applied == 1 + 3 * (len(symbols) + 1)
 
-    data = reader.get_metrics_data()
-    points_by_name = {}
+    data: Any = reader.get_metrics_data()
+    points_by_name: dict[str, Any] = {}
     for resource_metrics in data.resource_metrics:
         for scope_metrics in resource_metrics.scope_metrics:
             for metric in scope_metrics.metrics:
@@ -1242,9 +1243,9 @@ def test_real_otel_counters_keep_loss_that_a_signed_add_would_drop(monkeypatch):
     )
     counters["data_manager_execution_fill_pnl_total"].add(-4.0)  # dropped by OTel
     counters["data_manager_execution_fill_pnl_loss_total"].add(4.0)
-    data = reader.get_metrics_data()
+    data: Any = reader.get_metrics_data()
     values = {
-        m.name: m.data.data_points[0].value
+        m.name: cast(Any, m.data).data_points[0].value
         for rm in data.resource_metrics
         for sm in rm.scope_metrics
         for m in sm.metrics
