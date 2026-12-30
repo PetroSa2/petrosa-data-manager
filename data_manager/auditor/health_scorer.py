@@ -130,7 +130,7 @@ class HealthScorer:
                 # `end` to avoid "can't subtract offset-naive and
                 # offset-aware datetimes".
                 latest_timestamp = as_aware_utc(latest_timestamp)
-                freshness_seconds = int((end - latest_timestamp).total_seconds())
+                freshness_seconds = int((now - latest_timestamp).total_seconds())
             else:
                 freshness_seconds = int(timedelta(hours=lookback_hours).total_seconds())
 

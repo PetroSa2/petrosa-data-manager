@@ -137,3 +137,52 @@ async def test_jobs_over_the_cap_are_queued_not_started():
         await detector._trigger_backfill("BTCUSDT", "5m", _gap(), "medium")
     detector.backfill_orchestrator.create_backfill_job.assert_not_awaited()
     detector.backfill_queue.add.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fetched_but_not_inserted_counts_toward_cooldown():
+    from data_manager.backfiller.orchestrator import BackfillOrchestrator
+
+    gap = _gap()
+    request = BackfillRequest(
+        symbol="BTCUSDT",
+        data_type="candles",
+        timeframe="5m",
+        start_time=gap.start_time,
+        end_time=gap.end_time,
+        source="gap_detector",
+    )
+    orch = BackfillOrchestrator.__new__(BackfillOrchestrator)
+    orch.backfill_repo = AsyncMock()
+    orch.backfill_repo.get_job.return_value = {
+        "symbol": "BTCUSDT",
+        "data_type": "candles",
+        "timeframe": "5m",
+        "start_time": gap.start_time,
+        "end_time": gap.end_time,
+    }
+    # Inclusive endTime returns the neighbour candle: fetched 1, inserted 0.
+    orch._backfill_candles = AsyncMock(return_value=(1, 0, False))
+    backfill_queue._empty_ranges.clear()
+    backfill_queue.register_auto_backfill("job-x", request)
+    try:
+        await orch.execute_backfill("job-x")
+        count, _ = backfill_queue._empty_ranges[
+            backfill_queue.backfill_range_key(request)
+        ]
+    finally:
+        backfill_queue._empty_ranges.clear()
+    assert count == 1
+
+
+@pytest.mark.asyncio
+async def test_freshness_is_measured_from_now_not_forming_candle():
+    scorer = HealthScorer(MagicMock())
+    scorer.candle_repo.count = AsyncMock(return_value=24)
+    scorer.candle_repo.get_latest = AsyncMock(
+        return_value=[{"timestamp": NOW - timedelta(seconds=90)}]
+    )
+    with patch("data_manager.auditor.health_scorer.datetime") as dt:
+        dt.now.return_value = NOW
+        metrics = await scorer.calculate_health("BTCUSDT", "1h", lookback_hours=24)
+    assert metrics.freshness_seconds == 90

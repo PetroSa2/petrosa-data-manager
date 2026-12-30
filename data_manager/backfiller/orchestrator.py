@@ -139,10 +139,14 @@ class BackfillOrchestrator:
                         gaps_filled_auto_total.labels(
                             symbol=symbol, timeframe=timeframe
                         ).inc()
-                    elif fetched == 0 and not had_error:
-                        backfill_jobs_empty_total.labels(
-                            symbol=symbol, timeframe=timeframe
-                        ).inc()
+                    elif not had_error:
+                        # Fetched rows that all already exist (the inclusive
+                        # endTime returns the neighbour candle) fill nothing
+                        # either, so they count toward the cooldown (#1143).
+                        if fetched == 0:
+                            backfill_jobs_empty_total.labels(
+                                symbol=symbol, timeframe=timeframe
+                            ).inc()
                         record_empty_backfill(request)
             elif data_type == "funding":
                 await self._backfill_funding(job_id, symbol, start_time, end_time)
