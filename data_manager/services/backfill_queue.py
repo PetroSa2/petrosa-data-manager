@@ -89,6 +89,17 @@ def pop_auto_backfill(job_id: str) -> BackfillRequest | None:
     return _auto_backfill_jobs.pop(job_id, None)
 
 
+def auto_backfill_in_flight_count() -> int:
+    """Return how many auto-backfill jobs have not finished."""
+    return len(_auto_backfill_jobs)
+
+
+def auto_backfill_range_in_flight(request: BackfillRequest) -> bool:
+    """Return whether an unfinished auto-backfill job covers this exact range."""
+    key = backfill_range_key(request)
+    return any(backfill_range_key(r) == key for r in _auto_backfill_jobs.values())
+
+
 def backfill_range_key(request: BackfillRequest) -> tuple[str, str, str, str]:
     """Return the stable identity used for empty-range cooldowns."""
     return (
@@ -161,6 +172,9 @@ class BackfillRequestQueue:
         If the queue is full, the oldest request is dropped (with a warning).
         """
         async with self._lock:
+            key = backfill_range_key(request)
+            if any(backfill_range_key(i["request"]) == key for i in self._queue):
+                return  # already waiting (#1143)
             if len(self._queue) >= self._max_size:
                 dropped = self._queue.popleft()
                 logger.warning(
@@ -210,8 +224,15 @@ class BackfillRequestQueue:
             self._queue.clear()
             backfill_queue_size.set(0)
 
+        import constants
+
         for item in snapshot:
             request = item["request"]
+            if auto_backfill_in_flight_count() >= constants.MAX_AUTO_BACKFILL_JOBS:
+                # At the job cap (#1143): keep the rest for the next flush.
+                async with self._lock:
+                    self._queue.append(item)
+                continue
             try:
                 job = await backfill_orchestrator.create_backfill_job(request)
                 flushed += 1

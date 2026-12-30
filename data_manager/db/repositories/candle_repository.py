@@ -559,12 +559,16 @@ class CandleRepository(BaseRepository):
             )
             return False
 
-    async def insert_batch(self, candles: list[Candle]) -> int:
+    async def insert_batch(
+        self, candles: list[Candle], raise_on_error: bool = False
+    ) -> int:
         """
         Insert multiple candles.
 
         Args:
             candles: List of Candle model instances
+            raise_on_error: re-raise a write failure instead of returning 0, so a
+                caller can tell a failed write from rows that already exist
 
         Returns:
             Number of candles successfully inserted
@@ -604,6 +608,8 @@ class CandleRepository(BaseRepository):
 
         except Exception as e:
             logger.error(f"Failed to insert candle batch: {e}")
+            if raise_on_error:
+                raise
             return 0
 
     async def get_range(
