@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from bson.decimal128 import Decimal128
 
 from data_manager.portfolio.drawdown_service import DrawdownService
 from tests.pnl_events_store import PnlEventsStore
@@ -16,13 +20,18 @@ from tests.pnl_events_store import PnlEventsStore
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 
 
+def as_float(value: Any) -> float:
+    """``float(value or 0)``, as the old replay read an amount, plus Decimal128."""
+    return float(str(value) if isinstance(value, Decimal128) else value or 0.0)
+
+
 def replay_in_python(events: list[dict[str, Any]]) -> dict[str, float]:
     """The event-by-event replay that DrawdownService.compute ran before."""
     realized_sum = unrealized_last = peak = current = 0.0
     for ev in sorted(events, key=lambda event: event["timestamp"]):
         kind = (ev.get("pnl_kind") or "").lower()
-        realized = float(ev.get("realized_pnl_usd") or 0.0)
-        unrealized = float(ev.get("unrealized_pnl_usd") or 0.0)
+        realized = as_float(ev.get("realized_pnl_usd"))
+        unrealized = as_float(ev.get("unrealized_pnl_usd"))
         if kind == "closed":
             realized_sum += realized
         elif kind == "mark_to_market":
@@ -88,26 +97,123 @@ async def test_same_peak_and_drawdown_as_the_replay_in_python(seed, count):
     await assert_same_result(PnlEventsStore(events), events)
 
 
-@pytest.mark.asyncio
-@pytest.mark.skipif(
+needs_server = pytest.mark.skipif(
     not os.getenv("DRAWDOWN_TEST_MONGO_URL"),
     reason="set DRAWDOWN_TEST_MONGO_URL to a scratch MongoDB server",
 )
-@pytest.mark.parametrize("seed,count", CASES)
-async def test_same_peak_and_drawdown_on_a_real_server(seed, count):
+# The stand-in, and a real server where there is one.
+STORES = ["stand-in", pytest.param("server", marks=needs_server)]
+
+
+@asynccontextmanager
+async def stored(store: str, events: list[dict[str, Any]]) -> AsyncIterator[Any]:
+    if store == "stand-in":
+        yield PnlEventsStore(events)
+        return
     from motor.motor_asyncio import AsyncIOMotorClient
 
     client: Any = AsyncIOMotorClient(os.environ["DRAWDOWN_TEST_MONGO_URL"])
     collection = client.drawdown_bounded_read_test.pnl_events
-    events = random_events(seed, count)
     try:
         await collection.drop()
         await collection.insert_many([dict(event) for event in events])
         await collection.create_index([("strategy_id", 1), ("timestamp", 1)])
-        await assert_same_result(collection, events)
+        yield collection
     finally:
         await client.drop_database("drawdown_bounded_read_test")
         client.close()
+
+
+@pytest.mark.asyncio
+@needs_server
+@pytest.mark.parametrize("seed,count", CASES)
+async def test_same_peak_and_drawdown_on_a_real_server(seed, count):
+    events = random_events(seed, count)
+    async with stored("server", events) as collection:
+        await assert_same_result(collection, events)
+
+
+STORED_AS: dict[str, Any] = {
+    "double": float,
+    "int": round,
+    "text": str,
+    "text-with-spaces": lambda amount: f" {amount} ",
+    "text-with-exponent": lambda amount: f"{amount:e}",
+    "decimal128": lambda amount: Decimal128(str(amount)),
+}
+
+
+def event(second: int, kind: str, realized: Any, unrealized: Any) -> dict[str, Any]:
+    return {
+        "strategy_id": "s1",
+        "timestamp": T0 + timedelta(seconds=second),
+        "pnl_kind": kind,
+        "realized_pnl_usd": realized,
+        "unrealized_pnl_usd": unrealized,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("stored_as", STORED_AS)
+async def test_the_stored_type_does_not_change_the_drawdown(
+    stored_as: str, store: str
+) -> None:
+    to = STORED_AS[stored_as]
+    events = [
+        event(0, "closed", to(100.0), None),
+        event(1, "mark_to_market", None, to(20.0)),
+        event(2, "closed", to(-30.0), None),
+        event(3, "aggregate", to(0.0), to(0.0)),  # a zero mark does not replace 20
+        event(4, "mark_to_market", None, to(-10.0)),
+    ]
+    async with stored(store, events) as collection:
+        result = await service_for(collection).compute("s1")
+    assert result.events_evaluated == 5
+    assert result.peak_equity_usd == pytest.approx(120.0)
+    assert result.current_equity_usd == pytest.approx(60.0)
+    assert result.current_drawdown_pct == pytest.approx(50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("seed,count", CASES)
+async def test_mixed_types_give_the_result_of_the_replay_in_python(
+    seed: int, count: int, store: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    rng = random.Random(seed)
+    events = random_events(seed, count)
+    for row in events:
+        for field in ("realized_pnl_usd", "unrealized_pnl_usd"):
+            if row.get(field) is not None:
+                row[field] = STORED_AS[rng.choice(list(STORED_AS))](row[field])
+            elif field in row:
+                row[field] = rng.choice([None, ""])
+    async with stored(store, events) as collection:
+        await assert_same_result(collection, events)
+    assert "drawdown_pnl_unreadable" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("bad", ["n/a", "1,5", True, {"usd": 5}, [5]])
+async def test_an_unreadable_amount_is_left_out_and_logged(
+    bad: Any, store: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    events = [
+        event(0, "closed", 100.0, None),
+        event(1, "mark_to_market", None, 20.0),
+        event(2, "closed", bad, None),
+        event(3, "mark_to_market", None, bad),  # the last mark, 20, stays
+        event(4, "closed", -60.0, None),
+    ]
+    async with stored(store, events) as collection:
+        with caplog.at_level(logging.WARNING):
+            result = await service_for(collection).compute("s1")
+    assert result.events_evaluated == 5
+    assert result.peak_equity_usd == pytest.approx(120.0)
+    assert result.current_equity_usd == pytest.approx(60.0)
+    assert "drawdown_pnl_unreadable strategy_id=s1 amounts=2" in caplog.text
 
 
 @pytest.mark.asyncio

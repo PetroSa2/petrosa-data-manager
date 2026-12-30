@@ -47,6 +47,45 @@ logger = logging.getLogger(__name__)
 PNL_EVENTS_COLLECTION = "pnl_events"
 
 
+def _amount(field: str) -> dict[str, Any]:
+    """Return a P&L amount as a double, whatever type it is stored in.
+
+    A missing, null or empty amount is 0, and text may have spaces around it, as
+    with ``float(value or 0)`` in Python. Anything unreadable becomes null.
+    """
+    text = {
+        "$trim": {
+            "input": {
+                "$convert": {
+                    "input": field,
+                    "to": "string",
+                    "onError": "unreadable",
+                    "onNull": "",
+                }
+            }
+        }
+    }
+    return {
+        "$let": {
+            "vars": {"value": {"$cond": [{"$isNumber": field}, field, text]}},
+            "in": {
+                "$cond": [
+                    {"$eq": ["$$value", ""]},
+                    0.0,
+                    {
+                        "$convert": {
+                            "input": "$$value",
+                            "to": "double",
+                            "onError": None,
+                            "onNull": 0.0,
+                        }
+                    },
+                ]
+            },
+        }
+    }
+
+
 def equity_pipeline(query: dict[str, Any]) -> list[dict[str, Any]]:
     """Replay the equity series in MongoDB and return only its end result.
 
@@ -58,13 +97,23 @@ def equity_pipeline(query: dict[str, Any]) -> list[dict[str, Any]]:
       replace the unrealized P&L.
     * ``aggregate`` and unknown kinds do both, but replace the unrealized P&L
       only when it is not zero.
+    * Amounts may be stored as double, int, Decimal128 or text. An unreadable
+      amount adds nothing, leaves the last mark in place, and is counted in
+      ``unreadable``.
     """
     kind = {"$toLower": {"$ifNull": ["$pnl_kind", ""]}}
     is_mark = {"$eq": [kind, "mark_to_market"]}
-    realized = {"$cond": [is_mark, 0, {"$ifNull": ["$realized_pnl_usd", 0]}]}
-    unrealized = {"$ifNull": ["$unrealized_pnl_usd", 0]}
+    realized_amount = _amount("$realized_pnl_usd")
+    realized = {"$cond": [is_mark, 0.0, {"$ifNull": [realized_amount, 0.0]}]}
+    unrealized = _amount("$unrealized_pnl_usd")
+    unreadable = {
+        "$add": [
+            {"$cond": [{"$eq": [amount, None]}, 1, 0]}
+            for amount in (realized_amount, unrealized)
+        ]
+    }
     no_new_mark = {"$or": [{"$eq": [kind, "closed"]}, {"$eq": [unrealized, 0]}]}
-    # null means that the event leaves the last mark in place.
+    # null means that the event leaves the last mark in place, as an unreadable mark does.
     new_mark = {
         "$cond": [is_mark, unrealized, {"$cond": [no_new_mark, None, unrealized]}]
     }
@@ -82,6 +131,10 @@ def equity_pipeline(query: dict[str, Any]) -> list[dict[str, Any]]:
                         "window": {"documents": ["unbounded", "current"]},
                     },
                     "last_mark": {"$locf": new_mark},
+                    "unreadable": {
+                        "$sum": unreadable,
+                        "window": {"documents": ["unbounded", "current"]},
+                    },
                 },
             }
         },
@@ -91,6 +144,7 @@ def equity_pipeline(query: dict[str, Any]) -> list[dict[str, Any]]:
                 "events": {"$sum": 1},
                 "peak_equity": {"$max": equity},
                 "current_equity": {"$last": equity},
+                "unreadable": {"$last": "$unreadable"},
             }
         },
     ]
@@ -279,7 +333,17 @@ class DrawdownService:
                 query["timestamp"] = window
             coll = self._mongo.db[PNL_EVENTS_COLLECTION]
             rows = await coll.aggregate(equity_pipeline(query)).to_list(length=1)
-            return rows[0] if rows else None
+            if not rows:
+                return None
+            replay: dict[str, Any] = rows[0]
+            if replay["unreadable"]:
+                logger.warning(
+                    "drawdown_pnl_unreadable strategy_id=%s amounts=%s",
+                    strategy_id,
+                    replay["unreadable"],
+                    extra={"strategy_id": strategy_id},
+                )
+            return replay
         except Exception as e:  # noqa: BLE001 — surface failures as empty + log
             logger.error(
                 "drawdown_pnl_fetch_failed strategy_id=%s error_type=%s error=%s",
