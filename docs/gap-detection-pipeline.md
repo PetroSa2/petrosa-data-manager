@@ -151,7 +151,7 @@ All configuration is via environment variables:
 |---|---|---|---|
 | `data_manager_gaps_detected_total` | counter | `symbol`, `timeframe`, `source` | Gaps detected by streaming detector |
 | `data_manager_gap_detection_latency_seconds` | histogram | `symbol`, `timeframe` | Time from gap start to detection |
-| `data_manager_audit_gaps_detected_total` | counter | `symbol`, `timeframe` | Gaps detected in batch cycle |
+| `data_manager_audit_gaps_detected_total` | counter | `symbol`, `timeframe` | New gaps found by the batch audit; a gap that lasts is counted once |
 | `data_manager_audit_health_score` | gauge | `symbol`, `timeframe` | Dataset health score (0-100) |
 
 ### Backfill
