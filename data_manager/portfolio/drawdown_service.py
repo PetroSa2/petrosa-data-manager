@@ -46,6 +46,17 @@ logger = logging.getLogger(__name__)
 
 PNL_EVENTS_COLLECTION = "pnl_events"
 
+# Only these fields feed the equity replay. Reading whole documents moved ~4x
+# more bytes and took 9-12 s for ~2,000 rows against the 5 s socket timeout
+# (dm#1142); with this projection the same read takes about 2.4 s.
+PNL_EVENT_PROJECTION = {
+    "_id": 0,
+    "pnl_kind": 1,
+    "realized_pnl_usd": 1,
+    "unrealized_pnl_usd": 1,
+    "timestamp": 1,
+}
+
 # Default percentile to use as the breach threshold. The characterization
 # envelope is stored as ``[p50, p90, p99, p100]`` per the P3.2 schema —
 # index 2 = p99 (single-worst-case threshold). Operators can override
@@ -255,11 +266,8 @@ class DrawdownService:
                     window["$lt"] = end
                 query["timestamp"] = window
             coll = self._mongo.db[PNL_EVENTS_COLLECTION]
-            cursor = coll.find(query).sort("timestamp", 1)
-            docs = await cursor.to_list(length=None)
-            for d in docs:
-                d.pop("_id", None)
-            return docs
+            cursor = coll.find(query, PNL_EVENT_PROJECTION).sort("timestamp", 1)
+            return await cursor.to_list(length=None)
         except Exception as e:  # noqa: BLE001 — surface failures as empty + log
             logger.error(
                 "drawdown_pnl_fetch_failed strategy_id=%s error_type=%s error=%s",
