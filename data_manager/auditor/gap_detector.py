@@ -14,6 +14,8 @@ from data_manager.models.events import BackfillRequest
 from data_manager.models.health import GapInfo
 from data_manager.services.backfill_queue import (
     BackfillRequestQueue,
+    auto_backfill_in_flight_count,
+    auto_backfill_range_in_flight,
     empty_backfill_suppressed,
     gaps_queued_total,
 )
@@ -234,7 +236,12 @@ class GapDetector:
             severity: Gap severity level
         """
         try:
-            if gap.duration_seconds < constants.MIN_AUTO_BACKFILL_GAP:
+            # A single missing candle is a gap (#1143): never require more than
+            # one candle interval, or 5m/15m/30m holes are never filled.
+            min_gap = min(
+                constants.MIN_AUTO_BACKFILL_GAP, parse_timeframe_to_seconds(timeframe)
+            )
+            if gap.duration_seconds < min_gap:
                 logger.debug(
                     "Skipping undersized backfill for %s %s: %ss",
                     symbol,
@@ -272,8 +279,21 @@ class GapDetector:
                 f"(duration: {gap.duration_seconds}s, severity: {severity})"
             )
 
+            if auto_backfill_range_in_flight(request):
+                logger.debug(
+                    "Skipping backfill already in flight for %s %s: %s to %s",
+                    symbol,
+                    timeframe,
+                    gap.start_time,
+                    gap.end_time,
+                )
+                return
+
+            # Cap concurrent jobs (#1143); over the cap the request is queued.
+            at_cap = auto_backfill_in_flight_count() >= constants.MAX_AUTO_BACKFILL_JOBS
+
             # Try orchestrator first
-            if self.backfill_orchestrator:
+            if self.backfill_orchestrator and not at_cap:
                 try:
                     job = await self.backfill_orchestrator.create_backfill_job(request)
                     logger.info(

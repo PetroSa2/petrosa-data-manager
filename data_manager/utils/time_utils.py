@@ -96,6 +96,14 @@ def last_closed_candle_open(now: datetime, timeframe: str) -> datetime:
     return datetime.fromtimestamp(closed_epoch - interval_seconds, tz=UTC)
 
 
+def closed_window_end(now: datetime, timeframe: str) -> datetime:
+    """Return the exclusive end of the closed-candle window: the open time of the
+    candle that is still forming. Counting up to it never includes an open candle."""
+    return last_closed_candle_open(now, timeframe) + timedelta(
+        seconds=parse_timeframe_to_seconds(timeframe)
+    )
+
+
 def calculate_expected_records(start: datetime, end: datetime, timeframe: str) -> int:
     """
     Calculate expected number of records in a time range.

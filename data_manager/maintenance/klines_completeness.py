@@ -12,7 +12,10 @@ from prometheus_client import Counter, Gauge
 
 import constants
 from data_manager.db.repositories.candle_repository import mysql_table_name
-from data_manager.utils.time_utils import parse_timeframe_to_minutes
+from data_manager.utils.time_utils import (
+    closed_window_end,
+    parse_timeframe_to_minutes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,10 @@ def update_completeness(
     mysql: Any, symbol: str, timeframe: str, start: datetime, end: datetime
 ) -> float:
     """Calculate and publish one symbol/timeframe archive ratio."""
+    # Closed candles only (#1143): end at the forming candle's open time.
+    span = end - start
+    end = closed_window_end(end, timeframe)
+    start = end - span
     present = int(
         mysql.get_record_count(mysql_table_name(timeframe), start, end, symbol)
     )
