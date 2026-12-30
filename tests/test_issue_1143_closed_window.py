@@ -186,3 +186,84 @@ async def test_freshness_is_measured_from_now_not_forming_candle():
         dt.now.return_value = NOW
         metrics = await scorer.calculate_health("BTCUSDT", "1h", lookback_hours=24)
     assert metrics.freshness_seconds == 90
+
+
+def _orch(job, candles_result=None, candles_exc=None):
+    from data_manager.backfiller.orchestrator import BackfillOrchestrator
+
+    orch = BackfillOrchestrator.__new__(BackfillOrchestrator)
+    orch.backfill_repo = AsyncMock()
+    orch.backfill_repo.get_job.return_value = job
+    if candles_exc:
+        orch._backfill_candles = AsyncMock(side_effect=candles_exc)
+    else:
+        orch._backfill_candles = AsyncMock(return_value=candles_result)
+    return orch
+
+
+def _req():
+    gap = _gap()
+    return BackfillRequest(
+        symbol="BTCUSDT",
+        data_type="candles",
+        timeframe="5m",
+        start_time=gap.start_time,
+        end_time=gap.end_time,
+        source="gap_detector",
+    )
+
+
+@pytest.mark.asyncio
+async def test_in_flight_slot_freed_when_job_not_found():
+    backfill_queue._auto_backfill_jobs.clear()
+    backfill_queue.register_auto_backfill("j", _req())
+    await _orch(None).execute_backfill("j")
+    assert backfill_queue.auto_backfill_in_flight_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_in_flight_slot_freed_when_job_raises():
+    backfill_queue._auto_backfill_jobs.clear()
+    backfill_queue.register_auto_backfill("j", _req())
+    job = {
+        "symbol": "BTCUSDT",
+        "data_type": "candles",
+        "timeframe": "5m",
+        "start_time": NOW,
+        "end_time": NOW,
+    }
+    await _orch(job, candles_exc=RuntimeError("boom")).execute_backfill("j")
+    assert backfill_queue.auto_backfill_in_flight_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_write_failure_does_not_start_cooldown():
+    from data_manager.backfiller.orchestrator import BackfillOrchestrator
+
+    orch = BackfillOrchestrator.__new__(BackfillOrchestrator)
+    orch.binance_client = MagicMock()
+    orch.binance_client.get_klines = AsyncMock(
+        return_value=[[1767000000000, 1, 2, 0, 1, 1, 0, 1, 1, 1, 1]]
+    )
+    orch.candle_repo = MagicMock()
+    orch.candle_repo.insert_batch = AsyncMock(side_effect=RuntimeError("db down"))
+    fetched, inserted, had_error = await orch._backfill_candles(
+        "j", "BTCUSDT", "5m", NOW, NOW + timedelta(minutes=5)
+    )
+    assert (inserted, had_error) == (0, True)
+
+
+@pytest.mark.asyncio
+async def test_queue_dedupes_and_flush_respects_cap():
+    from data_manager.services.backfill_queue import BackfillRequestQueue
+
+    q = BackfillRequestQueue()
+    await q.add(_req())
+    await q.add(_req())
+    assert q.size == 1
+    orch = MagicMock()
+    orch.create_backfill_job = AsyncMock()
+    with patch("constants.MAX_AUTO_BACKFILL_JOBS", 0):
+        assert await q.flush(orch) == 0
+    orch.create_backfill_job.assert_not_awaited()
+    assert q.size == 1

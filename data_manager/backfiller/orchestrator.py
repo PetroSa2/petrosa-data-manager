@@ -164,6 +164,9 @@ class BackfillOrchestrator:
         except Exception as e:
             logger.error(f"Error executing backfill job {job_id}: {e}", exc_info=True)
             await self.backfill_repo.update_status(job_id, "failed", error=str(e))
+        finally:
+            # Every exit frees the in-flight slot (#1143); no-op if already popped.
+            pop_auto_backfill(job_id)
 
     async def _backfill_candles(
         self,
@@ -219,7 +222,9 @@ class BackfillOrchestrator:
                     candles.append(candle)
 
                 # Insert via repository
-                inserted = await self.candle_repo.insert_batch(candles)
+                inserted = await self.candle_repo.insert_batch(
+                    candles, raise_on_error=True
+                )
                 total_fetched += len(candles)
                 total_inserted += inserted
 
