@@ -30,7 +30,10 @@ from typing import Any
 from prometheus_client import Counter, Gauge
 from sqlalchemy import bindparam, text
 
-from data_manager.services.exchange_episodes import build_ground_truth_v2
+from data_manager.services.exchange_episodes import (
+    build_episodes,
+    build_ground_truth_v2,
+)
 from data_manager.services.exchange_history_client import ExchangeHistoryClient
 
 logger = logging.getLogger(__name__)
@@ -44,6 +47,9 @@ MAX_POSITION_ROWS = 50_000
 POSITION_READ_BATCH_SIZE = int(
     os.getenv("GROUND_TRUTH_POSITION_READ_BATCH_SIZE", "200")
 )
+# Order ids per ``positions`` lookup. Its first round trip costs about 1 ms per id, so one query for thousands
+# of ids could pass the client's 5 s socket timeout.
+POSITION_ORDER_CHUNK = 500
 MAX_JOURNAL_ROWS = 200_000
 # The journal is read with a margin around the window: an order placed just before the
 # window can be closed inside it.
@@ -399,27 +405,31 @@ async def read_position_strategies(mongodb: Any, order_ids: set[str]) -> dict[st
 
     An audited repair (``PUT /positions/{id}``) writes only this collection, so without this read a corrected
     ``strategy_id`` never reached the stats. It is read on every call and never cached: a repair counts on the
-    next refresh. An order whose rows name two strategies stays unmapped.
+    next refresh. An order whose rows name two strategies stays unmapped. The ids are looked up in chunks of
+    ``POSITION_ORDER_CHUNK``; a failed chunk fails the whole read.
     """
-    if not order_ids:
-        return {}
-    ids: list[Any] = sorted(order_ids)
-    ids += [int(i) for i in ids if i.isdecimal()]
-    cursor = (
-        mongodb.db["positions"]
-        .find(
-            # The status range matches every status. It is there so the read can use the
-            # (status, entry_order_id) index instead of a collection scan (#955).
-            {"status": {"$gte": ""}, "entry_order_id": {"$in": ids}},
-            {"_id": 0, "entry_order_id": 1, "strategy_id": 1},
+    wanted = sorted(order_ids)
+    rows: list[dict[str, Any]] = []
+    for start in range(0, len(wanted), POSITION_ORDER_CHUNK):
+        ids: list[Any] = list(wanted[start : start + POSITION_ORDER_CHUNK])
+        ids += [int(i) for i in ids if i.isdecimal()]
+        cursor = (
+            mongodb.db["positions"]
+            .find(
+                # The status range matches every status. It is there so the read can use the
+                # (status, entry_order_id) index instead of a collection scan (#955).
+                {"status": {"$gte": ""}, "entry_order_id": {"$in": ids}},
+                {"_id": 0, "entry_order_id": 1, "strategy_id": 1},
+            )
+            .batch_size(POSITION_READ_BATCH_SIZE)
         )
-        .batch_size(POSITION_READ_BATCH_SIZE)
-    )
-    rows = await cursor.limit(MAX_POSITION_ROWS + 1).to_list(
-        length=MAX_POSITION_ROWS + 1
-    )
-    if len(rows) > MAX_POSITION_ROWS:
-        raise GroundTruthInputError(f"positions read exceeded {MAX_POSITION_ROWS} rows")
+        # The row cap is for all chunks together.
+        room = MAX_POSITION_ROWS + 1 - len(rows)
+        rows += await cursor.limit(room).to_list(length=room)
+        if len(rows) > MAX_POSITION_ROWS:
+            raise GroundTruthInputError(
+                f"positions read exceeded {MAX_POSITION_ROWS} rows"
+            )
     found: dict[str, set[str]] = {}
     for row in rows:
         strategy = _known_strategy(row.get("strategy_id"))
@@ -475,14 +485,21 @@ async def compute_ground_truth(
             if known != strategy:
                 conflicts.append(order_id)
                 order_strategy.pop(order_id, None)
-    unmapped = {str(f.get("orderId")) for f in fills} - set(order_strategy)
+    # Only opening legs carry a strategy (see exchange_episodes), so closing orders are not looked up.
+    opening = {
+        leg.order_id
+        for episode in build_episodes(fills)
+        for leg in episode.legs
+        if leg.opening
+    }
+    unmapped = opening - set(order_strategy) - set(conflicts)
     repaired: dict[str, str] | None
     try:
-        repaired = await read_position_strategies(mongodb, unmapped - set(conflicts))
+        repaired = await read_position_strategies(mongodb, unmapped)
     except Exception as exc:  # those orders stay unmapped, as they were without it
         repaired = None
         logger.warning(
-            "ground truth: positions read for %d unmapped orders failed: %s",
+            "ground truth: positions read for %d unmapped opening orders failed: %s",
             len(unmapped),
             type(exc).__name__,
         )
