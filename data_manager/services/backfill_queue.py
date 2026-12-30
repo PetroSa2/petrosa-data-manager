@@ -89,6 +89,17 @@ def pop_auto_backfill(job_id: str) -> BackfillRequest | None:
     return _auto_backfill_jobs.pop(job_id, None)
 
 
+def auto_backfill_in_flight_count() -> int:
+    """Return how many auto-backfill jobs have not finished."""
+    return len(_auto_backfill_jobs)
+
+
+def auto_backfill_range_in_flight(request: BackfillRequest) -> bool:
+    """Return whether an unfinished auto-backfill job covers this exact range."""
+    key = backfill_range_key(request)
+    return any(backfill_range_key(r) == key for r in _auto_backfill_jobs.values())
+
+
 def backfill_range_key(request: BackfillRequest) -> tuple[str, str, str, str]:
     """Return the stable identity used for empty-range cooldowns."""
     return (

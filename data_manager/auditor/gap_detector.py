@@ -14,6 +14,8 @@ from data_manager.models.events import BackfillRequest
 from data_manager.models.health import GapInfo
 from data_manager.services.backfill_queue import (
     BackfillRequestQueue,
+    auto_backfill_in_flight_count,
+    auto_backfill_range_in_flight,
     empty_backfill_suppressed,
     gaps_queued_total,
 )
@@ -277,8 +279,21 @@ class GapDetector:
                 f"(duration: {gap.duration_seconds}s, severity: {severity})"
             )
 
+            if auto_backfill_range_in_flight(request):
+                logger.debug(
+                    "Skipping backfill already in flight for %s %s: %s to %s",
+                    symbol,
+                    timeframe,
+                    gap.start_time,
+                    gap.end_time,
+                )
+                return
+
+            # Cap concurrent jobs (#1143); over the cap the request is queued.
+            at_cap = auto_backfill_in_flight_count() >= constants.MAX_AUTO_BACKFILL_JOBS
+
             # Try orchestrator first
-            if self.backfill_orchestrator:
+            if self.backfill_orchestrator and not at_cap:
                 try:
                     job = await self.backfill_orchestrator.create_backfill_job(request)
                     logger.info(

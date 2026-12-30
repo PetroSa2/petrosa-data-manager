@@ -11,7 +11,9 @@ from data_manager.auditor.health_scorer import (
     HealthScorer,
 )
 from data_manager.maintenance.klines_completeness import update_completeness
+from data_manager.models.events import BackfillRequest
 from data_manager.models.health import GapInfo
+from data_manager.services import backfill_queue
 from data_manager.utils.time_utils import closed_window_end
 
 NOW = datetime(2026, 12, 30, 11, 52, tzinfo=UTC)
@@ -42,6 +44,10 @@ async def test_mongo_ratio_is_one_when_all_closed_candles_present(timeframe, exp
     with patch("data_manager.auditor.health_scorer.datetime") as dt:
         dt.now.return_value = NOW
         await scorer.calculate_health("BTCUSDT", timeframe, lookback_hours=24)
+    _, _, start, end = scorer.candle_repo.count.call_args.args
+    assert end == closed_window_end(NOW, timeframe)
+    assert end <= NOW
+    assert end - start == timedelta(hours=24)
     assert (
         MONGO_CANDLES_COMPLETENESS.labels(
             symbol="BTCUSDT", timeframe=timeframe
@@ -67,3 +73,67 @@ async def test_single_missing_5m_candle_triggers_backfill():
     with patch("constants.MIN_AUTO_BACKFILL_GAP", 3600):
         await detector._trigger_backfill("BTCUSDT", "5m", gap, "medium")
     detector.backfill_orchestrator.create_backfill_job.assert_awaited_once()
+
+
+def _gap(minutes=5):
+    start = NOW.replace(minute=0)
+    return GapInfo(
+        start_time=start,
+        end_time=start + timedelta(minutes=minutes),
+        duration_seconds=minutes * 60,
+        expected_records=1,
+    )
+
+
+def _detector():
+    detector = GapDetector(MagicMock())
+    detector.backfill_orchestrator = MagicMock()
+    detector.backfill_orchestrator.create_backfill_job = AsyncMock(
+        return_value=MagicMock(job_id="j1")
+    )
+    detector.backfill_queue = MagicMock()
+    detector.backfill_queue.add = AsyncMock()
+    return detector
+
+
+@pytest.mark.asyncio
+async def test_gap_already_in_flight_is_not_queued_again():
+    detector = _detector()
+    gap = _gap()
+    req = BackfillRequest(
+        symbol="BTCUSDT",
+        data_type="candles",
+        timeframe="5m",
+        start_time=gap.start_time,
+        end_time=gap.end_time,
+        source="gap_detector",
+    )
+    backfill_queue._auto_backfill_jobs.clear()
+    backfill_queue.register_auto_backfill("running", req)
+    try:
+        await detector._trigger_backfill("BTCUSDT", "5m", gap, "medium")
+    finally:
+        backfill_queue._auto_backfill_jobs.clear()
+    detector.backfill_orchestrator.create_backfill_job.assert_not_awaited()
+    detector.backfill_queue.add.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_jobs_over_the_cap_are_queued_not_started():
+    detector = _detector()
+    backfill_queue._auto_backfill_jobs.clear()
+    with (
+        patch("constants.MAX_AUTO_BACKFILL_JOBS", 2),
+        patch.object(
+            backfill_queue,
+            "_auto_backfill_jobs",
+            {"a": MagicMock(), "b": MagicMock()},
+        ),
+        patch(
+            "data_manager.auditor.gap_detector.auto_backfill_range_in_flight",
+            return_value=False,
+        ),
+    ):
+        await detector._trigger_backfill("BTCUSDT", "5m", _gap(), "medium")
+    detector.backfill_orchestrator.create_backfill_job.assert_not_awaited()
+    detector.backfill_queue.add.assert_awaited_once()
