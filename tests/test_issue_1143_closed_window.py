@@ -267,3 +267,72 @@ async def test_queue_dedupes_and_flush_respects_cap():
         assert await q.flush(orch) == 0
     orch.create_backfill_job.assert_not_awaited()
     assert q.size == 1
+
+
+def _failing_repo():
+    from data_manager.db.repositories.candle_repository import CandleRepository
+
+    mongodb = MagicMock()
+    mongodb.write = AsyncMock(side_effect=RuntimeError("write failed"))
+    return CandleRepository(mysql_adapter=None, mongodb_adapter=mongodb)
+
+
+def _candle():
+    from decimal import Decimal
+
+    from data_manager.models.market_data import Candle
+
+    return Candle(
+        symbol="BTCUSDT",
+        timestamp=NOW,
+        open=Decimal(1),
+        high=Decimal(2),
+        low=Decimal(1),
+        close=Decimal(1),
+        volume=Decimal(1),
+        quote_volume=Decimal(1),
+        trades_count=1,
+        timeframe="5m",
+    )
+
+
+@pytest.mark.asyncio
+async def test_repository_insert_batch_raises_only_when_asked():
+    with patch(
+        "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
+        "mongodb",
+    ):
+        repo = _failing_repo()
+        assert await repo.insert_batch([_candle()]) == 0
+        with pytest.raises(RuntimeError, match="write failed"):
+            await repo.insert_batch([_candle()], raise_on_error=True)
+
+
+@pytest.mark.asyncio
+async def test_write_error_through_real_repository_records_no_cooldown():
+    from data_manager.backfiller.orchestrator import BackfillOrchestrator
+
+    req = _req()
+    job = {
+        "symbol": "BTCUSDT",
+        "data_type": "candles",
+        "timeframe": "5m",
+        "start_time": req.start_time,
+        "end_time": req.end_time,
+    }
+    orch = BackfillOrchestrator.__new__(BackfillOrchestrator)
+    orch.backfill_repo = AsyncMock()
+    orch.backfill_repo.get_job.return_value = job
+    orch.binance_client = MagicMock()
+    orch.binance_client.get_klines = AsyncMock(
+        return_value=[[1767000000000, 1, 2, 0, 1, 1, 0, 1, 1, 1, 1]]
+    )
+    backfill_queue._empty_ranges.clear()
+    backfill_queue.register_auto_backfill("j", req)
+    with patch(
+        "data_manager.db.repositories.candle_repository.constants.CANDLE_DATABASE_TYPE",
+        "mongodb",
+    ):
+        orch.candle_repo = _failing_repo()
+        await orch.execute_backfill("j")
+    assert backfill_queue._empty_ranges == {}
