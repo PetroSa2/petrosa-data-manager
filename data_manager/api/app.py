@@ -220,6 +220,7 @@ async def lifespan(app: FastAPI):
     import asyncio
 
     from data_manager.api.routes.analysis import compute_strategy_performance
+    from data_manager.api.routes.strategy_net_r import keep_fill_cache_warm
     from data_manager.api.routes.trading_state import mysql_copy_worker
     from data_manager.services import performance_snapshots
 
@@ -286,13 +287,17 @@ async def lifespan(app: FastAPI):
             )
 
     rounds_warmup = asyncio.create_task(warm_rounds())
+    scorecard_warmup = asyncio.create_task(keep_fill_cache_warm())
     try:
         yield
     finally:
         worker.cancel()
         snapshots.cancel()
         rounds_warmup.cancel()
-        await asyncio.gather(worker, snapshots, rounds_warmup, return_exceptions=True)
+        scorecard_warmup.cancel()
+        await asyncio.gather(
+            worker, snapshots, rounds_warmup, scorecard_warmup, return_exceptions=True
+        )
         logger.info("Shutting down Data Manager API")
 
 

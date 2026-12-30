@@ -47,6 +47,9 @@ _FILL_CACHE_TTL_SECONDS = float(os.getenv("SCORECARD_FILL_CACHE_TTL_SECONDS", "3
 _fill_rows: list[dict[str, Any]] | None = None
 _fill_loaded_at = 0.0
 _fill_task: asyncio.Task[None] | None = None
+# petrosa-data-manager#1136: how often an idle process re-reads the fills, and the pause after a failed read.
+_FILL_WARM_SECONDS = 1800.0
+_FILL_WARM_RETRY_SECONDS = 30.0
 
 
 def _fill_time(row: dict[str, Any]) -> datetime:
@@ -85,6 +88,26 @@ async def _cached_mysql_fills(mysql: Any) -> list[dict[str, Any]]:
         return _fill_rows
     await asyncio.shield(_start_refresh(mysql))
     return _fill_rows or []
+
+
+async def keep_fill_cache_warm() -> None:
+    """Fill the cache at start-up and refresh it now and then, until cancelled (#1136).
+
+    The full read outlasts the request budget, so without this the first scorecard request of each process is
+    ``unavailable``. The slow refresh bounds the age of the rows that a request after a quiet period is served.
+    """
+    from data_manager.services.historic_analytics import get_mysql_adapter
+
+    while True:
+        delay = _FILL_WARM_RETRY_SECONDS
+        mysql = get_mysql_adapter(await api_module.wait_for_database())
+        if mysql is not None:
+            try:
+                await _start_refresh(mysql)
+                delay = _FILL_WARM_SECONDS
+            except Exception:
+                pass  # logged by _log_refresh_failure
+        await asyncio.sleep(delay)
 
 
 def _reset_fill_cache() -> None:
