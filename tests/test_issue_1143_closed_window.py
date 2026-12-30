@@ -294,6 +294,8 @@ def _candle():
         quote_volume=Decimal(1),
         trades_count=1,
         timeframe="5m",
+        taker_buy_base_volume=None,
+        taker_buy_quote_volume=None,
     )
 
 
