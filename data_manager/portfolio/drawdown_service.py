@@ -46,16 +46,55 @@ logger = logging.getLogger(__name__)
 
 PNL_EVENTS_COLLECTION = "pnl_events"
 
-# Only these fields feed the equity replay. Reading whole documents moved ~4x
-# more bytes and took 9-12 s for ~2,000 rows against the 5 s socket timeout
-# (dm#1142); with this projection the same read takes about 2.4 s.
-PNL_EVENT_PROJECTION = {
-    "_id": 0,
-    "pnl_kind": 1,
-    "realized_pnl_usd": 1,
-    "unrealized_pnl_usd": 1,
-    "timestamp": 1,
-}
+
+def equity_pipeline(query: dict[str, Any]) -> list[dict[str, Any]]:
+    """Replay the equity series in MongoDB and return only its end result.
+
+    Reading the events themselves grew with the history and ran into the 5 s
+    socket timeout (dm#1142). This returns one small document however many
+    events match:
+
+    * ``closed`` events add to the realized P&L; ``mark_to_market`` events
+      replace the unrealized P&L.
+    * ``aggregate`` and unknown kinds do both, but replace the unrealized P&L
+      only when it is not zero.
+    """
+    kind = {"$toLower": {"$ifNull": ["$pnl_kind", ""]}}
+    is_mark = {"$eq": [kind, "mark_to_market"]}
+    realized = {"$cond": [is_mark, 0, {"$ifNull": ["$realized_pnl_usd", 0]}]}
+    unrealized = {"$ifNull": ["$unrealized_pnl_usd", 0]}
+    no_new_mark = {"$or": [{"$eq": [kind, "closed"]}, {"$eq": [unrealized, 0]}]}
+    # null means that the event leaves the last mark in place.
+    new_mark = {
+        "$cond": [is_mark, unrealized, {"$cond": [no_new_mark, None, unrealized]}]
+    }
+    equity = {"$add": ["$realized_sum", {"$ifNull": ["$last_mark", 0]}]}
+    return [
+        {"$match": query},
+        # A stage between these two would keep the (strategy_id, timestamp)
+        # index from supplying the order, and the server would sort in memory.
+        {
+            "$setWindowFields": {
+                "sortBy": {"timestamp": 1},
+                "output": {
+                    "realized_sum": {
+                        "$sum": realized,
+                        "window": {"documents": ["unbounded", "current"]},
+                    },
+                    "last_mark": {"$locf": new_mark},
+                },
+            }
+        },
+        {
+            "$group": {
+                "_id": None,
+                "events": {"$sum": 1},
+                "peak_equity": {"$max": equity},
+                "current_equity": {"$last": equity},
+            }
+        },
+    ]
+
 
 # Default percentile to use as the breach threshold. The characterization
 # envelope is stored as ``[p50, p90, p99, p100]`` per the P3.2 schema —
@@ -108,8 +147,8 @@ class DrawdownResult:
 class DrawdownService:
     """Compute strategy-scoped drawdown and compare to the envelope.
 
-    The service is stateless — every call queries fresh PnL events
-    from MongoDB. Callers that need cached results should layer that
+    The service is stateless — every call replays the PnL events in
+    MongoDB again. Callers that need cached results should layer that
     on top.
     """
 
@@ -135,7 +174,8 @@ class DrawdownService:
     ) -> DrawdownResult:
         """Compute peak-to-current drawdown for one strategy.
 
-        The equity series is reconstructed event-by-event:
+        MongoDB reconstructs the equity series event-by-event
+        (:func:`equity_pipeline`):
 
         * ``pnl_kind == "closed"`` events contribute ``realized_pnl_usd``
           cumulatively (closed positions are realized once).
@@ -152,10 +192,10 @@ class DrawdownService:
         when ``peak_equity > 0``; clamped to 0 otherwise (no
         meaningful drawdown when equity has never been positive).
         """
-        events = await self._fetch_events(strategy_id, start=start, end=end)
+        replay = await self._fetch_equity(strategy_id, start=start, end=end)
         now = datetime.now(UTC)
 
-        if not events:
+        if replay is None:
             return DrawdownResult(
                 strategy_id=strategy_id,
                 current_drawdown_pct=0.0,
@@ -170,35 +210,9 @@ class DrawdownService:
                 envelope=await self._fetch_envelope(strategy_id),
             )
 
-        cumulative_realized = 0.0
-        latest_unrealized = 0.0
-        peak_equity = 0.0
-        current_equity = 0.0
-
-        for ev in events:
-            kind = (ev.get("pnl_kind") or "").lower()
-            realized = float(ev.get("realized_pnl_usd") or 0.0)
-            unrealized = float(ev.get("unrealized_pnl_usd") or 0.0)
-            if kind == "closed":
-                cumulative_realized += realized
-            elif kind == "mark_to_market":
-                latest_unrealized = unrealized
-            elif kind == "aggregate":
-                # Aggregate rows carry pre-summed totals; trust them.
-                cumulative_realized += realized
-                if unrealized != 0.0:
-                    latest_unrealized = unrealized
-            else:
-                # Unknown pnl_kind: fall back to whichever field is set.
-                if realized:
-                    cumulative_realized += realized
-                if unrealized:
-                    latest_unrealized = unrealized
-
-            equity = cumulative_realized + latest_unrealized
-            current_equity = equity
-            if equity > peak_equity:
-                peak_equity = equity
+        # The peak starts at 0: equity that was never positive has no peak.
+        peak_equity = max(0.0, float(replay["peak_equity"]))
+        current_equity = float(replay["current_equity"])
 
         drawdown_pct = 0.0
         if peak_equity > 0:
@@ -235,27 +249,25 @@ class DrawdownService:
             breached=breached,
             peak_equity_usd=peak_equity,
             current_equity_usd=current_equity,
-            events_evaluated=len(events),
+            events_evaluated=int(replay["events"]),
             timestamp=now,
             reason=reason,
             envelope=envelope,
         )
 
-    async def _fetch_events(
+    async def _fetch_equity(
         self,
         strategy_id: str,
         *,
         start: datetime | None,
         end: datetime | None,
-    ) -> list[dict]:
-        """Pull PnL events for one strategy, oldest first.
+    ) -> dict[str, Any] | None:
+        """Return the replayed equity of one strategy, None without events.
 
-        Newest-first ordering would break the cumulative replay — we
-        sort by timestamp ASC explicitly even though MongoDB defaults
-        vary by index direction.
+        A failed read is logged and also returns None.
         """
         if self._mongo is None or not getattr(self._mongo, "_connected", False):
-            return []
+            return None
         try:
             query: dict[str, Any] = {"strategy_id": strategy_id}
             if start is not None or end is not None:
@@ -266,8 +278,8 @@ class DrawdownService:
                     window["$lt"] = end
                 query["timestamp"] = window
             coll = self._mongo.db[PNL_EVENTS_COLLECTION]
-            cursor = coll.find(query, PNL_EVENT_PROJECTION).sort("timestamp", 1)
-            return await cursor.to_list(length=None)
+            rows = await coll.aggregate(equity_pipeline(query)).to_list(length=1)
+            return rows[0] if rows else None
         except Exception as e:  # noqa: BLE001 — surface failures as empty + log
             logger.error(
                 "drawdown_pnl_fetch_failed strategy_id=%s error_type=%s error=%s",
@@ -276,7 +288,7 @@ class DrawdownService:
                 e,
                 extra={"strategy_id": strategy_id, "error": str(e)},
             )
-            return []
+            return None
 
     async def _fetch_envelope(self, strategy_id: str) -> list[float] | None:
         if self._char_repo is None:
