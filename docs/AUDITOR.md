@@ -233,7 +233,7 @@ DUPLICATE_RESOLUTION_STRATEGY: "keep_newest"
 # Audit cycle duration
 data_manager_audit_cycle_seconds{} histogram
 
-# Gaps detected
+# New gaps (a gap that lasts is counted once)
 data_manager_audit_gaps_detected_total{symbol, timeframe} counter
 
 # Duplicates detected
