@@ -88,11 +88,23 @@ def parse_timeframe_to_seconds(timeframe: str) -> int:
     return parse_timeframe_to_minutes(timeframe) * 60
 
 
+# Binance opens weekly candles on Monday 00:00 UTC. The Unix epoch was a Thursday,
+# so weeks are counted from the first Monday after it, 1970-01-05.
+_FIRST_MONDAY_SECONDS = 4 * 24 * 60 * 60
+
+
+def candle_open_epoch(epoch_seconds: int, timeframe: str) -> int:
+    """Return the open time of the candle that contains a moment, in epoch seconds."""
+    interval_seconds = parse_timeframe_to_seconds(timeframe)
+    offset = _FIRST_MONDAY_SECONDS if timeframe.lower().endswith("w") else 0
+    return (epoch_seconds - offset) // interval_seconds * interval_seconds + offset
+
+
 def last_closed_candle_open(now: datetime, timeframe: str) -> datetime:
     """Return the open time of the latest fully closed candle."""
     now = as_aware_utc(now)
     interval_seconds = parse_timeframe_to_seconds(timeframe)
-    closed_epoch = int(now.timestamp()) // interval_seconds * interval_seconds
+    closed_epoch = candle_open_epoch(int(now.timestamp()), timeframe)
     return datetime.fromtimestamp(closed_epoch - interval_seconds, tz=UTC)
 
 
