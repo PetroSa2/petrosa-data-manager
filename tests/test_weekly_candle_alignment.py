@@ -83,13 +83,15 @@ def test_a_thursday_candle_is_not_a_weekly_open():
 async def _gaps(stored, start, end):
     """Look for gaps on Friday 2027-01-01 with the given candles in the store."""
     detector = GapDetector(MagicMock())
-    detector.audit_repo.log_gap = AsyncMock()
 
     async def get_range(_symbol, _timeframe, start, end):
         return [{"timestamp": t} for t in stored if start <= t <= end]
 
-    detector.candle_repo.get_range = get_range
-    with patch("data_manager.auditor.gap_detector.datetime") as clock:
+    with (
+        patch.object(detector.candle_repo, "get_range", get_range),
+        patch.object(detector.audit_repo, "log_gap", AsyncMock()),
+        patch("data_manager.auditor.gap_detector.datetime") as clock,
+    ):
         clock.now.return_value = NOW
         gaps = await detector.detect_gaps("BTCUSDT", "1w", start, end)
     return [(gap.start_time, gap.end_time) for gap in gaps]
