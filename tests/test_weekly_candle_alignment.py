@@ -1,14 +1,17 @@
 """Weekly candles open on Monday 00:00 UTC, not on the epoch's weekday (Thursday)."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from data_manager.auditor.gap_detector import GapDetector
+from data_manager.auditor.health_scorer import MONGO_CANDLES_COMPLETENESS, HealthScorer
 from data_manager.db.repositories.candle_repository import map_mongo_kline_doc
 from data_manager.maintenance.candle_sanity import validate_candle_document
-from data_manager.utils.time_utils import last_closed_candle_open
+from data_manager.maintenance.klines_completeness import update_completeness
+from data_manager.utils.time_utils import closed_window_end, last_closed_candle_open
 
 WEEK = timedelta(weeks=1)
 MONDAY = datetime(2026, 12, 28, tzinfo=UTC)  # opens the week that is still forming
@@ -118,3 +121,54 @@ async def test_the_audit_window_contains_the_last_closed_week():
     end = last_closed_candle_open(NOW, "1w")
     stored = [MONDAY - n * WEEK for n in range(5)]
     assert await _gaps(stored, end - timedelta(hours=24), end) == []
+
+
+# Closed windows (#1143) on weekly candles.
+
+WEEK_DAYS = [MONDAY + timedelta(days=day, hours=6) for day in range(7)]
+
+
+def _opens_in(start: datetime, end: datetime) -> int:
+    """Candles of a complete store with start <= open time < end."""
+    opens = [MONDAY - WEEK * n for n in range(-1, 20)]
+    return sum(start <= opened < end for opened in opens)
+
+
+@pytest.mark.parametrize("now", WEEK_DAYS, ids=lambda now: now.strftime("%a"))
+def test_the_closed_window_ends_on_monday(now: datetime) -> None:
+    assert closed_window_end(now, "1w") == MONDAY
+
+
+def test_the_closed_window_moves_on_monday_midnight() -> None:
+    assert closed_window_end(MONDAY, "1w") == MONDAY
+    assert closed_window_end(MONDAY - timedelta(seconds=1), "1w") == MONDAY - WEEK
+
+
+@pytest.mark.parametrize("now", WEEK_DAYS, ids=lambda now: now.strftime("%a"))
+@pytest.mark.parametrize(("missing", "ratio"), [(0, 1.0), (1, 0.75)])
+def test_archive_completeness_counts_closed_weeks(
+    now: datetime, missing: int, ratio: float
+) -> None:
+    mysql = MagicMock()
+    mysql.get_record_count.side_effect = lambda table, start, end, symbol: (
+        _opens_in(start, end) - missing
+    )
+    found = update_completeness(mysql, "BTCUSDT", "1w", now - timedelta(days=30), now)
+    assert found == ratio
+    assert mysql.get_record_count.call_args.args[2] == MONDAY  # not the forming week
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("now", WEEK_DAYS, ids=lambda now: now.strftime("%a"))
+async def test_health_completeness_counts_closed_weeks(now: datetime) -> None:
+    scorer: Any = HealthScorer(MagicMock())
+    scorer.candle_repo.count = AsyncMock(
+        side_effect=lambda symbol, timeframe, start, end: _opens_in(start, end) - 1
+    )
+    scorer.candle_repo.get_latest = AsyncMock(return_value=[])
+    with patch("data_manager.auditor.health_scorer.datetime") as clock:
+        clock.now.return_value = now
+        await scorer.calculate_health("BTCUSDT", "1w", lookback_hours=24 * 28)
+    assert scorer.candle_repo.count.call_args.args[3] == MONDAY
+    gauge = MONGO_CANDLES_COMPLETENESS.labels(symbol="BTCUSDT", timeframe="1w")
+    assert gauge._value.get() == 0.75  # three of the four closed weeks
