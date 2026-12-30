@@ -40,6 +40,7 @@ from data_manager.portfolio.drawdown_scheduler import (
     DrawdownScheduler,
     _describe_cause,
 )
+from tests.pnl_events_store import PnlEventsStore
 
 NOW = datetime(2026, 9, 28, 19, 0, tzinfo=UTC)
 
@@ -75,6 +76,8 @@ class _MotorLikeDatabase:
         self.accessed.append(name)
         coll = MagicMock()
         docs = self._collections.get(name, [])
+        if name == "pnl_events":
+            return PnlEventsStore(docs)
         coll.find = MagicMock(return_value=_Cursor(docs))
         coll.find_one = AsyncMock(return_value=docs[0] if docs else None)
         coll.replace_one = AsyncMock()
