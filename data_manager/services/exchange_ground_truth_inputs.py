@@ -2,6 +2,8 @@
 
 - **Strategy position rows**: Mongo ``strategy_positions`` (the live store; the MySQL copy
   is frozen), the rows whose entry or exit falls in the window.
+- **Repaired position rows**: Mongo ``positions``, only for orders the two sources above
+  leave without a strategy (:func:`read_position_strategies`).
 - **Order journal**: MySQL ``execution_events`` (the historic copy of every execution
   event, indexed by strategy and time). It gives order -> strategy for ``placed`` /
   ``filled`` / ``position_closed`` events, and entry order -> exit orders from
@@ -386,6 +388,46 @@ def read_order_journal(
     return order_strategy, exits, symbols, sorted(conflicts)
 
 
+def _known_strategy(value: Any) -> str:
+    """The strategy id, or "" when the row names none: ``unknown`` is a missing value, never a strategy."""
+    strategy = str(value or "")
+    return "" if strategy == "unknown" else strategy
+
+
+async def read_position_strategies(mongodb: Any, order_ids: set[str]) -> dict[str, str]:
+    """Order -> strategy from the ``positions`` rows opened by ``order_ids``.
+
+    An audited repair (``PUT /positions/{id}``) writes only this collection, so without this read a corrected
+    ``strategy_id`` never reached the stats. It is read on every call and never cached: a repair counts on the
+    next refresh. An order whose rows name two strategies stays unmapped.
+    """
+    if not order_ids:
+        return {}
+    ids: list[Any] = sorted(order_ids)
+    ids += [int(i) for i in ids if i.isdecimal()]
+    cursor = (
+        mongodb.db["positions"]
+        .find(
+            # The status range matches every status. It is there so the read can use the
+            # (status, entry_order_id) index instead of a collection scan (#955).
+            {"status": {"$gte": ""}, "entry_order_id": {"$in": ids}},
+            {"_id": 0, "entry_order_id": 1, "strategy_id": 1},
+        )
+        .batch_size(POSITION_READ_BATCH_SIZE)
+    )
+    rows = await cursor.limit(MAX_POSITION_ROWS + 1).to_list(
+        length=MAX_POSITION_ROWS + 1
+    )
+    if len(rows) > MAX_POSITION_ROWS:
+        raise GroundTruthInputError(f"positions read exceeded {MAX_POSITION_ROWS} rows")
+    found: dict[str, set[str]] = {}
+    for row in rows:
+        strategy = _known_strategy(row.get("strategy_id"))
+        if strategy:
+            found.setdefault(str(row["entry_order_id"]), set()).add(strategy)
+    return {order: next(iter(s)) for order, s in found.items() if len(s) == 1}
+
+
 async def compute_ground_truth(
     db_manager: Any,
     window_days: float,
@@ -427,12 +469,24 @@ async def compute_ground_truth(
     # journal wins, and an order claimed by two strategies stays unmapped.
     for row in rows:
         order_id = str(row.get("entry_order_id") or "")
-        strategy = str(row.get("strategy_id") or "")
+        strategy = _known_strategy(row.get("strategy_id"))
         if order_id and strategy and order_id not in conflicts:
             known = order_strategy.setdefault(order_id, strategy)
             if known != strategy:
                 conflicts.append(order_id)
                 order_strategy.pop(order_id, None)
+    unmapped = {str(f.get("orderId")) for f in fills} - set(order_strategy)
+    repaired: dict[str, str] | None
+    try:
+        repaired = await read_position_strategies(mongodb, unmapped - set(conflicts))
+    except Exception as exc:  # those orders stay unmapped, as they were without it
+        repaired = None
+        logger.warning(
+            "ground truth: positions read for %d unmapped orders failed: %s",
+            len(unmapped),
+            type(exc).__name__,
+        )
+    order_strategy.update(repaired or {})
     report = build_ground_truth_v2(fills, orders, order_strategy, rows)
     report["metadata"] = {
         "calculated_at": datetime.now(UTC).isoformat(),
@@ -441,6 +495,8 @@ async def compute_ground_truth(
         "position_rows": len(rows),
         "orders": len(orders),
         "order_strategy_conflicts": sorted(set(conflicts)),
+        # Orders only a ``positions`` row could name; None when that read failed.
+        "orders_mapped_by_positions": None if repaired is None else len(repaired),
         "method": "exchange flat-to-flat episodes (v2)",
         "source": "binance-testnet-userTrades-via-tradeengine",
     }
