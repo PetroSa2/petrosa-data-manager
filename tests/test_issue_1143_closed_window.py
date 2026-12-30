@@ -1,6 +1,7 @@
 """#1143: completeness counts closed candles only; one missing candle is backfilled."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,7 +39,7 @@ def test_mysql_ratio_is_one_when_all_closed_days_present():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeframe,expected", [("1h", 24), ("15m", 96), ("1d", 1)])
 async def test_mongo_ratio_is_one_when_all_closed_candles_present(timeframe, expected):
-    scorer = HealthScorer(MagicMock())
+    scorer: Any = HealthScorer(MagicMock())
     scorer.candle_repo.count = AsyncMock(return_value=expected)
     scorer.candle_repo.get_latest = AsyncMock(return_value=[])
     with patch("data_manager.auditor.health_scorer.datetime") as dt:
@@ -152,7 +153,7 @@ async def test_fetched_but_not_inserted_counts_toward_cooldown():
         end_time=gap.end_time,
         source="gap_detector",
     )
-    orch = BackfillOrchestrator.__new__(BackfillOrchestrator)
+    orch: Any = BackfillOrchestrator.__new__(BackfillOrchestrator)
     orch.backfill_repo = AsyncMock()
     orch.backfill_repo.get_job.return_value = {
         "symbol": "BTCUSDT",
@@ -177,7 +178,7 @@ async def test_fetched_but_not_inserted_counts_toward_cooldown():
 
 @pytest.mark.asyncio
 async def test_freshness_is_measured_from_now_not_forming_candle():
-    scorer = HealthScorer(MagicMock())
+    scorer: Any = HealthScorer(MagicMock())
     scorer.candle_repo.count = AsyncMock(return_value=24)
     scorer.candle_repo.get_latest = AsyncMock(
         return_value=[{"timestamp": NOW - timedelta(seconds=90)}]
@@ -191,7 +192,7 @@ async def test_freshness_is_measured_from_now_not_forming_candle():
 def _orch(job, candles_result=None, candles_exc=None):
     from data_manager.backfiller.orchestrator import BackfillOrchestrator
 
-    orch = BackfillOrchestrator.__new__(BackfillOrchestrator)
+    orch: Any = BackfillOrchestrator.__new__(BackfillOrchestrator)
     orch.backfill_repo = AsyncMock()
     orch.backfill_repo.get_job.return_value = job
     if candles_exc:
