@@ -1084,6 +1084,8 @@ class MongoDBAdapter(BaseAdapter):
                     IndexModel([("decision_id", ASCENDING)]),
                     IndexModel([("strategy_id", ASCENDING)]),
                     IndexModel([("timestamp", ASCENDING)]),
+                    # Drawdown replay reads one strategy oldest-first (dm#1142).
+                    IndexModel([("strategy_id", ASCENDING), ("timestamp", ASCENDING)]),
                     IndexModel([("pnl_kind", ASCENDING)]),
                     IndexModel([("order_id", ASCENDING)], sparse=True),
                 ]
