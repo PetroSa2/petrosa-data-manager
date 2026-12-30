@@ -23,6 +23,7 @@ can poll on-demand without waiting for the next scheduler tick.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -51,7 +52,8 @@ def _amount(field: str) -> dict[str, Any]:
     """Return a P&L amount as a double, whatever type it is stored in.
 
     A missing, null or empty amount is 0, and text may have spaces around it, as
-    with ``float(value or 0)`` in Python. Anything unreadable becomes null.
+    with ``float(value or 0)`` in Python. Anything unreadable becomes null, and so do
+    NaN and infinity: one of them would turn the whole drawdown into 0.
     """
     text = {
         "$trim": {
@@ -65,7 +67,7 @@ def _amount(field: str) -> dict[str, Any]:
             }
         }
     }
-    return {
+    amount = {
         "$let": {
             "vars": {"value": {"$cond": [{"$isNumber": field}, field, text]}},
             "in": {
@@ -82,6 +84,16 @@ def _amount(field: str) -> dict[str, Any]:
                     },
                 ]
             },
+        }
+    }
+    # MongoDB sorts null and NaN below -inf, and NaN equals itself there.
+    finite = {
+        "$and": [{"$gt": ["$$amount", -math.inf]}, {"$lt": ["$$amount", math.inf]}]
+    }
+    return {
+        "$let": {
+            "vars": {"amount": amount},
+            "in": {"$cond": [finite, "$$amount", None]},
         }
     }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 from collections.abc import AsyncIterator
@@ -194,9 +195,23 @@ async def test_mixed_types_give_the_result_of_the_replay_in_python(
     assert "drawdown_pnl_unreadable" not in caplog.text
 
 
+# Numbers to MongoDB and to float(), but one of them turns the whole drawdown into 0.
+NOT_FINITE: list[Any] = [
+    math.nan,
+    math.inf,
+    -math.inf,
+    "NaN",
+    "Infinity",
+    " -inf ",
+    Decimal128("NaN"),
+    Decimal128("-Infinity"),
+    Decimal128("1E+400"),  # finite, but too large for a double
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", STORES)
-@pytest.mark.parametrize("bad", ["n/a", "1,5", True, {"usd": 5}, [5]])
+@pytest.mark.parametrize("bad", ["n/a", "1,5", True, {"usd": 5}, [5], *NOT_FINITE])
 async def test_an_unreadable_amount_is_left_out_and_logged(
     bad: Any, store: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -270,3 +285,35 @@ async def test_only_the_strategy_and_the_window_are_replayed():
     assert result.current_equity_usd == pytest.approx(
         replay_in_python(inside)["current"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("seed,count", CASES)
+async def test_the_drawdown_of_the_finite_amounts_stays(
+    seed: int, count: int, store: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    rng = random.Random(seed)
+    finite = random_events(seed, count)
+    events: list[dict[str, Any]] = []
+    for row in finite:
+        events.append(row)
+        if rng.random() < 0.3:
+            events.append(
+                {
+                    **row,
+                    "timestamp": row["timestamp"] + timedelta(microseconds=1),
+                    "pnl_kind": rng.choice(["closed", "mark_to_market"]),
+                    "realized_pnl_usd": rng.choice(NOT_FINITE),
+                    "unrealized_pnl_usd": rng.choice(NOT_FINITE),
+                }
+            )
+    async with stored(store, events) as collection:
+        with caplog.at_level(logging.WARNING):
+            result = await service_for(collection).compute("s1")
+    expected = replay_in_python(finite)
+    assert result.events_evaluated == len(events)
+    assert result.peak_equity_usd == pytest.approx(expected["peak"], abs=1e-6)
+    assert result.current_equity_usd == pytest.approx(expected["current"], abs=1e-6)
+    assert result.current_drawdown_pct == pytest.approx(expected["pct"], abs=1e-6)
+    assert ("drawdown_pnl_unreadable" in caplog.text) == (len(events) > len(finite))
