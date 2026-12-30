@@ -8,7 +8,7 @@ from typing import Any
 
 from prometheus_client import Counter
 
-from data_manager.utils.time_utils import as_aware_utc, parse_timeframe_to_seconds
+from data_manager.utils.time_utils import as_aware_utc, candle_open_epoch
 
 CANDLE_SANITY_VIOLATIONS = Counter(
     "data_manager_candle_sanity_violations_total",
@@ -59,8 +59,8 @@ def validate_candle_document(
 
     if timestamp is not None:
         try:
-            interval = parse_timeframe_to_seconds(timeframe)
-            if int(timestamp.timestamp()) % interval:
+            epoch = int(timestamp.timestamp())
+            if candle_open_epoch(epoch, timeframe) != epoch:
                 failures.append("unaligned_timestamp")
         except (TypeError, ValueError, ZeroDivisionError):
             failures.append("invalid_timeframe")
