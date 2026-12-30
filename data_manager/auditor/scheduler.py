@@ -5,6 +5,7 @@ Audit scheduler for periodic data quality checks.
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 try:
     from datetime import UTC
@@ -39,7 +40,7 @@ audit_cycle_duration = Histogram(
 )
 audit_gaps_detected = Counter(
     "data_manager_audit_gaps_detected_total",
-    "Total gaps detected",
+    "Gaps found by an audit that the audit before it had not found",
     ["symbol", "timeframe"],
 )
 audit_duplicates_detected = Counter(
@@ -65,6 +66,22 @@ streaming_detector_active = Gauge(
     "data_manager_streaming_detector_active",
     "Streaming gap detector active status (1=active, 0=inactive)",
 )
+
+
+def _new_gaps(gaps: list[Any], known: list[Any]) -> list[Any]:
+    """Return the gaps that share no time with a gap of the previous audit.
+
+    A lasting gap is found again by every audit until it leaves the window, and its
+    edges move: the window slides, an outage goes on, or a backfill fills a part.
+    """
+    return [
+        gap
+        for gap in gaps
+        if not any(
+            gap.start_time < old.end_time and old.start_time < gap.end_time
+            for old in known
+        )
+    ]
 
 
 class AuditScheduler:
@@ -112,6 +129,9 @@ class AuditScheduler:
         self.running = False
         self._stop_event = asyncio.Event()
         self.last_audit_time: datetime | None = None
+        # Gaps of the previous audit by (symbol, timeframe), so that the counter
+        # adds a gap once. A new leader starts empty and counts open gaps once.
+        self._open_gaps: dict[tuple[str, str], list[Any]] = {}
 
         # P2.1 consumer (#634): wire the audit cycle into the shared
         # subsystem-evaluator framework. The publisher is optional so the
@@ -301,6 +321,14 @@ class AuditScheduler:
                         symbol, timeframe, start, end
                     )
                     gaps_count = len(gaps)
+                    key = (symbol, timeframe)
+                    new_gaps = _new_gaps(gaps, self._open_gaps.get(key, []))
+                    self._open_gaps[key] = gaps
+                    # Also adds 0, so that the series exists before its first gap:
+                    # Prometheus does not see the first step of a new series.
+                    audit_gaps_detected.labels(symbol=symbol, timeframe=timeframe).inc(
+                        len(new_gaps)
+                    )
                     # Per #634: surface the worst (longest) gap so the
                     # cycle-level evaluator verdict carries the actionable
                     # summary, not just a count.
@@ -318,12 +346,9 @@ class AuditScheduler:
 
                     if gaps:
                         logger.warning(
-                            f"Found {gaps_count} gaps for {symbol} {timeframe}"
+                            f"Found {gaps_count} gaps for {symbol} {timeframe} "
+                            f"({len(new_gaps)} new)"
                         )
-                        # Update metrics
-                        audit_gaps_detected.labels(
-                            symbol=symbol, timeframe=timeframe
-                        ).inc(gaps_count)
 
                     # Detect duplicates
                     duplicates = await self.duplicate_detector.detect_duplicates(
