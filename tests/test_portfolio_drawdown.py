@@ -33,6 +33,7 @@ from data_manager.models.characterization import Characterization
 from data_manager.portfolio.drawdown_publisher import DrawdownBreachPublisher
 from data_manager.portfolio.drawdown_scheduler import DrawdownScheduler
 from data_manager.portfolio.drawdown_service import DrawdownResult, DrawdownService
+from tests.pnl_events_store import PnlEventsStore
 
 NOW = datetime(2026, 5, 21, 12, 0, tzinfo=UTC)
 
@@ -54,21 +55,9 @@ def _ev(
     }
 
 
-class _FakeCursor:
-    def __init__(self, docs):
-        self._docs = docs
-
-    def sort(self, *_args, **_kwargs):
-        return self
-
-    async def to_list(self, length=None):
-        return self._docs
-
-
 def _adapter_with_events(events):
-    """Build a stub MongoDB adapter that returns ``events`` for any find()."""
-    coll = MagicMock()
-    coll.find = MagicMock(return_value=_FakeCursor(events))
+    """Build a stub MongoDB adapter whose collections hold ``events``."""
+    coll = PnlEventsStore(events)
     db = MagicMock()
     db.__getitem__ = MagicMock(return_value=coll)
     adapter = MagicMock()
