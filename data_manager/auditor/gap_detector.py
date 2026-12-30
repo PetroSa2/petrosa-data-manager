@@ -234,7 +234,12 @@ class GapDetector:
             severity: Gap severity level
         """
         try:
-            if gap.duration_seconds < constants.MIN_AUTO_BACKFILL_GAP:
+            # A single missing candle is a gap (#1143): never require more than
+            # one candle interval, or 5m/15m/30m holes are never filled.
+            min_gap = min(
+                constants.MIN_AUTO_BACKFILL_GAP, parse_timeframe_to_seconds(timeframe)
+            )
+            if gap.duration_seconds < min_gap:
                 logger.debug(
                     "Skipping undersized backfill for %s %s: %ss",
                     symbol,

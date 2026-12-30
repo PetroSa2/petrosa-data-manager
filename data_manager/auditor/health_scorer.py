@@ -21,7 +21,11 @@ from data_manager.models.health import DataHealthMetrics
 from data_manager.observability.thin_data_evidence import (
     record_thin_data_consumer_error,
 )
-from data_manager.utils.time_utils import as_aware_utc, calculate_expected_records
+from data_manager.utils.time_utils import (
+    as_aware_utc,
+    calculate_expected_records,
+    closed_window_end,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +90,10 @@ class HealthScorer:
             DataHealthMetrics instance
         """
         try:
-            end = datetime.now(UTC)
+            now = datetime.now(UTC)
+            # Count closed candles only (#1143): the forming candle is not in
+            # the store yet, so a window ending at `now` always read one short.
+            end = closed_window_end(now, timeframe)
             start = end - timedelta(hours=lookback_hours)
 
             # Get actual record count
