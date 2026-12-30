@@ -139,10 +139,14 @@ class BackfillOrchestrator:
                         gaps_filled_auto_total.labels(
                             symbol=symbol, timeframe=timeframe
                         ).inc()
-                    elif fetched == 0 and not had_error:
-                        backfill_jobs_empty_total.labels(
-                            symbol=symbol, timeframe=timeframe
-                        ).inc()
+                    elif not had_error:
+                        # Fetched rows that all already exist (the inclusive
+                        # endTime returns the neighbour candle) fill nothing
+                        # either, so they count toward the cooldown (#1143).
+                        if fetched == 0:
+                            backfill_jobs_empty_total.labels(
+                                symbol=symbol, timeframe=timeframe
+                            ).inc()
                         record_empty_backfill(request)
             elif data_type == "funding":
                 await self._backfill_funding(job_id, symbol, start_time, end_time)
@@ -160,6 +164,9 @@ class BackfillOrchestrator:
         except Exception as e:
             logger.error(f"Error executing backfill job {job_id}: {e}", exc_info=True)
             await self.backfill_repo.update_status(job_id, "failed", error=str(e))
+        finally:
+            # Every exit frees the in-flight slot (#1143); no-op if already popped.
+            pop_auto_backfill(job_id)
 
     async def _backfill_candles(
         self,
@@ -215,7 +222,9 @@ class BackfillOrchestrator:
                     candles.append(candle)
 
                 # Insert via repository
-                inserted = await self.candle_repo.insert_batch(candles)
+                inserted = await self.candle_repo.insert_batch(
+                    candles, raise_on_error=True
+                )
                 total_fetched += len(candles)
                 total_inserted += inserted
 
