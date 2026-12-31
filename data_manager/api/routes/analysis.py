@@ -159,6 +159,10 @@ _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
         str(_LIVE_CLOSED_IDS_P95_SECONDS),
     )
 )
+# The background refresh waits longer (#1157): no caller waits on it, and the read (4,611 ids in 2.9 to 3.7 s on
+# 2026-12-31) has outgrown the request budget. The read runs on after a timeout either way, so this holds no connection
+# longer; it can only delay the next report of the refresh loop (300 s and 900 s intervals) by these seconds.
+_LIVE_CLOSED_IDS_REFRESH_TIMEOUT_SECONDS = max(10.0, _LIVE_CLOSED_IDS_TIMEOUT_SECONDS)
 # The last live closed-entry ids read in full (#955). A refresh that times out is finished in the background and a
 # failed one falls back to this copy while it is younger than the max age (a lot closed since then looks orphaned for
 # at most that long, and the response says so: overlay_source and overlay_age_seconds), so one slow Atlas read no longer drops the
@@ -2635,6 +2639,11 @@ async def compute_closed_rounds(
                 if live_task is None:
                     live_closed_entry_orders = live_read
                 else:
+                    live_budget = (
+                        _LIVE_CLOSED_IDS_REFRESH_TIMEOUT_SECONDS
+                        if source == "refresh"
+                        else _LIVE_CLOSED_IDS_TIMEOUT_SECONDS
+                    )
                     # One budget from the start of the live read, which runs beside the historic reads.
                     # shield: a timeout leaves the read running so it still refreshes the last-good copy.
                     try:
@@ -2642,8 +2651,7 @@ async def compute_closed_rounds(
                             asyncio.shield(live_task),
                             timeout=max(
                                 0.0,
-                                _LIVE_CLOSED_IDS_TIMEOUT_SECONDS
-                                - (monotonic() - live_started),
+                                live_budget - (monotonic() - live_started),
                             ),
                         )
                     except TimeoutError:
