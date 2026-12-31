@@ -9,13 +9,16 @@ import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import pytest_asyncio
+from mongomock_motor import AsyncMongoMockClient
 from pymongo.errors import NetworkTimeout
 
 import constants
 from data_manager.api.routes import analysis
+from data_manager.services.report_precompute import ReportPrecomputer
 
 NOW = datetime.now(UTC)
 
@@ -74,6 +77,8 @@ class _Connection:
         self.mysql.calls.append((str(statement), params))
         if self.mysql.error:
             raise self.mysql.error
+        if "ledger_exchange_positions_snapshot" in str(statement):
+            return _Result([])  # no exchange history: these rows are fills
         return _Result(self.mysql.rows)
 
 
@@ -121,7 +126,8 @@ class FakeCollection:
 
 
 def _fresh_snapshot():
-    return {"as_of_ms": int(NOW.timestamp() * 1000), "rows": []}
+    # The time of the call, not NOW: a full run can pass the 30 min snapshot limit after collection.
+    return {"as_of_ms": int(datetime.now(UTC).timestamp() * 1000), "rows": []}
 
 
 def _manager(collection, mysql):
@@ -354,6 +360,60 @@ async def test_missing_snapshot_is_reported_as_unavailable(monkeypatch):
     report = await analysis.compute_closed_rounds(_manager(collection, mysql), None, 30)
 
     assert report["orphan_overlay"] == "missing"
+
+
+@pytest.mark.asyncio
+async def test_failed_exchange_history_read_never_replaces_a_complete_report_1159(
+    monkeypatch,
+):
+    leg = {"symbol": "BTCUSDT", "position_side": "LONG", "quantity": 0.01}
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    history_down = False
+
+    def history(self):
+        if history_down:
+            raise RuntimeError("mysql gone away")
+        # The leg is gone from the second snapshot: a synthetic exit closes the round.
+        return {
+            "cut_over_ms": now_ms - 86_400_000,
+            "snapshots": [
+                {
+                    "as_of_ms": now_ms - 3_600_000,
+                    "rows": [{**leg, "mark_price": 51000.0}],
+                },
+                {"as_of_ms": now_ms - 60_000, "rows": []},
+            ],
+        }
+
+    repo = _repo_reads(closed=set)
+    monkeypatch.setattr(repo, "round_exchange_history", history)
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository", repo
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "apply")
+    manager = _manager(
+        FakeCollection(), FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    )
+    cache: Any = AsyncMongoMockClient()["live"]
+    precomputer = ReportPrecomputer(
+        SimpleNamespace(mongodb_adapter=SimpleNamespace(db=cache))
+    )
+
+    async def compute():
+        return await analysis.compute_closed_rounds(manager, None, 30)
+
+    await precomputer._refresh("rounds", compute)
+    history_down = True
+    failed = await compute()
+    await precomputer._refresh("rounds", compute)
+    served = await precomputer.get("rounds", window_days=30)
+
+    assert failed["status"] == "partial"
+    assert failed["orphan_overlay"] == "enabled"
+    assert failed["strategies"]["order_flow_imbalance"]["open_rounds"] == 1
+    assert served is not None
+    kept = served["strategies"]["order_flow_imbalance"]
+    assert (kept["closed_rounds"], kept["open_rounds"]) == (1, 0)
 
 
 @pytest.mark.asyncio

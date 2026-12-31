@@ -2561,6 +2561,7 @@ async def compute_closed_rounds(
     exchange = None
     closed_entry_orders: set[str] | None = None
     exchange_history: dict[str, Any] | None = None
+    exchange_history_failed = False
     overlay_inputs_partial = False
     overlay_inputs_missing = False
     overlay_last_good_age: float | None = None
@@ -2578,7 +2579,7 @@ async def compute_closed_rounds(
                 exchange_history = await asyncio.to_thread(repo.round_exchange_history)
             except Exception as exc:
                 logger.warning("rounds: exchange history unavailable: %s", exc)
-                exchange_history = None
+                exchange_history_failed = True
             finally:
                 record_report_stage(
                     "rounds",
@@ -2762,7 +2763,8 @@ async def compute_closed_rounds(
             source=source,
             scope=scope,
         )
-    if overlay_inputs_partial:
+    if overlay_inputs_partial or exchange_history_failed:
+        # Without the history the synthetic exits are missing, so closed rounds count as open again.
         report["status"] = "partial"
     if overlay_last_good_age is not None:
         # Additive: absent means the live read was fresh.
