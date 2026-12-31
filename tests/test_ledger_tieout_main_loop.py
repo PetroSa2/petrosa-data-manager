@@ -30,9 +30,13 @@ class _LoopBoundCursor:
 
 
 def _mongo(loop, rows_by_collection):
+    def aggregated(rows):
+        chunk = "".join(f"{row['entry_order_id']}\n" for row in rows)
+        return [{"count": len(rows), "chunks": [chunk]}]
+
     collections = {
         name: SimpleNamespace(
-            find=lambda *_a, _rows=rows: _LoopBoundCursor(loop, _rows)
+            aggregate=lambda *_a, _rows=rows: _LoopBoundCursor(loop, aggregated(_rows))
         )
         for name, rows in rows_by_collection.items()
     }
