@@ -7,7 +7,10 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-from data_manager.services.fill_dedupe import drop_order_level_fills
+from data_manager.services.fill_dedupe import (
+    drop_order_level_fills,
+    drop_repeated_closes,
+)
 from data_manager.services.pnl_calculator import CLOSE_EVENT_TYPES, PnlCalculator
 from data_manager.services.round_book import _when, replay_book
 
@@ -95,9 +98,9 @@ def build_strategy_performance(
 
     result: list[dict[str, Any]] = []
     for strategy_id, strategy_rows in sorted(grouped.items()):
-        close_rows = [
-            row for row in strategy_rows if row.get("event_type") in CLOSE_EVENT_TYPES
-        ]
+        close_rows = drop_repeated_closes(
+            [row for row in strategy_rows if row.get("event_type") in CLOSE_EVENT_TYPES]
+        )
         realized = 0.0
         wins = 0
         losses = 0
