@@ -179,7 +179,7 @@ pandas==3.1.2
     # via petrosa-data-manager-client
 petrosa-contracts==0.2.0
     # via petrosa-data-manager-client
-petrosa-otel==1.2.1
+petrosa-otel==1.2.2
     # via petrosa-data-manager-client
 prometheus-client==0.26.0
     # via petrosa-data-manager-client
