@@ -18,7 +18,7 @@ from data_manager.consumer.execution_events_consumer import (
     ExecutionEventsRecopy,
 )
 from data_manager.models.execution_event import ExecutionEvent
-from data_manager.services.fill_dedupe import execution_event_id
+from data_manager.services.fill_dedupe import drop_repeated_closes, execution_event_id
 from data_manager.services.strategy_performance import build_strategy_performance
 
 T0 = datetime(2026, 12, 31, 12, tzinfo=UTC)
@@ -214,6 +214,49 @@ async def test_two_reloaded_positions_on_one_order_give_two_events(stores):
         "700:9002:position_closed",
     ]
     assert sorted(stores.mysql) == sorted(stores.mongo)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [1, -1])
+async def test_two_exits_after_a_restart_are_two_events(stores, order):
+    """Two positions on one side, each with its own exit order (petrosa-tradeengine#1028).
+
+    The rows are as tradeengine sends them once a reloaded strategy position keeps its ``position_id``: both
+    copies name the position, and the exchange copy carries the exit order that closed it.
+    """
+    events = []
+    for number, exit_order, pnl in ((1, "801", 10.0), (2, "802", 5.0)):
+        for body in _copies(number, restarted=False, order_id=exit_order):
+            events.append({**body, "exit_order_id": exit_order, "pnl": pnl})
+    await stores.deliver(*events[::order])
+    assert sorted(stores.mongo) == [
+        "801:9001:position_closed",
+        "802:9002:position_closed",
+    ]
+    assert sorted(stores.mysql) == sorted(stores.mongo)
+    for rows in (stores.mongo.values(), stores.mysql.values()):
+        report = _performance(rows)
+        assert report["realized_pnl_usd"] == pytest.approx(15.0)
+        assert report["trade_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_old_row_without_an_entry_order_id_matches_on_the_position(stores):
+    """The old row's best id is the position, the arriving copy's is the entry order: any shared id counts."""
+    old = stores.store_old(_close("pos-a", entry_order_id=None))
+    await stores.deliver(_close("pos-a"))
+    assert stores.mongo == {OLD_ID: old}
+    assert stores.mysql == {}
+
+
+def test_a_dropped_row_still_joins_a_later_one():
+    """The second row is dropped, but it is the only link between the first and the third."""
+    rows = [
+        _close(None, entry_order_id="e1"),
+        _close("p1", entry_order_id="e1"),
+        _close("p1", entry_order_id=None),
+    ]
+    assert drop_repeated_closes(rows) == rows[:1]
 
 
 @pytest.mark.asyncio
