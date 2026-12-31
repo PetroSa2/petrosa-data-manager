@@ -1,10 +1,12 @@
 import asyncio
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from mongomock_motor import AsyncMongoMockClient
 
 from data_manager.api.routes.analysis import (
     REGIME_DOC_PROJECTION,
@@ -14,7 +16,10 @@ from data_manager.api.routes.analysis import (
 )
 from data_manager.consumer.execution_events_consumer import ExecutionEventsConsumer
 from data_manager.models.execution_event import ExecutionEvent
-from data_manager.services.report_precompute import ReportPrecomputer
+from data_manager.services.report_precompute import (
+    ReportPrecomputer,
+    report_age_seconds,
+)
 from data_manager.services.slippage_report import build_report as build_slippage_report
 
 
@@ -117,7 +122,8 @@ async def test_precomputer_refreshes_each_report_with_explicit_defaults(monkeypa
     monkeypatch.setattr(
         analysis, "compute_slippage_by_regime", AsyncMock(return_value={})
     )
-    monkeypatch.setattr(analysis, "compute_closed_rounds", AsyncMock(return_value={}))
+    rounds = AsyncMock(return_value={})
+    monkeypatch.setattr(analysis, "compute_closed_rounds", rounds)
     monkeypatch.setattr(risk, "compute_risk_inputs", AsyncMock(return_value={}))
 
     task = asyncio.create_task(precomputer._run())
@@ -131,6 +137,8 @@ async def test_precomputer_refreshes_each_report_with_explicit_defaults(monkeypa
         "rounds:window_days=30",
         "risk_inputs:window_days=30",
     }
+    # Only source="refresh" gets the longer wait for the live closed ids read (#1157).
+    rounds.assert_awaited_once_with(manager, None, 30, source="refresh")
 
 
 @pytest.mark.asyncio
@@ -429,7 +437,6 @@ async def test_cold_miss_single_flight_computes_once():
 def _seed_candles(monkeypatch, symbol: str = "BTCUSDT") -> None:
     """Seed one pair with daily and hourly candles so the risk inputs are non-empty."""
     import math
-    from datetime import timedelta
 
     from data_manager.db.repositories import CandleRepository
 
@@ -883,3 +890,107 @@ async def test_a_cached_row_without_a_datetime_age_is_stale_not_fresh():
     ).get("rounds", window_days=30)
     assert served["metadata"]["stale"] is True
     assert served["metadata"]["age_seconds"] is None
+
+
+def _rounds_row(status, age_seconds, **extra):
+    body = {"marker": "stored", **extra} | ({"status": status} if status else {})
+    return {
+        "body": body,
+        "computed_at": datetime.now(UTC) - timedelta(seconds=age_seconds),
+    }
+
+
+def _partial_rounds():
+    return {"marker": "new", "status": "partial"}
+
+
+def _missing_overlay_rounds():
+    return {"marker": "new", "orphan_overlay": "missing"}
+
+
+def _precomputer_on_mongomock() -> tuple[ReportPrecomputer, Any]:
+    collection: Any = AsyncMongoMockClient()["live"]["report_cache"]
+    manager = SimpleNamespace(mongodb_adapter=FakeMongo(collection))
+    return ReportPrecomputer(manager), collection
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incomplete", [_partial_rounds, _missing_overlay_rounds])
+@pytest.mark.parametrize(
+    ("status", "age_seconds", "extra", "stored"),
+    [
+        (None, 1200, {}, "stored"),
+        (None, 4 * 3600 - 60, {}, "stored"),
+        (None, None, {}, "new"),
+        ("partial", 1200, {}, "new"),
+        (None, 1200, {"orphan_overlay": "missing"}, "new"),
+        (None, 4 * 3600 + 60, {}, "new"),
+    ],
+    ids=[
+        "complete",
+        "complete-just-under-4h",
+        "no-row",
+        "partial-row",
+        "missing-row",
+        "complete-just-over-4h",
+    ],
+)
+async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
+    status, age_seconds, extra, stored, incomplete, caplog
+):
+    precomputer, collection = _precomputer_on_mongomock()
+    if age_seconds is not None:
+        # Built here, not in the parameter list: a full run reaches this test many minutes after collection.
+        row = _rounds_row(status, age_seconds, **extra)
+        await collection.insert_one({"_id": "rounds:window_days=30", **row})
+
+    async def compute():
+        return incomplete()
+
+    await precomputer._refresh("rounds", compute)
+    # Read before get(), which sets the gauge itself.
+    gauge = report_age_seconds.labels(report="rounds")._value.get()
+    served = await precomputer.get("rounds", window_days=30)
+
+    assert served["marker"] == stored
+    kept = stored == "stored"
+    assert (gauge >= 1200) is kept
+    assert ("incomplete report not stored" in caplog.text) is kept
+    assert (served["metadata"]["age_seconds"] >= 1200) is kept
+    assert await collection.count_documents({}) == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_cold_compute_serves_the_complete_report_stored_meanwhile_1159():
+    precomputer, _ = _precomputer_on_mongomock()
+
+    async def compute():
+        await precomputer._put("rounds", {"marker": "leader"}, window_days=30)
+        return _partial_rounds()
+
+    served = await precomputer.get_or_compute("rounds", compute, window_days=30)
+
+    assert served["marker"] == "leader"
+
+
+@pytest.mark.asyncio
+async def test_complete_report_stored_just_before_the_partial_write_is_kept_1159():
+    """Pod A finds no complete row, pod B stores one, then A writes its partial one."""
+    pod_a, collection = _precomputer_on_mongomock()
+    key = "rounds:window_days=30"
+    complete = {"_id": key, **_rounds_row(None, 60)}
+
+    class PodBWritesFirst:
+        find_one = collection.find_one
+
+        async def replace_one(self, *args, **kwargs):
+            await collection.insert_one(complete)
+            return await collection.replace_one(*args, **kwargs)
+
+    pod_a.db_manager = SimpleNamespace(mongodb_adapter=FakeMongo(PodBWritesFirst()))
+    assert await pod_a.get("rounds", window_days=30) is None
+    await pod_a._put("rounds", _partial_rounds(), window_days=30)
+
+    served = await pod_a.get("rounds", window_days=30)
+    assert served["marker"] == "stored"
+    assert served["metadata"]["age_seconds"] >= 60

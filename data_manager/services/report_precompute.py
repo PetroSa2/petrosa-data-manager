@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 
 from prometheus_client import Gauge, Histogram
+from pymongo.errors import DuplicateKeyError
 
 import constants
 
 logger = logging.getLogger(__name__)
 REPORT_CACHE = "report_cache"
+# A complete rounds report up to this old is not replaced by an incomplete one. The CIO drops a report at 6 h
+# (cio/core/report_freshness.py, DEFAULT_MAX_AGE_SECONDS) and keeps each fetched one for 1 h before it asks again
+# (cio/core/context_builder.py, _commit_report): 4 h + 15 min refresh + 1 h cache = 5 h 15 min, below 6 h.
+_COMPLETE_ROUNDS_MAX_AGE_SECONDS = 4 * 3600.0
 report_age_seconds = Gauge(
     "data_manager_report_age_seconds",
     "Age of the latest precomputed report",
@@ -40,6 +45,11 @@ def record_report_stage(
     report_stage_seconds.labels(report=report, stage=stage, source=source).observe(
         max(0.0, duration)
     )
+
+
+def _rounds_incomplete(body: dict[str, Any]) -> bool:
+    """A read behind the report failed: ``missing`` is a failed historic overlay read, which leaves no status."""
+    return body.get("status") == "partial" or body.get("orphan_overlay") == "missing"
 
 
 def cache_key(report: str, **params: Any) -> str:
@@ -148,15 +158,32 @@ class ReportPrecomputer:
         record_report_stage(
             report, "serialize", monotonic() - serialize_started, source=source
         )
-        await self.collection.replace_one(
-            {"_id": cache_key(report, **params)},
-            {
-                "_id": cache_key(report, **params),
-                "body": prepared_body,
-                "computed_at": computed_at,
-            },
-            upsert=True,
-        )
+        key = cache_key(report, **params)
+        query: dict[str, Any] = {"_id": key}
+        if report == "rounds" and _rounds_incomplete(body):
+            # One atomic write, for every caller and pod: a recent complete row does not match, so the upsert tries
+            # to insert a second row with its _id and the server refuses it.
+            oldest_kept = computed_at - timedelta(
+                seconds=_COMPLETE_ROUNDS_MAX_AGE_SECONDS
+            )
+            query["$or"] = [
+                {"body.status": "partial"},
+                {"body.orphan_overlay": "missing"},
+                {"computed_at": {"$lt": oldest_kept}},
+            ]
+        try:
+            await self.collection.replace_one(
+                query,
+                {"_id": key, "body": prepared_body, "computed_at": computed_at},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            logger.warning(
+                "incomplete report not stored, keeping the stored one: report=%s",
+                report,
+            )
+            await self.get(report, **params)  # sets the age gauge to its true age
+            return
         report_age_seconds.labels(report=report).set(0)
 
     def _interval(self, report: str) -> int:
