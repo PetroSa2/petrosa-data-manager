@@ -159,8 +159,8 @@ _LIVE_CLOSED_IDS_TIMEOUT_SECONDS = float(
         str(_LIVE_CLOSED_IDS_P95_SECONDS),
     )
 )
-# The background refresh waits longer (#1157): no caller waits on it, and the read (4,611 ids in 2.9 to 3.7 s on
-# 2026-12-31) has outgrown the request budget. The read runs on after a timeout either way, so this holds no connection
+# The background refresh waits longer (#1157): no caller waits on it, and a slow link can push the read past the
+# request budget. The read runs on after a timeout either way, so this holds no connection
 # longer; it can only delay the next report of the refresh loop (300 s and 900 s intervals) by these seconds.
 _LIVE_CLOSED_IDS_REFRESH_TIMEOUT_SECONDS = max(10.0, _LIVE_CLOSED_IDS_TIMEOUT_SECONDS)
 # The last live closed-entry ids read in full (#955). A refresh that times out is finished in the background and a
@@ -168,7 +168,10 @@ _LIVE_CLOSED_IDS_REFRESH_TIMEOUT_SECONDS = max(10.0, _LIVE_CLOSED_IDS_TIMEOUT_SE
 # at most that long, and the response says so: overlay_source and overlay_age_seconds), so one slow Atlas read no longer drops the
 # overlay (status partial). shortcut: process-local, so each pod warms its own copy; upgrade to a shared cache if
 # pods multiply.
-_LIVE_CLOSED_IDS_MAX_AGE_SECONDS = 600.0
+# The age bound is the rounds refresh interval plus 300 s (#1159): a pass reads again only after the interval plus the
+# time of its other reports, so a shorter bound expires the copy before one missed read can be covered. The cost: a lot
+# closed since the copy was read looks orphaned for up to that long.
+_LIVE_CLOSED_IDS_MAX_AGE_SECONDS = constants.REPORT_SLIPPAGE_INTERVAL_SECONDS + 300.0
 _live_closed_last_good: tuple[float, set[str]] | None = None
 # A copy younger than this is served without a new read (#999): the 3201-id read ran on every request and lost its 3 s
 # budget to event-loop lag about 3 times an hour per pod. Older copies are refreshed on the request as before.

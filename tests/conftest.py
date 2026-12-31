@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 os.environ.setdefault("DEPLOYMENT_TIER", "qa")
 
 import pytest
+from mongomock import aggregate as mongomock_aggregate
 
 import constants
 
@@ -24,6 +25,30 @@ def pytest_configure(config):
     os.environ["OTEL_NO_AUTO_INIT"] = "1"
     os.environ["OTEL_SDK_DISABLED"] = "true"
     os.environ["DEPLOYMENT_TIER"] = "qa"
+
+
+_mongomock_array_operator = mongomock_aggregate._Parser._handle_array_operator
+
+
+def _array_operator_for_live_ids(parser, operator, value):
+    if operator == "$range":
+        return list(range(*(parser.parse(item) for item in value)))
+    if operator == "$reduce":
+        result = parser.parse(value["initialValue"])
+        for item in parser.parse(value["input"]):
+            result = mongomock_aggregate._Parser(
+                parser._doc_dict,
+                dict(parser._user_vars, value=result, this=item),
+                ignore_missing_keys=parser._ignore_missing_keys,
+            ).parse(value["in"])
+        return result
+    if operator == "$slice":  # mongomock takes the start literally, not "$$start"
+        value = [value[0], parser.parse(value[1]), *value[2:]]
+    return _mongomock_array_operator(parser, operator, value)
+
+
+# mongomock lacks $range, $reduce and a variable $slice start, which the live closed ids read uses (#1159).
+mongomock_aggregate._Parser._handle_array_operator = _array_operator_for_live_ids
 
 
 @pytest.fixture(autouse=True)

@@ -14,6 +14,8 @@ import constants
 
 logger = logging.getLogger(__name__)
 REPORT_CACHE = "report_cache"
+# A complete rounds report up to this old is not replaced by an incomplete one (24 h, like the scoped rounds cache).
+_COMPLETE_ROUNDS_MAX_AGE_SECONDS = 86400.0
 report_age_seconds = Gauge(
     "data_manager_report_age_seconds",
     "Age of the latest precomputed report",
@@ -40,6 +42,11 @@ def record_report_stage(
     report_stage_seconds.labels(report=report, stage=stage, source=source).observe(
         max(0.0, duration)
     )
+
+
+def _rounds_incomplete(body: dict[str, Any]) -> bool:
+    """A read behind the report failed: ``missing`` is a failed historic overlay read, which leaves no status."""
+    return body.get("status") == "partial" or body.get("orphan_overlay") == "missing"
 
 
 def cache_key(report: str, **params: Any) -> str:
@@ -131,6 +138,19 @@ class ReportPrecomputer:
         **params: Any,
     ) -> None:
         from data_manager.db.mongodb_adapter import MongoDBAdapter
+
+        # Guarded here, not in _refresh: a slow cold compute can end incomplete after a complete report was stored.
+        if report == "rounds" and _rounds_incomplete(body):
+            kept = await self.get(report, **params)
+            if kept is not None and not _rounds_incomplete(kept):
+                age = kept["metadata"]["age_seconds"]
+                if age is not None and age <= _COMPLETE_ROUNDS_MAX_AGE_SECONDS:
+                    logger.warning(
+                        "incomplete report not stored, keeping the complete one: report=%s age_seconds=%.0f",
+                        report,
+                        age,
+                    )
+                    return
 
         computed_at = datetime.now(UTC)
         body = dict(body)

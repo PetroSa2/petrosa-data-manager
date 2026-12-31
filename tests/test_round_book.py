@@ -1,5 +1,6 @@
 """Every fill ends in a closed round, the open round or an explicit unattributed bucket (dm#537)."""
 
+import asyncio
 import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mongomock_motor import AsyncMongoMockClient
 from pymongo.errors import NetworkTimeout
 
 from data_manager.maintenance import round_report
@@ -1640,86 +1642,100 @@ def test_hedge_fifo_fuzz_matches_the_independent_leg_model(seed):
 # ----------------------------------------------------------------------------------------------
 # dm#603 F1: the closed entry order ids come from the LIVE Mongo position stores too
 # ----------------------------------------------------------------------------------------------
-class _FakeCursor:
-    def __init__(self, rows):
-        self.rows = rows
-        self.limit_value = None
-        self.batch_size_value = None
+def _live_repo(positions=(), strategy_positions=()):
+    """A repository over in-memory position stores that run the real aggregation."""
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
 
-    def limit(self, value):
-        self.limit_value = value
-        return self
+    db = AsyncMongoMockClient()["live"]
+    stores = {"positions": positions, "strategy_positions": strategy_positions}
 
-    def batch_size(self, value):
-        self.batch_size_value = value
-        return self
+    async def seed():
+        for name, rows in stores.items():
+            if rows:
+                await db[name].insert_many([dict(row) for row in rows])
+        return LedgerRepository(None, SimpleNamespace(db=db))
 
-    async def to_list(self, length=None):
-        return list(self.rows[:length] if length is not None else self.rows)
-
-
-class _FakeCollection:
-    def __init__(self, rows):
-        self.rows = rows
-        self.calls = []
-        self.cursor = None
-
-    def find(self, query, projection=None):
-        self.calls.append((query, projection))
-        self.cursor = _FakeCursor(self.rows)
-        return self.cursor
-
-
-class _StatusFilteringCollection:
-    """Honours the Mongo ``status`` ``$in`` filter so a real-exit ``closed`` row can be shown excluded."""
-
-    def __init__(self, rows):
-        self.rows = rows
-        self.calls = []
-        self.cursors = []
-
-    def find(self, query, projection=None):
-        self.calls.append((query, projection))
-        cursor = _FakeCursor(
-            [row for row in self.rows if row.get("status") == query["status"]]
-        )
-        self.cursors.append(cursor)
-        return cursor
+    return seed()
 
 
 @pytest.mark.asyncio
 async def test_live_closed_entry_order_ids_read_both_mongo_position_stores():
     from data_manager.db.repositories.ledger_repository import (
         EXTERNAL_CLOSE_POSITION_STATUSES,
-        LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT,
-        LedgerRepository,
     )
 
-    positions = _FakeCollection([{"entry_order_id": "p1"}, {"entry_order_id": 42}])
-    strategy_positions = _FakeCollection(
-        [{"entry_order_id": "sp1"}, {"entry_order_id": None}, {}]
-    )
-    repo = LedgerRepository(
-        None,
-        SimpleNamespace(
-            db={"positions": positions, "strategy_positions": strategy_positions}
-        ),
+    ghost = {"status": "closed_externally"}
+    repo = await _live_repo(
+        positions=[
+            {**ghost, "entry_order_id": "p1"},
+            {"status": "reconciled_to_exchange", "entry_order_id": 42},
+            {"status": "closed", "entry_order_id": "real-exit"},
+        ],
+        strategy_positions=[
+            {**ghost, "entry_order_id": "sp1"},
+            {**ghost, "entry_order_id": None},
+            ghost,
+        ],
     )
     assert await repo.live_closed_entry_order_ids() == {"p1", "42", "sp1"}
     assert EXTERNAL_CLOSE_POSITION_STATUSES == (
         "closed_externally",
         "reconciled_to_exchange",
     )
-    assert "closed" not in EXTERNAL_CLOSE_POSITION_STATUSES
-    for collection in (positions, strategy_positions):
-        # One flat equality per status, never a $in (#955).
-        assert [query for query, _ in collection.calls] == [
-            {"status": status, "entry_order_id": {"$ne": None}}
-            for status in EXTERNAL_CLOSE_POSITION_STATUSES
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_keep_every_id_across_chunks_1159():
+    from data_manager.db.repositories.ledger_repository import (
+        LIVE_CLOSED_ENTRY_ORDER_IDS_CHUNK_SIZE,
+    )
+
+    expected = {
+        f"id-{n}" for n in range(2 * LIVE_CLOSED_ENTRY_ORDER_IDS_CHUNK_SIZE + 1)
+    }
+    repo = await _live_repo(
+        positions=[
+            {"status": "closed_externally", "entry_order_id": i} for i in expected
         ]
-        assert all(p == {"entry_order_id": 1, "_id": 0} for _, p in collection.calls)
-        assert collection.cursor.limit_value <= LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
-        assert collection.cursor.batch_size_value == 5000
+    )
+    assert await repo.live_closed_entry_order_ids() == expected
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_start_all_status_reads_together_1159():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    queries = []
+    all_started = asyncio.Event()
+
+    class Cursor:
+        async def to_list(self, length=None):
+            await all_started.wait()
+            return []
+
+    class Collection:
+        def aggregate(self, pipeline):
+            queries.append(pipeline[0]["$match"])
+            return self._cursor()
+
+        def _cursor(self):
+            if len(queries) == 4:
+                all_started.set()
+            return Cursor()
+
+    repo = LedgerRepository(
+        None,
+        SimpleNamespace(
+            db={"positions": Collection(), "strategy_positions": Collection()}
+        ),
+    )
+    # A sequential loop never starts the second read, so the first one never returns.
+    assert await asyncio.wait_for(repo.live_closed_entry_order_ids(), 1) == set()
+    # One flat equality per status, never a $in (#955).
+    assert [query["status"] for query in queries] == [
+        "closed_externally",
+        "reconciled_to_exchange",
+    ] * 2
 
 
 @pytest.mark.asyncio
@@ -1729,18 +1745,14 @@ async def test_live_closed_entry_order_ids_reject_an_unbounded_result():
         LedgerRepository,
     )
 
-    rows = [
-        {"entry_order_id": str(index)}
-        for index in range(LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1)
-    ]
+    class Cursor:
+        async def to_list(self, length=None):
+            return [{"count": LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1, "chunks": []}]
+
+    collection = SimpleNamespace(aggregate=lambda pipeline: Cursor())
     repo = LedgerRepository(
         None,
-        SimpleNamespace(
-            db={
-                "positions": _FakeCollection(rows),
-                "strategy_positions": _FakeCollection([]),
-            }
-        ),
+        SimpleNamespace(db={"positions": collection, "strategy_positions": collection}),
     )
     with pytest.raises(RuntimeError, match="exceeded"):
         await repo.live_closed_entry_order_ids()
@@ -1748,20 +1760,12 @@ async def test_live_closed_entry_order_ids_reject_an_unbounded_result():
 
 @pytest.mark.asyncio
 async def test_live_closed_ids_drop_real_exits_but_keep_ghost_and_reconciler_closes():
-    from data_manager.db.repositories.ledger_repository import LedgerRepository
-
-    positions = _StatusFilteringCollection(
-        [
+    repo = await _live_repo(
+        positions=[
             {"entry_order_id": "real-exit", "status": "closed"},
             {"entry_order_id": "ghost", "status": "closed_externally"},
             {"entry_order_id": "reconciled", "status": "reconciled_to_exchange"},
         ]
-    )
-    repo = LedgerRepository(
-        None,
-        SimpleNamespace(
-            db={"positions": positions, "strategy_positions": _FakeCollection([])}
-        ),
     )
     assert await repo.live_closed_entry_order_ids() == {"ghost", "reconciled"}
 
@@ -2256,29 +2260,24 @@ def test_independent_fifo_model_matches_monotonic_snapshot_exits():
 async def test_live_closed_entry_order_ids_limit_counts_rows_across_statuses(
     monkeypatch,
 ):
-    """#955: two reads per store (one per status) share one row cap, so splitting by status cannot lift it."""
+    """#955: the status reads share one row cap, so splitting by status cannot lift it."""
     from data_manager.db.repositories import ledger_repository
-    from data_manager.db.repositories.ledger_repository import LedgerRepository
 
     monkeypatch.setattr(ledger_repository, "LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT", 3)
-    positions = _StatusFilteringCollection(
-        [
+    repo = await _live_repo(
+        positions=[
             {"status": "closed_externally", "entry_order_id": "a"},
             {"status": "closed_externally", "entry_order_id": "b"},
             {"status": "reconciled_to_exchange", "entry_order_id": "c"},
             {"status": "reconciled_to_exchange", "entry_order_id": "d"},
         ]
     )
-    repo = LedgerRepository(
-        None,
-        SimpleNamespace(
-            db={"positions": positions, "strategy_positions": _FakeCollection([])}
-        ),
-    )
     with pytest.raises(RuntimeError, match="exceeded 3 rows"):
         await repo.live_closed_entry_order_ids()
-    # The second read asks for no more than what is left of the cap, plus the sentinel row.
-    assert positions.cursors[1].limit_value == 2
+    # The server stops at the limit too: it never collects more than it was asked for.
+    pipeline = ledger_repository._live_closed_ids_pipeline("closed_externally", 1)
+    [result] = await repo.mongodb.db["positions"].aggregate(pipeline).to_list(length=1)
+    assert result["count"] == 1
 
 
 def test_round_rows_carry_the_known_values_of_a_hedge_mode_round():

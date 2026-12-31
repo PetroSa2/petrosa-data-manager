@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 from pymongo.errors import NetworkTimeout
 
+import constants
 from data_manager.api.routes import analysis
 
 NOW = datetime.now(UTC)
@@ -554,19 +555,13 @@ class _SlowLiveMongo:
             def __init__(self, delay):
                 self.delay = delay
 
-            def limit(self, _value):
-                return self
-
-            def batch_size(self, _value):
-                return self
-
             async def to_list(self, length=None):
                 await asyncio.sleep(self.delay)
-                return [{"entry_order_id": "o1"}]
+                return [{"count": 1, "chunks": ["o1\n"]}]
 
         class _Collection:
-            def find(self, query, projection=None):
-                mongo.queries.append((name, query))
+            def aggregate(self, pipeline):
+                mongo.queries.append((name, pipeline[0]["$match"]))
                 return _Cursor(mongo.delays.pop(0) if mongo.delays else 0.0)
 
         return _Collection()
@@ -666,6 +661,31 @@ async def test_failed_refresh_serves_the_last_good_ids_and_marks_the_copy(monkey
 
 
 @pytest.mark.asyncio
+async def test_copy_from_the_last_refresh_pass_still_covers_a_missed_read_1159(
+    monkeypatch,
+):
+    async def live(self):
+        raise NetworkTimeout("live read timed out")
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _closed_only_in_live_repo(live),
+    )
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    analysis._live_closed_last_good = (
+        analysis.monotonic() - constants.REPORT_SLIPPAGE_INTERVAL_SECONDS - 1,
+        {"o1"},
+    )
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30
+    )
+
+    assert report["orphan_overlay"] == "enabled"
+    assert report["overlay_source"] == "last_good"
+
+
+@pytest.mark.asyncio
 async def test_last_good_copy_older_than_the_max_age_is_not_served(monkeypatch):
     async def live(self):
         raise NetworkTimeout("live read timed out")
@@ -684,7 +704,10 @@ async def test_last_good_copy_older_than_the_max_age_is_not_served(monkeypatch):
         _manager(FakeCollection(), mysql), None, 30
     )
 
-    assert analysis._LIVE_CLOSED_IDS_MAX_AGE_SECONDS <= 900
+    assert (
+        analysis._LIVE_CLOSED_IDS_MAX_AGE_SECONDS
+        == constants.REPORT_SLIPPAGE_INTERVAL_SECONDS + 300
+    )
     assert report["orphan_overlay"] == "partial"
     assert report["status"] == "partial"
     assert "overlay_source" not in report
@@ -932,6 +955,10 @@ async def test_only_the_refresh_waits_past_the_request_budget_for_the_live_read_
     assert report["orphan_overlay"] == overlay
     assert (report.get("status") == "partial") is (source == "on_demand")
     assert "overlay_source" not in report
+
+
+def test_refresh_budget_for_the_live_read_stays_at_least_10_seconds_1159():
+    assert analysis._LIVE_CLOSED_IDS_REFRESH_TIMEOUT_SECONDS >= 10.0
 
 
 def test_live_closed_ids_budget_covers_the_measured_reads():

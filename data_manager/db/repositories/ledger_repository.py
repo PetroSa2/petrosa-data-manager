@@ -136,8 +136,8 @@ CLOSED_POSITION_STATUSES = ("closed", "closed_externally", "reconciled_to_exchan
 EXTERNAL_CLOSE_POSITION_STATUSES = ("closed_externally", "reconciled_to_exchange")
 # Bound the live overlay read and leave one sentinel row to detect truncation.
 LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT = 100_000
-# 400 meant one round trip per 400 ids on the primary client that also carries the position writes (#968).
-LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE = 5000
+# Ids per text chunk of the live read: joining all of them in one $reduce copies quadratically on the server.
+LIVE_CLOSED_ENTRY_ORDER_IDS_CHUNK_SIZE = 500
 #: Open row quantity and exchange quantity are tied within this difference.
 QUANTITY_TOLERANCE = Decimal("0.000000001")
 
@@ -152,6 +152,42 @@ def _naive_utc(value: datetime | str) -> datetime:
     if value.tzinfo is None:
         return value
     return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def _live_closed_ids_pipeline(status: str, limit: int) -> list[dict[str, Any]]:
+    """Count and ids of one status, the ids newline-terminated and joined into text chunks.
+
+    The transfer dominates this read, not the query (#1159), so the ids travel in as few bytes as possible.
+    shortcut: the time grows with the stored closes; replace it with an incremental read near 9,000 ids (about 2 s).
+    """
+    chunk_size = LIVE_CLOSED_ENTRY_ORDER_IDS_CHUNK_SIZE
+    chunk = {
+        "$reduce": {
+            "input": {"$slice": ["$ids", "$$start", chunk_size]},
+            "initialValue": "",
+            "in": {"$concat": ["$$value", "$$this", "\n"]},
+        }
+    }
+    return [
+        # One flat equality (a prefix of the (status, entry_order_id) index, so the read is covered by the index),
+        # not a $in: a $in over an unindexed field scanned the whole collection (#955).
+        {"$match": {"status": status, "entry_order_id": {"$ne": None}}},
+        {"$limit": limit},
+        {"$group": {"_id": None, "ids": {"$push": {"$toString": "$entry_order_id"}}}},
+        {
+            "$project": {
+                "_id": 0,
+                "count": {"$size": "$ids"},
+                "chunks": {
+                    "$map": {
+                        "input": {"$range": [0, {"$size": "$ids"}, chunk_size]},
+                        "as": "start",
+                        "in": chunk,
+                    }
+                },
+            }
+        },
+    ]
 
 
 class LedgerRepository(BaseRepository):
@@ -1047,34 +1083,33 @@ class LedgerRepository(BaseRepository):
         """
         if self.mongodb is None:
             raise RuntimeError("MongoDB is not available")
-        ids: set[str] = set()
         read_limit = LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
         started = monotonic()
+        reads = [
+            (collection, status)
+            for collection in ("positions", "strategy_positions")
+            for status in EXTERNAL_CLOSE_POSITION_STATUSES
+        ]
+        # Started together: an empty read still takes a full round trip (#1159).
+        results = await asyncio.gather(
+            *(
+                self.mongodb.db[collection]
+                .aggregate(_live_closed_ids_pipeline(status, read_limit))
+                .to_list(length=1)
+                for collection, status in reads
+            )
+        )
+        ids: set[str] = set()
         row_counts: dict[str, int] = {}
-        for collection in ("positions", "strategy_positions"):
-            # One flat equality per status (a prefix of the (status, entry_order_id) index, so the read is covered
-            # by the index), not a $in: a $in over an unindexed field scanned the whole collection (#955).
-            collected = 0
-            for status in EXTERNAL_CLOSE_POSITION_STATUSES:
-                cursor = self.mongodb.db[collection].find(
-                    {"status": status, "entry_order_id": {"$ne": None}},
-                    {"entry_order_id": 1, "_id": 0},
-                )
-                rows = await (
-                    cursor.limit(read_limit - collected)
-                    .batch_size(LIVE_CLOSED_ENTRY_ORDER_IDS_BATCH_SIZE)
-                    .to_list(length=read_limit - collected)
-                )
-                collected += len(rows)
-                row_counts[f"{collection}.{status}"] = len(rows)
-                if collected > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
-                    raise RuntimeError(
-                        f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"
-                    )
-                for row in rows:
-                    entry_order_id = row.get("entry_order_id")
-                    if entry_order_id is not None:
-                        ids.add(str(entry_order_id))
+        for (collection, status), result in zip(reads, results, strict=True):
+            # No matching row means no $group document at all.
+            row_counts[f"{collection}.{status}"] = result[0]["count"] if result else 0
+            for chunk in result[0]["chunks"] if result else ():
+                ids.update(chunk.split("\n")[:-1])
+        if sum(row_counts.values()) > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
+            raise RuntimeError(
+                f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"
+            )
         # WARNING because production runs at that level: this is the only record of the read's real size and time.
         logger.warning(
             "live closed entry order ids read: %d ids in %.2fs (rows %s)",

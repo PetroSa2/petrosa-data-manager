@@ -1,6 +1,6 @@
 import asyncio
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -117,7 +117,8 @@ async def test_precomputer_refreshes_each_report_with_explicit_defaults(monkeypa
     monkeypatch.setattr(
         analysis, "compute_slippage_by_regime", AsyncMock(return_value={})
     )
-    monkeypatch.setattr(analysis, "compute_closed_rounds", AsyncMock(return_value={}))
+    rounds = AsyncMock(return_value={})
+    monkeypatch.setattr(analysis, "compute_closed_rounds", rounds)
     monkeypatch.setattr(risk, "compute_risk_inputs", AsyncMock(return_value={}))
 
     task = asyncio.create_task(precomputer._run())
@@ -131,6 +132,8 @@ async def test_precomputer_refreshes_each_report_with_explicit_defaults(monkeypa
         "rounds:window_days=30",
         "risk_inputs:window_days=30",
     }
+    # Only source="refresh" gets the longer wait for the live closed ids read (#1157).
+    assert rounds.await_args.kwargs["source"] == "refresh"
 
 
 @pytest.mark.asyncio
@@ -429,7 +432,6 @@ async def test_cold_miss_single_flight_computes_once():
 def _seed_candles(monkeypatch, symbol: str = "BTCUSDT") -> None:
     """Seed one pair with daily and hourly candles so the risk inputs are non-empty."""
     import math
-    from datetime import timedelta
 
     from data_manager.db.repositories import CandleRepository
 
@@ -883,3 +885,71 @@ async def test_a_cached_row_without_a_datetime_age_is_stale_not_fresh():
     ).get("rounds", window_days=30)
     assert served["metadata"]["stale"] is True
     assert served["metadata"]["age_seconds"] is None
+
+
+def _rounds_row(status, age_seconds):
+    body = {"marker": "stored"} | ({"status": status} if status else {})
+    return {
+        "body": body,
+        "computed_at": datetime.now(UTC) - timedelta(seconds=age_seconds),
+    }
+
+
+def _partial_rounds():
+    return {"marker": "new", "status": "partial"}
+
+
+def _missing_overlay_rounds():
+    return {"marker": "new", "orphan_overlay": "missing"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incomplete", [_partial_rounds, _missing_overlay_rounds])
+@pytest.mark.parametrize(
+    ("row", "stored"),
+    [
+        (_rounds_row(None, 1200), "stored"),
+        (None, "new"),
+        (_rounds_row("partial", 1200), "new"),
+        (_rounds_row(None, 86400 + 60), "new"),
+    ],
+    ids=["complete", "no-row", "partial-row", "complete-too-old"],
+)
+async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
+    row, stored, incomplete, caplog
+):
+    collection = FakeCollection()
+    if row is not None:
+        collection.rows["rounds:window_days=30"] = row
+    precomputer = ReportPrecomputer(
+        SimpleNamespace(mongodb_adapter=FakeMongo(collection))
+    )
+
+    async def compute():
+        return incomplete()
+
+    await precomputer._refresh("rounds", compute)
+    served = await precomputer.get("rounds", window_days=30)
+
+    assert served["marker"] == stored
+    kept = stored == "stored"
+    assert ("incomplete report not stored" in caplog.text) is kept
+    if kept:
+        assert collection.rows["rounds:window_days=30"] is row
+        assert served["metadata"]["age_seconds"] >= 1200
+
+
+@pytest.mark.asyncio
+async def test_partial_cold_compute_serves_the_complete_report_stored_meanwhile_1159():
+    collection = FakeCollection()
+    precomputer = ReportPrecomputer(
+        SimpleNamespace(mongodb_adapter=FakeMongo(collection))
+    )
+
+    async def compute():
+        await precomputer._put("rounds", {"marker": "leader"}, window_days=30)
+        return _partial_rounds()
+
+    served = await precomputer.get_or_compute("rounds", compute, window_days=30)
+
+    assert served["marker"] == "leader"
