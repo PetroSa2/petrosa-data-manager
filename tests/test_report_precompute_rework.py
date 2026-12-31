@@ -917,29 +917,31 @@ def _precomputer_on_mongomock() -> tuple[ReportPrecomputer, Any]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("incomplete", [_partial_rounds, _missing_overlay_rounds])
 @pytest.mark.parametrize(
-    ("row", "stored"),
+    ("status", "age_seconds", "extra", "stored"),
     [
-        (_rounds_row(None, 1200), "stored"),
-        (_rounds_row(None, 5 * 3600 - 60), "stored"),
-        (None, "new"),
-        (_rounds_row("partial", 1200), "new"),
-        (_rounds_row(None, 1200, orphan_overlay="missing"), "new"),
-        (_rounds_row(None, 5 * 3600 + 60), "new"),
+        (None, 1200, {}, "stored"),
+        (None, 4 * 3600 - 60, {}, "stored"),
+        (None, None, {}, "new"),
+        ("partial", 1200, {}, "new"),
+        (None, 1200, {"orphan_overlay": "missing"}, "new"),
+        (None, 4 * 3600 + 60, {}, "new"),
     ],
     ids=[
         "complete",
-        "complete-just-under-5h",
+        "complete-just-under-4h",
         "no-row",
         "partial-row",
         "missing-row",
-        "complete-just-over-5h",
+        "complete-just-over-4h",
     ],
 )
 async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
-    row, stored, incomplete, caplog
+    status, age_seconds, extra, stored, incomplete, caplog
 ):
     precomputer, collection = _precomputer_on_mongomock()
-    if row is not None:
+    if age_seconds is not None:
+        # Built here, not in the parameter list: a full run reaches this test many minutes after collection.
+        row = _rounds_row(status, age_seconds, **extra)
         await collection.insert_one({"_id": "rounds:window_days=30", **row})
 
     async def compute():
