@@ -140,8 +140,8 @@ def _performance(rows: Any) -> dict:
 async def test_two_positions_on_one_order_give_two_events(stores):
     await stores.deliver(_close("pos-a", 10.0), _close("pos-b", -3.0))
     assert sorted(stores.mongo) == [
-        "700:pos-a:position_closed",
-        "700:pos-b:position_closed",
+        "700:entry-pos-a:position_closed",
+        "700:entry-pos-b:position_closed",
     ]
     assert sorted(stores.mysql) == sorted(stores.mongo)
     for rows in (stores.mongo.values(), stores.mysql.values()):
@@ -153,23 +153,90 @@ async def test_two_positions_on_one_order_give_two_events(stores):
 @pytest.mark.asyncio
 async def test_replayed_close_is_stored_once_under_the_same_key(stores):
     await stores.deliver(_close("pos-a"), _close("pos-a"))
-    assert list(stores.mongo) == ["700:pos-a:position_closed"]
+    assert list(stores.mongo) == ["700:entry-pos-a:position_closed"]
     assert list(stores.mysql) == list(stores.mongo)
 
 
-@pytest.mark.asyncio
-async def test_two_publishers_of_one_close_are_stored_once(stores):
-    """The two tradeengine modules use different client order ids for one position."""
-    await stores.deliver(
-        _close("pos-a"),
-        _close(
-            "pos-a",
-            client_order_id="pos-a",
-            idempotency_key="position_closed:700:pos-a",
-            strategy_position_id="sp-1",
-        ),
+def _copies(number: int, *, restarted: bool, **overrides: Any) -> tuple[dict, dict]:
+    """The two events tradeengine publishes for one close, as captured from its two publishers.
+
+    The first comes from the strategy position, the second from the exchange position. A strategy position that was
+    reloaded after a restart has no ``position_id``; its ``entry_order_id`` is stored and survives.
+    """
+    entry, position = f"900{number}", f"P{number}"
+    shared = {
+        "decision_id": f"dec-{number}",
+        "entry_order_id": entry,
+        "actor": "protective_leg",
+        "pnl_basis": "fifo_attributed",
+        **overrides,
+    }
+    strategy_copy = _close(
+        None if restarted else position,
+        9.99,
+        client_order_id=f"cio-{number}",
+        idempotency_key=f"position_closed:700:cio-{number}",
+        strategy_position_id=f"sp-{number}",
+        **shared,
     )
-    assert len(stores.mongo) == len(stores.mysql) == 1
+    exchange_copy = _close(
+        position,
+        10.0,
+        client_order_id=position,
+        idempotency_key=f"position_closed:700:{position}",
+        pnl_from_exchange=False,
+        closure_reason=None,
+        candidate_fills=[],
+        **{**shared, "decision_id": shared["decision_id"] if restarted else ""},
+    )
+    return strategy_copy, exchange_copy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("order", [1, -1])
+async def test_two_publishers_of_one_close_are_stored_once(stores, restarted, order):
+    await stores.deliver(*_copies(1, restarted=restarted)[::order])
+    assert list(stores.mongo) == ["700:9001:position_closed"]
+    assert list(stores.mysql) == list(stores.mongo)
+    for rows in (stores.mongo.values(), stores.mysql.values()):
+        report = _performance(rows)
+        assert report["realized_pnl_usd"] == pytest.approx(10.0, abs=0.02)
+        assert report["trade_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_two_reloaded_positions_on_one_order_give_two_events(stores):
+    """After a restart neither strategy copy has a position id."""
+    await stores.deliver(_copies(1, restarted=True)[0], _copies(2, restarted=True)[0])
+    assert sorted(stores.mongo) == [
+        "700:9001:position_closed",
+        "700:9002:position_closed",
+    ]
+    assert sorted(stores.mysql) == sorted(stores.mongo)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [0, 1])
+@pytest.mark.parametrize("arriving", [0, 1])
+async def test_old_row_of_either_copy_is_not_doubled_after_a_restart(
+    stores, stored, arriving
+):
+    copies = _copies(1, restarted=True)
+    old = stores.store_old(copies[stored])
+    await stores.deliver(copies[arriving])
+    assert stores.mongo == {OLD_ID: old}
+    assert stores.mysql == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [1, -1])
+async def test_copy_without_an_entry_order_id_is_counted_once(stores, order):
+    """``position_id`` still joins the copies when only one of them has the entry order id."""
+    strategy_copy, exchange_copy = _copies(1, restarted=False)
+    exchange_copy["entry_order_id"] = None
+    await stores.deliver(*[strategy_copy, exchange_copy][::order])
+    assert _performance(stores.mongo.values())["trade_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -184,7 +251,7 @@ async def test_old_row_keeps_its_key_and_is_not_doubled_on_replay(stores):
 async def test_old_row_does_not_hide_the_other_position(stores):
     stores.store_old(_close("pos-a"))
     await stores.deliver(_close("pos-b"))
-    assert sorted(stores.mongo) == ["700:pos-b:position_closed", OLD_ID]
+    assert sorted(stores.mongo) == ["700:entry-pos-b:position_closed", OLD_ID]
 
 
 @pytest.mark.asyncio
@@ -206,7 +273,7 @@ async def test_failed_lookup_keeps_the_close_and_the_report_counts_it_once(
     stores.lookup_error = RuntimeError("mongo down")
     await stores.deliver(_close("pos-a", 10.0), _close("pos-b", 5.0))
     assert len(stores.mongo) == 3
-    flagged = stores.mongo["700:pos-a:position_closed"]
+    flagged = stores.mongo["700:entry-pos-a:position_closed"]
     assert flagged["payload"]["legacy_check_failed"] is True
     report = _performance(stores.mongo.values())
     assert report["realized_pnl_usd"] == pytest.approx(15.0)
@@ -216,14 +283,17 @@ async def test_failed_lookup_keeps_the_close_and_the_report_counts_it_once(
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
-        ({"symbol": "BTCUSDT"}, "BTCUSDT:700:pos-a:position_closed"),
-        ({"trade_id": 9}, "700:pos-a:9:position_closed"),
+        ({"symbol": "BTCUSDT"}, "BTCUSDT:700:entry-pos-a:position_closed"),
+        ({"trade_id": 9}, "700:entry-pos-a:9:position_closed"),
         (
             {"symbol": "BTCUSDT", "trade_id": "9"},
-            "BTCUSDT:700:pos-a:9:position_closed",
+            "BTCUSDT:700:entry-pos-a:9:position_closed",
         ),
-        ({"position_id": None}, OLD_ID),
-        ({"position_id": ""}, OLD_ID),
+        ({"position_id": None}, "700:entry-pos-a:position_closed"),
+        ({"entry_order_id": None}, "700:pos-a:position_closed"),
+        ({"entry_order_id": ""}, "700:pos-a:position_closed"),
+        ({"entry_order_id": None, "position_id": None}, OLD_ID),
+        ({"entry_order_id": "", "position_id": ""}, OLD_ID),
         # Only position_closed changes: the other close types keep their id.
         (
             {"event_type": "unattributed_exchange_close"},
