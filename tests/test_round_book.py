@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from mongomock_motor import AsyncMongoMockClient
-from pymongo.errors import NetworkTimeout
+from pymongo.errors import NetworkTimeout, OperationFailure
 
 from data_manager.maintenance import round_report
 from data_manager.services.round_book import (
@@ -1643,20 +1643,18 @@ def test_hedge_fifo_fuzz_matches_the_independent_leg_model(seed):
 # ----------------------------------------------------------------------------------------------
 # dm#603 F1: the closed entry order ids come from the LIVE Mongo position stores too
 # ----------------------------------------------------------------------------------------------
-def _live_repo(positions=(), strategy_positions=()):
+async def _live_repo(positions=(), strategy_positions=()) -> Any:
     """A repository over in-memory position stores that run the real aggregation."""
     from data_manager.db.repositories.ledger_repository import LedgerRepository
 
     db: Any = AsyncMongoMockClient()["live"]
     stores = {"positions": positions, "strategy_positions": strategy_positions}
 
-    async def seed():
-        for name, rows in stores.items():
-            if rows:
-                await db[name].insert_many([dict(row) for row in rows])
-        return LedgerRepository(None, SimpleNamespace(db=db))
-
-    return seed()
+    for name, rows in stores.items():
+        if rows:
+            await db[name].insert_many([dict(row) for row in rows])
+    mongodb: Any = SimpleNamespace(db=db)
+    return LedgerRepository(None, mongodb)
 
 
 @pytest.mark.asyncio
@@ -1700,6 +1698,74 @@ async def test_live_closed_entry_order_ids_keep_every_id_across_chunks_1159():
         ]
     )
     assert await repo.live_closed_entry_order_ids() == expected
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_keep_an_id_with_a_newline_1159():
+    ghost = {"status": "closed_externally"}
+    repo = await _live_repo(
+        positions=[
+            {**ghost, "entry_order_id": "a\nb"},
+            {**ghost, "entry_order_id": "c"},
+        ]
+    )
+    assert await repo.live_closed_entry_order_ids() == {"a\nb", "c"}
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_survive_a_refused_packed_result_1159():
+    """The server refuses a packed result above 16 MB; the plain read has no such limit."""
+    repo = await _live_repo(
+        positions=[{"status": "closed_externally", "entry_order_id": "p1"}],
+        strategy_positions=[
+            {"status": "reconciled_to_exchange", "entry_order_id": 42},
+            {"status": "closed", "entry_order_id": "real-exit"},
+        ],
+    )
+    stores = repo.mongodb.db
+
+    class Cursor:
+        async def to_list(self, length=None):
+            raise OperationFailure("BSONObj size is invalid", 10334)
+
+    repo.mongodb = SimpleNamespace(
+        db={
+            name: SimpleNamespace(
+                aggregate=lambda pipeline: Cursor(), find=stores[name].find
+            )
+            for name in ("positions", "strategy_positions")
+        }
+    )
+    assert await repo.live_closed_entry_order_ids() == {"p1", "42"}
+
+
+@pytest.mark.asyncio
+async def test_live_closed_entry_order_ids_leave_no_read_running_after_a_failure_1159():
+    from data_manager.db.repositories.ledger_repository import LedgerRepository
+
+    finished = []
+
+    class Cursor:
+        def __init__(self, fails):
+            self.fails = fails
+
+        async def to_list(self, length=None):
+            if self.fails:
+                raise NetworkTimeout("live read timed out")
+            await asyncio.sleep(0.02)
+            finished.append(True)
+            return []
+
+    def store(fails):
+        return SimpleNamespace(aggregate=lambda pipeline: Cursor(fails))
+
+    mongodb: Any = SimpleNamespace(
+        db={"positions": store(True), "strategy_positions": store(False)}
+    )
+    repo = LedgerRepository(None, mongodb)
+    with pytest.raises(NetworkTimeout):
+        await repo.live_closed_entry_order_ids()
+    assert len(finished) == 2
 
 
 @pytest.mark.asyncio
@@ -1748,7 +1814,8 @@ async def test_live_closed_entry_order_ids_reject_an_unbounded_result():
 
     class Cursor:
         async def to_list(self, length=None):
-            return [{"count": LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1, "chunks": []}]
+            count = LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT + 1
+            return [{"count": count, "chunks": ["a\n" * count]}]
 
     collection = SimpleNamespace(aggregate=lambda pipeline: Cursor())
     repo = LedgerRepository(

@@ -15,6 +15,7 @@ from decimal import Decimal
 from time import monotonic
 from typing import Any
 
+from pymongo.errors import OperationFailure
 from sqlalchemy import text
 
 from data_manager.db.repositories.base_repository import BaseRepository
@@ -1071,6 +1072,39 @@ class LedgerRepository(BaseRepository):
             return None, None, 0
         return int(row["earliest"]), int(row["latest"]), int(row["snapshot_count"])
 
+    async def _live_closed_ids_of_status(
+        self, store: Any, name: str, status: str, limit: int
+    ) -> list[str]:
+        """The ids of one status, read packed; read one document per id when the packed form cannot carry them."""
+        try:
+            packed = await store.aggregate(
+                _live_closed_ids_pipeline(status, limit)
+            ).to_list(length=1)
+            if not packed:
+                return []  # no matching row means no $group document at all
+            ids = [i for chunk in packed[0]["chunks"] for i in chunk.split("\n")[:-1]]
+            if len(ids) == packed[0]["count"]:
+                return ids
+            reason = "an id contains the separator"
+        except OperationFailure as exc:
+            # The server refused the packed form, such as a result above the 16 MB document limit.
+            reason = f"{type(exc).__name__} code {exc.code}"
+        logger.warning(
+            "live closed entry order ids: packed read of %s.%s not usable (%s), reading one document per id",
+            name,
+            status,
+            reason,
+        )
+        rows = (
+            await store.find(
+                {"status": status, "entry_order_id": {"$ne": None}},
+                {"entry_order_id": 1, "_id": 0},
+            )
+            .limit(limit)
+            .to_list(length=limit)
+        )
+        return [str(row["entry_order_id"]) for row in rows]
+
     async def live_closed_entry_order_ids(self) -> set[str]:
         """Entry order ids closed according to the LIVE position stores (Mongo ``positions`` and ``strategy_positions``).
 
@@ -1090,22 +1124,24 @@ class LedgerRepository(BaseRepository):
             for collection in ("positions", "strategy_positions")
             for status in EXTERNAL_CLOSE_POSITION_STATUSES
         ]
-        # Started together: an empty read still takes a full round trip (#1159).
+        # Started together: an empty read still takes a full round trip (#1159). All are awaited before a failure is
+        # raised, so none is left running on the shared client.
         results = await asyncio.gather(
             *(
-                self.mongodb.db[collection]
-                .aggregate(_live_closed_ids_pipeline(status, read_limit))
-                .to_list(length=1)
+                self._live_closed_ids_of_status(
+                    self.mongodb.db[collection], collection, status, read_limit
+                )
                 for collection, status in reads
-            )
+            ),
+            return_exceptions=True,
         )
         ids: set[str] = set()
         row_counts: dict[str, int] = {}
         for (collection, status), result in zip(reads, results, strict=True):
-            # No matching row means no $group document at all.
-            row_counts[f"{collection}.{status}"] = result[0]["count"] if result else 0
-            for chunk in result[0]["chunks"] if result else ():
-                ids.update(chunk.split("\n")[:-1])
+            if isinstance(result, BaseException):
+                raise result
+            row_counts[f"{collection}.{status}"] = len(result)
+            ids.update(result)
         if sum(row_counts.values()) > LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT:
             raise RuntimeError(
                 f"live closed entry order read exceeded {LIVE_CLOSED_ENTRY_ORDER_IDS_LIMIT} rows"

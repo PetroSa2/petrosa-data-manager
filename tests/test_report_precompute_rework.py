@@ -2,9 +2,11 @@ import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from mongomock_motor import AsyncMongoMockClient
 
 from data_manager.api.routes.analysis import (
     REGIME_DOC_PROJECTION,
@@ -903,6 +905,12 @@ def _missing_overlay_rounds():
     return {"marker": "new", "orphan_overlay": "missing"}
 
 
+def _precomputer_on_mongomock() -> tuple[ReportPrecomputer, Any]:
+    collection: Any = AsyncMongoMockClient()["live"]["report_cache"]
+    manager = SimpleNamespace(mongodb_adapter=FakeMongo(collection))
+    return ReportPrecomputer(manager), collection
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("incomplete", [_partial_rounds, _missing_overlay_rounds])
 @pytest.mark.parametrize(
@@ -918,12 +926,9 @@ def _missing_overlay_rounds():
 async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
     row, stored, incomplete, caplog
 ):
-    collection = FakeCollection()
+    precomputer, collection = _precomputer_on_mongomock()
     if row is not None:
-        collection.rows["rounds:window_days=30"] = row
-    precomputer = ReportPrecomputer(
-        SimpleNamespace(mongodb_adapter=FakeMongo(collection))
-    )
+        await collection.insert_one({"_id": "rounds:window_days=30", **row})
 
     async def compute():
         return incomplete()
@@ -934,17 +939,13 @@ async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
     assert served["marker"] == stored
     kept = stored == "stored"
     assert ("incomplete report not stored" in caplog.text) is kept
-    if kept:
-        assert collection.rows["rounds:window_days=30"] is row
-        assert served["metadata"]["age_seconds"] >= 1200
+    assert (served["metadata"]["age_seconds"] >= 1200) is kept
+    assert await collection.count_documents({}) == 1
 
 
 @pytest.mark.asyncio
 async def test_partial_cold_compute_serves_the_complete_report_stored_meanwhile_1159():
-    collection = FakeCollection()
-    precomputer = ReportPrecomputer(
-        SimpleNamespace(mongodb_adapter=FakeMongo(collection))
-    )
+    precomputer, _ = _precomputer_on_mongomock()
 
     async def compute():
         await precomputer._put("rounds", {"marker": "leader"}, window_days=30)
@@ -953,3 +954,26 @@ async def test_partial_cold_compute_serves_the_complete_report_stored_meanwhile_
     served = await precomputer.get_or_compute("rounds", compute, window_days=30)
 
     assert served["marker"] == "leader"
+
+
+@pytest.mark.asyncio
+async def test_complete_report_stored_just_before_the_partial_write_is_kept_1159():
+    """Pod A finds no complete row, pod B stores one, then A writes its partial one."""
+    pod_a, collection = _precomputer_on_mongomock()
+    key = "rounds:window_days=30"
+    complete = {"_id": key, **_rounds_row(None, 60)}
+
+    class PodBWritesFirst:
+        find_one = collection.find_one
+
+        async def replace_one(self, *args, **kwargs):
+            await collection.insert_one(complete)
+            return await collection.replace_one(*args, **kwargs)
+
+    pod_a.db_manager = SimpleNamespace(mongodb_adapter=FakeMongo(PodBWritesFirst()))
+    assert await pod_a.get("rounds", window_days=30) is None
+    await pod_a._put("rounds", _partial_rounds(), window_days=30)
+
+    served = await pod_a.get("rounds", window_days=30)
+    assert served["marker"] == "stored"
+    assert served["metadata"]["age_seconds"] >= 60

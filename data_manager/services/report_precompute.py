@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 
 from prometheus_client import Gauge, Histogram
+from pymongo.errors import DuplicateKeyError
 
 import constants
 
@@ -139,19 +140,6 @@ class ReportPrecomputer:
     ) -> None:
         from data_manager.db.mongodb_adapter import MongoDBAdapter
 
-        # Guarded here, not in _refresh: a slow cold compute can end incomplete after a complete report was stored.
-        if report == "rounds" and _rounds_incomplete(body):
-            kept = await self.get(report, **params)
-            if kept is not None and not _rounds_incomplete(kept):
-                age = kept["metadata"]["age_seconds"]
-                if age is not None and age <= _COMPLETE_ROUNDS_MAX_AGE_SECONDS:
-                    logger.warning(
-                        "incomplete report not stored, keeping the complete one: report=%s age_seconds=%.0f",
-                        report,
-                        age,
-                    )
-                    return
-
         computed_at = datetime.now(UTC)
         body = dict(body)
         metadata = body.setdefault("metadata", {})
@@ -168,15 +156,32 @@ class ReportPrecomputer:
         record_report_stage(
             report, "serialize", monotonic() - serialize_started, source=source
         )
-        await self.collection.replace_one(
-            {"_id": cache_key(report, **params)},
-            {
-                "_id": cache_key(report, **params),
-                "body": prepared_body,
-                "computed_at": computed_at,
-            },
-            upsert=True,
-        )
+        key = cache_key(report, **params)
+        query: dict[str, Any] = {"_id": key}
+        if report == "rounds" and _rounds_incomplete(body):
+            # One atomic write, for every caller and pod: a recent complete row does not match, so the upsert tries
+            # to insert a second row with its _id and the server refuses it.
+            oldest_kept = computed_at - timedelta(
+                seconds=_COMPLETE_ROUNDS_MAX_AGE_SECONDS
+            )
+            query["$or"] = [
+                {"body.status": "partial"},
+                {"body.orphan_overlay": "missing"},
+                {"computed_at": {"$lt": oldest_kept}},
+            ]
+        try:
+            await self.collection.replace_one(
+                query,
+                {"_id": key, "body": prepared_body, "computed_at": computed_at},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            logger.warning(
+                "incomplete report not stored, keeping the stored one: report=%s",
+                report,
+            )
+            await self.get(report, **params)  # sets the age gauge to its true age
+            return
         report_age_seconds.labels(report=report).set(0)
 
     def _interval(self, report: str) -> int:
