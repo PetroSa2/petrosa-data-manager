@@ -902,6 +902,38 @@ async def test_overlay_timeout_message_carries_the_seconds_of_finished_reads(
     assert "live_closed_entry_order_ids=unfinished>" in message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "overlay"), [("refresh", "enabled"), ("on_demand", "partial")]
+)
+async def test_only_the_refresh_waits_past_the_request_budget_for_the_live_read_1157(
+    monkeypatch, source, overlay
+):
+    """#1157: no caller waits on the background refresh, so a read slower than the request budget keeps its overlay."""
+
+    async def live(self):
+        await asyncio.sleep(0.3)
+        return {"o1"}
+
+    monkeypatch.setattr(
+        "data_manager.db.repositories.ledger_repository.LedgerRepository",
+        _closed_only_in_live_repo(live),
+    )
+    monkeypatch.setattr(analysis, "_LIVE_CLOSED_IDS_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setenv("ROUND_ORPHAN_MARKING", "report")
+    mysql = FakeMySQL([_mysql_row("o1", "BUY", 0.01, 50000, 120)])
+    report = await analysis.compute_closed_rounds(
+        _manager(FakeCollection(), mysql), None, 30, source=source
+    )
+    in_flight = analysis._live_closed_in_flight
+    assert in_flight is not None
+    await in_flight
+
+    assert report["orphan_overlay"] == overlay
+    assert (report.get("status") == "partial") is (source == "on_demand")
+    assert "overlay_source" not in report
+
+
 def test_live_closed_ids_budget_covers_the_measured_reads():
     """#968: 2 h pod logs showed the live read unfinished at 1.09-2.67 s and the MySQL read up to 2.31 s; 1.0 s failed all."""
     assert analysis._LIVE_CLOSED_IDS_TIMEOUT_SECONDS >= 3.0
