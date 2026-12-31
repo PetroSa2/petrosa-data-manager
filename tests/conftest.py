@@ -4,7 +4,7 @@ Pytest configuration and fixtures for the Data Manager service.
 
 import os
 from datetime import datetime
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("DEPLOYMENT_TIER", "qa")
 
@@ -47,8 +47,15 @@ def _array_operator_for_live_ids(parser, operator, value):
     return _mongomock_array_operator(parser, operator, value)
 
 
-# mongomock lacks $range, $reduce and a variable $slice start, which the live closed ids read uses (#1159).
-mongomock_aggregate._Parser._handle_array_operator = _array_operator_for_live_ids
+@pytest.fixture(scope="session", autouse=True)
+def mongomock_operators_for_live_ids():
+    """mongomock lacks $range, $reduce and a variable $slice start, which the live closed ids read uses (#1159)."""
+    with patch.object(
+        mongomock_aggregate._Parser,
+        "_handle_array_operator",
+        _array_operator_for_live_ids,
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)

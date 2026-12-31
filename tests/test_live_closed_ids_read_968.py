@@ -4,6 +4,7 @@ import inspect
 import logging
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from mongomock_motor import AsyncMongoMockClient
@@ -14,7 +15,7 @@ from data_manager.db.repositories import ledger_repository as ledger
 
 @pytest.mark.asyncio
 async def test_read_logs_its_size_and_rows_per_status(caplog):
-    db = AsyncMongoMockClient()["live"]
+    db: Any = AsyncMongoMockClient()["live"]
     await db["positions"].insert_many(
         [{"status": "closed_externally", "entry_order_id": i} for i in ("a", "b")]
     )

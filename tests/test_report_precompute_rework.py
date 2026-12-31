@@ -133,7 +133,7 @@ async def test_precomputer_refreshes_each_report_with_explicit_defaults(monkeypa
         "risk_inputs:window_days=30",
     }
     # Only source="refresh" gets the longer wait for the live closed ids read (#1157).
-    assert rounds.await_args.kwargs["source"] == "refresh"
+    rounds.assert_awaited_once_with(manager, None, 30, source="refresh")
 
 
 @pytest.mark.asyncio

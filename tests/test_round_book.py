@@ -5,6 +5,7 @@ import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -1646,7 +1647,7 @@ def _live_repo(positions=(), strategy_positions=()):
     """A repository over in-memory position stores that run the real aggregation."""
     from data_manager.db.repositories.ledger_repository import LedgerRepository
 
-    db = AsyncMongoMockClient()["live"]
+    db: Any = AsyncMongoMockClient()["live"]
     stores = {"positions": positions, "strategy_positions": strategy_positions}
 
     async def seed():
