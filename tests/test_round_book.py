@@ -1707,6 +1707,8 @@ async def test_live_closed_entry_order_ids_keep_an_id_with_a_newline_1159():
         positions=[
             {**ghost, "entry_order_id": "a\nb"},
             {**ghost, "entry_order_id": "c"},
+            {**ghost, "entry_order_id": None},
+            ghost,
         ]
     )
     assert await repo.live_closed_entry_order_ids() == {"a\nb", "c"}

@@ -16,7 +16,10 @@ from data_manager.api.routes.analysis import (
 )
 from data_manager.consumer.execution_events_consumer import ExecutionEventsConsumer
 from data_manager.models.execution_event import ExecutionEvent
-from data_manager.services.report_precompute import ReportPrecomputer
+from data_manager.services.report_precompute import (
+    ReportPrecomputer,
+    report_age_seconds,
+)
 from data_manager.services.slippage_report import build_report as build_slippage_report
 
 
@@ -889,8 +892,8 @@ async def test_a_cached_row_without_a_datetime_age_is_stale_not_fresh():
     assert served["metadata"]["age_seconds"] is None
 
 
-def _rounds_row(status, age_seconds):
-    body = {"marker": "stored"} | ({"status": status} if status else {})
+def _rounds_row(status, age_seconds, **extra):
+    body = {"marker": "stored", **extra} | ({"status": status} if status else {})
     return {
         "body": body,
         "computed_at": datetime.now(UTC) - timedelta(seconds=age_seconds),
@@ -917,11 +920,20 @@ def _precomputer_on_mongomock() -> tuple[ReportPrecomputer, Any]:
     ("row", "stored"),
     [
         (_rounds_row(None, 1200), "stored"),
+        (_rounds_row(None, 5 * 3600 - 60), "stored"),
         (None, "new"),
         (_rounds_row("partial", 1200), "new"),
-        (_rounds_row(None, 86400 + 60), "new"),
+        (_rounds_row(None, 1200, orphan_overlay="missing"), "new"),
+        (_rounds_row(None, 5 * 3600 + 60), "new"),
     ],
-    ids=["complete", "no-row", "partial-row", "complete-too-old"],
+    ids=[
+        "complete",
+        "complete-just-under-5h",
+        "no-row",
+        "partial-row",
+        "missing-row",
+        "complete-just-over-5h",
+    ],
 )
 async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
     row, stored, incomplete, caplog
@@ -934,10 +946,13 @@ async def test_partial_rounds_never_replaces_a_recent_complete_one_1159(
         return incomplete()
 
     await precomputer._refresh("rounds", compute)
+    # Read before get(), which sets the gauge itself.
+    gauge = report_age_seconds.labels(report="rounds")._value.get()
     served = await precomputer.get("rounds", window_days=30)
 
     assert served["marker"] == stored
     kept = stored == "stored"
+    assert (gauge >= 1200) is kept
     assert ("incomplete report not stored" in caplog.text) is kept
     assert (served["metadata"]["age_seconds"] >= 1200) is kept
     assert await collection.count_documents({}) == 1

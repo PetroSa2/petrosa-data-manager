@@ -15,8 +15,9 @@ import constants
 
 logger = logging.getLogger(__name__)
 REPORT_CACHE = "report_cache"
-# A complete rounds report up to this old is not replaced by an incomplete one (24 h, like the scoped rounds cache).
-_COMPLETE_ROUNDS_MAX_AGE_SECONDS = 86400.0
+# A complete rounds report up to this old is not replaced by an incomplete one. It stays below the 6 h after which the
+# CIO drops a report (cio/core/report_freshness.py, DEFAULT_MAX_AGE_SECONDS), so the CIO never loses its round counts.
+_COMPLETE_ROUNDS_MAX_AGE_SECONDS = 5 * 3600.0
 report_age_seconds = Gauge(
     "data_manager_report_age_seconds",
     "Age of the latest precomputed report",
