@@ -29,6 +29,10 @@ class ConfigReadError(RuntimeError):
     """A stored config could not be read, so what it holds is unknown."""
 
 
+class ConfigWriteError(RuntimeError):
+    """A config save failed part-way, so whether it is stored is unknown."""
+
+
 class ConfigurationRepository(BaseRepository):
     """
     Repository for managing application and strategy configurations in MongoDB.
@@ -61,10 +65,13 @@ class ConfigurationRepository(BaseRepository):
         """
         Update application configuration and create audit record.
 
-        Returns ``None`` without writing when the stored config cannot be read.
+        Returns ``None`` when the save failed or was not confirmed.
+
+        Raises:
+            ConfigReadError: the stored config cannot be read; nothing was written.
         """
         if not self.mongodb or not self.mongodb.is_connected:
-            return None
+            raise ConfigReadError("application config unreadable: not connected")
 
         try:
             now = datetime.now(UTC)
@@ -105,6 +112,8 @@ class ConfigurationRepository(BaseRepository):
 
             return config_doc
 
+        except ConfigReadError:
+            raise
         except Exception as e:
             logger.error(f"Error upserting app config: {e}")
             return None
@@ -166,10 +175,13 @@ class ConfigurationRepository(BaseRepository):
     ) -> dict[str, Any] | None:
         """Update strategy configuration and create audit record.
 
-        Returns ``None`` without writing when the stored config cannot be read.
+        Returns ``None`` when the save failed or was not confirmed.
+
+        Raises:
+            ConfigReadError: the stored config cannot be read; nothing was written.
         """
         if not self.mongodb or not self.mongodb.is_connected:
-            return None
+            raise ConfigReadError("strategy config unreadable: not connected")
 
         try:
             if side is not None and symbol is None:
@@ -229,6 +241,8 @@ class ConfigurationRepository(BaseRepository):
 
             return config_doc
 
+        except ConfigReadError:
+            raise
         except Exception as e:
             logger.error(f"Error upserting strategy config: {e}")
             return None
@@ -286,9 +300,18 @@ class ConfigurationRepository(BaseRepository):
         target_version: int | None = None,
         reason: str | None = None,
     ) -> tuple[bool, str | None, dict[str, Any] | None]:
-        """Rollback configuration to a previous version."""
+        """Rollback configuration to a previous version.
+
+        Returns ``(False, reason, None)`` only for a request that cannot be met.
+
+        Raises:
+            ConfigReadError: no database connection, or a read failed; nothing was written.
+            ConfigWriteError: the save failed or was not confirmed.
+        """
+        if side is not None and symbol is None:
+            return False, "side requires symbol", None
         if not self.mongodb or not self.mongodb.is_connected:
-            return False, "Database not connected", None
+            raise ConfigReadError("config history unreadable: not connected")
 
         try:
             # 1. Find the target version parameters
@@ -347,9 +370,12 @@ class ConfigurationRepository(BaseRepository):
 
             if result:
                 return True, None, result
-            else:
-                return False, "Failed to apply rollback parameters", None
+            raise ConfigWriteError(
+                "rollback not confirmed: it may have been saved, read the config first"
+            )
 
-        except Exception as e:
-            logger.error(f"Error during rollback: {e}")
-            return False, str(e), None
+        except (ConfigReadError, ConfigWriteError):
+            raise
+        except Exception as e:  # the two saves above catch their own errors
+            logger.error(f"Error reading config history for a rollback: {e}")
+            raise ConfigReadError("config history unreadable: read failed") from e
