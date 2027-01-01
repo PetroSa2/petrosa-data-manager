@@ -25,6 +25,7 @@ class ConfigAudit(BaseModel):
     )
     strategy_id: str | None = Field(None, description="Strategy identifier")
     symbol: str | None = Field(None, description="Trading symbol")
+    side: str | None = Field(None, description="Position side of a symbol override")
     action: str = Field(
         ..., description="Action: 'CREATE', 'UPDATE', 'DELETE', 'ROLLBACK'"
     )
