@@ -74,6 +74,31 @@ async def _save_over(
         raise ConfigConflictError
 
 
+def _changed_at(record: dict[str, Any]) -> datetime:
+    """When the record was written; one without a time counts as the oldest."""
+    value = record.get("changed_at") or datetime.min
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _is_record_of(config: dict[str, Any], record: dict[str, Any]) -> bool:
+    """Whether the save that stored ``config`` wrote this audit record.
+
+    petrosa-realtime-strategies keeps the version inside ``new_parameters``. The values are compared too: versions
+    start again after a delete.
+    """
+    stored, recorded = (
+        dict(values or {})
+        for values in (config.get("parameters"), record.get("new_parameters"))
+    )
+    stored.pop("version", None)
+    inner_version = recorded.pop("version", None)
+    versions = {record.get("version", inner_version), config.get("version")}
+    # A version missing on one side says nothing
+    return stored == recorded and (len(versions) == 1 or None in versions)
+
+
 class ConfigurationRepository(BaseRepository):
     """
     Repository for managing application and strategy configurations in MongoDB.
@@ -408,9 +433,17 @@ class ConfigurationRepository(BaseRepository):
                 query["version"] = target_version
                 target_record = await collection.find_one(query)
             else:
-                # Get the previous version (skip the current one)
-                cursor = collection.find(query).sort("changed_at", -1).skip(1).limit(1)
-                records = await cursor.to_list(length=1)
+                # Times saved through the generic gateway are text, which the database sorts apart from dates
+                records = []
+                for times in ({"$type": "string"}, {"$not": {"$type": "string"}}):
+                    cursor = collection.find({**query, "changed_at": times})
+                    cursor = cursor.sort("changed_at", -1).limit(2)
+                    records += await cursor.to_list(length=2)
+                records.sort(key=_changed_at, reverse=True)
+                # A save writes its record last: the newest one can still belong to an older version.
+                # Nothing stored (deleted): the newest one is passed over, as the config it was for is gone
+                if records and (not current or _is_record_of(current, records[0])):
+                    records.pop(0)
                 target_record = records[0] if records else None
 
             if not target_record:

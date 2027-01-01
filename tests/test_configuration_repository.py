@@ -117,11 +117,10 @@ async def test_rollback_app_config(mock_mongodb):
     v1_record = {"new_parameters": v1_params, "version": 1}
     v2_record = {"new_parameters": v2_params, "version": 2}
 
-    # Mock find().sort().skip().limit().to_list() for finding previous version
-    # Motor cursor: find()/sort()/skip()/limit() are sync, to_list() is async
+    # Mock find().sort().limit().to_list() for finding previous version
+    # Motor cursor: find()/sort()/limit() are sync, to_list() is async
     cursor = MagicMock()
     cursor.sort.return_value = cursor
-    cursor.skip.return_value = cursor
     cursor.limit.return_value = cursor
     cursor.to_list = AsyncMock(return_value=[v1_record])
 
