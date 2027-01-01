@@ -226,6 +226,39 @@ def drop_repeated_closes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def close_copy(event: Any) -> dict[str, dict[str, float | None]]:
+    """What one copy of a ``position_closed`` says, under the name of the copy (#1165).
+
+    tradeengine publishes each close twice. Only the copy of the positions row (``record_position_close``) has
+    ``pnl_from_exchange`` in its body; any other event counts as the copy of the strategy position.
+    """
+    name = "row" if "pnl_from_exchange" in event.payload else "strategy"
+    return {name: {"pnl": event.pnl, "fee": event.fee}}
+
+
+def close_values(
+    copies: dict[str, dict[str, float | None]],
+) -> tuple[float | None, float | None]:
+    """The ``(pnl, fee)`` of a close from the copies known so far, the same in any order of arrival (#1165).
+
+    The strategy copy's profit is used when it is known, because the row copy's adds up all closes of the row.
+    The strategy copy has already taken off a fee it knows; the row copy never has. The result is after the fee.
+    shortcut: a fee in another asset than USDT is taken off as if it were USDT, and not by the strategy copy; the
+    event does not name the asset until PetroSa2/petrosa-tradeengine#1034.
+    """
+    strategy = copies.get("strategy") or {}
+    row = copies.get("row") or {}
+    pnl, fee = strategy.get("pnl"), strategy.get("fee")
+    after_fee = pnl is not None and fee is not None
+    if pnl is None and row.get("pnl") is not None:
+        pnl, fee = row["pnl"], row.get("fee") if row.get("fee") is not None else fee
+    elif fee is None:
+        fee = row.get("fee")
+    if pnl is not None and fee is not None and not after_fee:
+        pnl = round(pnl - fee, 8)  # the scale of the MySQL column
+    return pnl, fee
+
+
 def legacy_event_id(row: dict[str, Any]) -> str | None:
     """The `_id` a scoped row had before #1034 (fills) or #1161 (closes): ``order_id:event_type``.
 

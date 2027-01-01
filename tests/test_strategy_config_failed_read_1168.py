@@ -87,9 +87,9 @@ def _assert_nothing_written(mongo):
 @pytest.mark.parametrize(
     ("url", "body", "status"),
     [
-        pytest.param(CONFIG, UPDATE, 500, id="update"),
+        pytest.param(CONFIG, UPDATE, 503, id="update"),
         pytest.param(
-            ROLLBACK, {"changed_by": "tester", "target_version": 6}, 400, id="rollback"
+            ROLLBACK, {"changed_by": "tester", "target_version": 6}, 503, id="rollback"
         ),
     ],
 )
