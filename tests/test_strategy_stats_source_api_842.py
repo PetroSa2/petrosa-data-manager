@@ -28,7 +28,8 @@ def client():
     configuration = MagicMock()
     configuration.get_app_config = AsyncMock(side_effect=lambda: stored)
 
-    async def upsert(parameters, changed_by, reason=None):
+    async def upsert(parameters, changed_by, reason=None, expected_version=None):
+        assert expected_version == stored["version"]
         stored.update(
             parameters=parameters,
             version=stored["version"] + 1,

@@ -42,8 +42,10 @@ async def test_upsert_global_writes_split_collection(mock_mongodb):
     assert result["parameters"] == {"a": 1}
     mock_mongodb.db.strategy_configs_global.replace_one.assert_called_once()
     assert mock_mongodb.db.strategy_configs_global.replace_one.call_args.args[0] == {
-        "strategy_id": "s1"
+        "_id": '["s1", null, null]',
+        "version": None,
     }
+    assert result["strategy_id"] == "s1"
     audit_record = mock_mongodb.db.strategy_config_audit.insert_one.call_args.args[0]
     assert audit_record["_id"]
 
@@ -55,16 +57,21 @@ async def test_upsert_symbol_side_writes_symbol_collection(mock_mongodb):
     mock_mongodb.db.strategy_config_audit.insert_one = AsyncMock()
 
     repo = ConfigurationRepository(mongodb_adapter=mock_mongodb, mysql_adapter=None)
-    await repo.upsert_strategy_config(
+    result = await repo.upsert_strategy_config(
         "s1", {"a": 1}, "tester", symbol="BTCUSDT", side="LONG"
     )
 
     mock_mongodb.db.strategy_configs_symbol.replace_one.assert_called_once()
     assert mock_mongodb.db.strategy_configs_symbol.replace_one.call_args.args[0] == {
-        "strategy_id": "s1",
-        "symbol": "BTCUSDT",
-        "side": "LONG",
+        "_id": '["s1", "BTCUSDT", "LONG"]',
+        "version": None,
     }
+    assert result is not None
+    assert (result["strategy_id"], result["symbol"], result["side"]) == (
+        "s1",
+        "BTCUSDT",
+        "LONG",
+    )
 
 
 @pytest.mark.asyncio

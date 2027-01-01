@@ -346,6 +346,7 @@ class TestRollback:
 
     @pytest.mark.asyncio
     async def test_rollback_returns_false_when_no_previous(self, mock_mongodb):
+        mock_mongodb.db.app_config.find_one = AsyncMock(return_value={"version": 1})
         cursor = MagicMock()
         cursor.sort.return_value = cursor
         cursor.skip.return_value = cursor
@@ -361,6 +362,7 @@ class TestRollback:
 
     @pytest.mark.asyncio
     async def test_rollback_returns_false_when_target_lacks_params(self, mock_mongodb):
+        mock_mongodb.db.app_config.find_one = AsyncMock(return_value={"version": 1})
         mock_mongodb.db.app_config_audit.find_one = AsyncMock(
             return_value={"version": 1, "new_parameters": None}
         )

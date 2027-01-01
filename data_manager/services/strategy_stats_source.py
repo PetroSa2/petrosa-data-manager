@@ -112,6 +112,7 @@ async def set_source(
         parameters=parameters,
         changed_by=changed_by,
         reason=f"{CONFIG_KEY} -> {source}; decision: {decision_ref}",
+        expected_version=existing.get("version", 0),
     )
     if not config:
         raise RuntimeError("application config update failed")

@@ -2,6 +2,7 @@
 Repository for configuration management and audit trails.
 """
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -14,6 +15,7 @@ except ImportError:
 from typing import Any
 
 from prometheus_client import Counter
+from pymongo.errors import DuplicateKeyError
 
 from data_manager.db.repositories.base_repository import BaseRepository
 from data_manager.models.config import ConfigAudit, ConfigurationDocument
@@ -33,6 +35,45 @@ class ConfigWriteError(RuntimeError):
     """A config save failed part-way, so whether it is stored is unknown."""
 
 
+class ConfigConflictError(RuntimeError):
+    """Another write changed the stored config since it was read; nothing was written."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the config was changed by another write at the same moment; "
+            "nothing was saved, read it again"
+        )
+
+
+def _check_version(existing: dict[str, Any] | None, expected: int | None) -> None:
+    """Refuse a write whose caller built it on another version than the stored one."""
+    if expected is not None and (existing or {}).get("version", 0) != expected:
+        raise ConfigConflictError
+
+
+async def _save_over(
+    collection: Any, existing: dict[str, Any] | None, first_id: str, doc: dict[str, Any]
+) -> None:
+    """Store ``doc`` only if the collection still holds ``existing`` (``None``: nothing), in one step.
+
+    Data-manager runs in more than one pod, so the database decides who came first. A first write has a fixed
+    ``_id``: of two, the database refuses one.
+    shortcut: writes through the generic gateway do not use this check; a first write there, at the same moment,
+    can leave a second document. Move those writers to the config routes to close it.
+    """
+    if existing is None:
+        read: dict[str, Any] = {"_id": first_id, "version": None}
+    else:
+        # A deleted and newly created config can have the same version again, not the same time
+        read = {k: existing.get(k) for k in ("_id", "version", "updated_at")}
+    try:
+        result = await collection.replace_one(read, doc, upsert=existing is None)
+    except DuplicateKeyError as e:
+        raise ConfigConflictError from e
+    if existing is not None and result.matched_count == 0:
+        raise ConfigConflictError
+
+
 class ConfigurationRepository(BaseRepository):
     """
     Repository for managing application and strategy configurations in MongoDB.
@@ -46,36 +87,46 @@ class ConfigurationRepository(BaseRepository):
         Raises:
             ConfigReadError: no database connection, or the read failed.
         """
+        config = await self._read_app_config()
+        if config:
+            config.pop("_id", None)
+        return config
+
+    async def _read_app_config(self) -> dict[str, Any] | None:
         if not self.mongodb or not self.mongodb.is_connected:
             raise ConfigReadError("application config unreadable: not connected")
 
         try:
             # Application config is a single document in app_config collection
-            config = await self.mongodb.db.app_config.find_one({})
-            if config:
-                config.pop("_id", None)
-            return config
+            return await self.mongodb.db.app_config.find_one({})
         except Exception as e:
             logger.error(f"Error fetching app config: {e}")
             raise ConfigReadError("application config unreadable: read failed") from e
 
     async def upsert_app_config(
-        self, parameters: dict[str, Any], changed_by: str, reason: str | None = None
+        self,
+        parameters: dict[str, Any],
+        changed_by: str,
+        reason: str | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any] | None:
         """
         Update application configuration and create audit record.
 
+        ``expected_version`` is the version the parameters were built on (0: nothing stored).
         Returns ``None`` when the save failed or was not confirmed.
 
         Raises:
             ConfigReadError: the stored config cannot be read; nothing was written.
+            ConfigConflictError: another write came first; nothing was written.
         """
         if not self.mongodb or not self.mongodb.is_connected:
             raise ConfigReadError("application config unreadable: not connected")
 
         try:
             now = datetime.now(UTC)
-            existing = await self.get_app_config()
+            existing = await self._read_app_config()
+            _check_version(existing, expected_version)
 
             old_params = existing.get("parameters") if existing else None
             version = (existing.get("version", 0) + 1) if existing else 1
@@ -92,7 +143,9 @@ class ConfigurationRepository(BaseRepository):
             }
 
             # Update current config
-            await self.mongodb.db.app_config.replace_one({}, config_doc, upsert=True)
+            await _save_over(
+                self.mongodb.db.app_config, existing, "application", config_doc
+            )
 
             # Create audit record
             audit_record = ConfigAudit(
@@ -112,7 +165,7 @@ class ConfigurationRepository(BaseRepository):
 
             return config_doc
 
-        except ConfigReadError:
+        except (ConfigReadError, ConfigConflictError):
             raise
         except Exception as e:
             logger.error(f"Error upserting app config: {e}")
@@ -127,6 +180,15 @@ class ConfigurationRepository(BaseRepository):
             ConfigReadError: no database connection, or the read failed.
             ValueError: a side without a symbol.
         """
+        config, _ = await self._read_strategy_config(strategy_id, symbol, side)
+        if config:
+            config.pop("_id", None)
+        return config
+
+    async def _read_strategy_config(
+        self, strategy_id: str, symbol: str | None, side: str | None
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """The stored config, and whether it comes from the retired collection."""
         if side is not None and symbol is None:
             raise ValueError("side requires symbol")
         if not self.mongodb or not self.mongodb.is_connected:
@@ -141,6 +203,7 @@ class ConfigurationRepository(BaseRepository):
                 query = {"strategy_id": strategy_id, "symbol": symbol, "side": side}
 
             config = await collection.find_one(query)
+            retired = False
             if config is None:
                 legacy = await self.mongodb.db.strategy_configs.find_one(
                     {"strategy_id": strategy_id, "symbol": symbol, "side": side}
@@ -156,9 +219,8 @@ class ConfigurationRepository(BaseRepository):
                     )
                     LEGACY_STRATEGY_CONFIG_READS.inc()
                     config = legacy
-            if config:
-                config.pop("_id", None)
-            return config
+                    retired = True
+            return config, retired
         except Exception as e:
             logger.error(f"Error fetching strategy config for {strategy_id}: {e}")
             raise ConfigReadError("strategy config unreadable: read failed") from e
@@ -172,13 +234,16 @@ class ConfigurationRepository(BaseRepository):
         side: str | None = None,
         reason: str | None = None,
         action: str = "UPDATE",
+        expected_version: int | None = None,
     ) -> dict[str, Any] | None:
         """Update strategy configuration and create audit record.
 
+        ``expected_version`` is the version the parameters were built on (0: nothing stored).
         Returns ``None`` when the save failed or was not confirmed.
 
         Raises:
             ConfigReadError: the stored config cannot be read; nothing was written.
+            ConfigConflictError: another write came first; nothing was written.
         """
         if not self.mongodb or not self.mongodb.is_connected:
             raise ConfigReadError("strategy config unreadable: not connected")
@@ -187,7 +252,10 @@ class ConfigurationRepository(BaseRepository):
             if side is not None and symbol is None:
                 raise ValueError("side requires symbol")
             now = datetime.now(UTC)
-            existing = await self.get_strategy_config(strategy_id, symbol, side)
+            existing, retired = await self._read_strategy_config(
+                strategy_id, symbol, side
+            )
+            _check_version(existing, expected_version)
 
             old_params = existing.get("parameters") if existing else None
             version = (existing.get("version", 0) + 1) if existing else 1
@@ -211,13 +279,11 @@ class ConfigurationRepository(BaseRepository):
                 if symbol is None
                 else self.mongodb.db.strategy_configs_symbol
             )
-            key = {"strategy_id": strategy_id}
-            if symbol is not None:
-                key.update({"symbol": symbol, "side": side})
-            await collection.replace_one(
-                key,
+            await _save_over(
+                collection,
+                None if retired else existing,
+                json.dumps([strategy_id, symbol, side]),
                 config_doc,
-                upsert=True,
             )
 
             # Create audit record
@@ -241,7 +307,7 @@ class ConfigurationRepository(BaseRepository):
 
             return config_doc
 
-        except ConfigReadError:
+        except (ConfigReadError, ConfigConflictError):
             raise
         except Exception as e:
             logger.error(f"Error upserting strategy config: {e}")
@@ -307,6 +373,7 @@ class ConfigurationRepository(BaseRepository):
         Raises:
             ConfigReadError: no database connection, or a read failed; nothing was written.
             ConfigWriteError: the save failed or was not confirmed.
+            ConfigConflictError: another write came first; nothing was written.
         """
         if side is not None and symbol is None:
             return False, "side requires symbol", None
@@ -314,6 +381,13 @@ class ConfigurationRepository(BaseRepository):
             raise ConfigReadError("config history unreadable: not connected")
 
         try:
+            # Read before the history: "previous" is only right while this version is the stored one
+            current = (
+                await self.get_app_config()
+                if config_type == "application"
+                else await self.get_strategy_config(strategy_id or "", symbol, side)
+            ) or {}
+
             # 1. Find the target version parameters
             collection_name = (
                 "app_config_audit"
@@ -356,6 +430,7 @@ class ConfigurationRepository(BaseRepository):
                     parameters=target_params,
                     changed_by=changed_by,
                     reason=rollback_reason,
+                    expected_version=current.get("version", 0),
                 )
             else:
                 result = await self.upsert_strategy_config(
@@ -366,6 +441,7 @@ class ConfigurationRepository(BaseRepository):
                     side=side,
                     reason=rollback_reason,
                     action="ROLLBACK",
+                    expected_version=current.get("version", 0),
                 )
 
             if result:
@@ -374,7 +450,7 @@ class ConfigurationRepository(BaseRepository):
                 "rollback not confirmed: it may have been saved, read the config first"
             )
 
-        except (ConfigReadError, ConfigWriteError):
+        except (ConfigReadError, ConfigWriteError, ConfigConflictError):
             raise
         except Exception as e:  # the two saves above catch their own errors
             logger.error(f"Error reading config history for a rollback: {e}")

@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from data_manager.db.database_manager import DatabaseManager
 from data_manager.db.repositories.configuration_repository import (
+    ConfigConflictError,
     ConfigReadError,
     ConfigWriteError,
 )
@@ -221,7 +222,10 @@ async def update_application_config(request: AppConfigRequest):
             parameters[strategy_stats_source.CONFIG_KEY] = current_source
 
         config = await db_manager.configuration.upsert_app_config(
-            parameters=parameters, changed_by=request.changed_by, reason=request.reason
+            parameters=parameters,
+            changed_by=request.changed_by,
+            reason=request.reason,
+            expected_version=existing.get("version", 0),
         )
 
         if not config:
@@ -243,6 +247,8 @@ async def update_application_config(request: AppConfigRequest):
         return {"success": True, "data": data}
     except ConfigReadError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except ConfigConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Error updating application config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -295,6 +301,8 @@ async def put_strategy_stats_source(request: StrategyStatsSourceRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ConfigConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     logger.warning(
@@ -401,6 +409,8 @@ async def update_strategy_config(
         return {"success": True, "data": data}
     except ConfigReadError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except ConfigConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Error updating strategy config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -528,13 +538,15 @@ async def get_strategy_audit_trail(
 
 
 async def _rollback(**kwargs: Any) -> dict[str, Any]:
-    """Run a rollback and return the saved document: 400 bad request, 503 nothing written, 500 unconfirmed."""
+    """Run a rollback and return the saved document: 400 bad request, 503 or 409 nothing written, 500 unconfirmed."""
     if not db_manager or not db_manager.configuration:
         raise HTTPException(status_code=503, detail="Database manager not available")
     try:
         _, error, config = await db_manager.configuration.rollback(**kwargs)
     except ConfigReadError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except ConfigConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ConfigWriteError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     if config is None:
