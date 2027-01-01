@@ -25,6 +25,10 @@ LEGACY_STRATEGY_CONFIG_READS = Counter(
 )
 
 
+class ConfigReadError(RuntimeError):
+    """The stored application config could not be read, so what it holds is unknown."""
+
+
 class ConfigurationRepository(BaseRepository):
     """
     Repository for managing application and strategy configurations in MongoDB.
@@ -33,9 +37,13 @@ class ConfigurationRepository(BaseRepository):
     """
 
     async def get_app_config(self) -> dict[str, Any] | None:
-        """Get the current application configuration."""
+        """Get the current application configuration; ``None`` only when none is stored.
+
+        Raises:
+            ConfigReadError: no database connection, or the read failed.
+        """
         if not self.mongodb or not self.mongodb.is_connected:
-            return None
+            raise ConfigReadError("application config unreadable: not connected")
 
         try:
             # Application config is a single document in app_config collection
@@ -45,13 +53,15 @@ class ConfigurationRepository(BaseRepository):
             return config
         except Exception as e:
             logger.error(f"Error fetching app config: {e}")
-            return None
+            raise ConfigReadError("application config unreadable: read failed") from e
 
     async def upsert_app_config(
         self, parameters: dict[str, Any], changed_by: str, reason: str | None = None
     ) -> dict[str, Any] | None:
         """
         Update application configuration and create audit record.
+
+        Returns ``None`` without writing when the stored config cannot be read.
         """
         if not self.mongodb or not self.mongodb.is_connected:
             return None

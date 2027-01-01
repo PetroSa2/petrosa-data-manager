@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from data_manager.db.repositories.configuration_repository import (
+    ConfigReadError,
     ConfigurationRepository,
 )
 
@@ -40,15 +41,17 @@ def mock_mongodb():
 
 class TestGetAppConfig:
     @pytest.mark.asyncio
-    async def test_returns_none_when_mongodb_is_none(self):
+    async def test_raises_when_mongodb_is_none(self):
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=None)
-        assert await repo.get_app_config() is None
+        with pytest.raises(ConfigReadError):
+            await repo.get_app_config()
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_disconnected(self, mock_mongodb):
+    async def test_raises_when_disconnected(self, mock_mongodb):
         mock_mongodb.is_connected = False
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
-        assert await repo.get_app_config() is None
+        with pytest.raises(ConfigReadError):
+            await repo.get_app_config()
 
     @pytest.mark.asyncio
     async def test_returns_config_and_strips_id(self, mock_mongodb):
@@ -67,10 +70,11 @@ class TestGetAppConfig:
         assert await repo.get_app_config() is None
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_exception(self, mock_mongodb):
+    async def test_raises_on_exception(self, mock_mongodb):
         mock_mongodb.db.app_config.find_one = AsyncMock(side_effect=RuntimeError("x"))
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
-        assert await repo.get_app_config() is None
+        with pytest.raises(ConfigReadError):
+            await repo.get_app_config()
 
 
 class TestUpsertAppConfig:

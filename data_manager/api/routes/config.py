@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, status
 from pydantic import BaseModel, Field
 
 from data_manager.db.database_manager import DatabaseManager
+from data_manager.db.repositories.configuration_repository import ConfigReadError
 from data_manager.models.config import ConfigAudit
 from data_manager.services import strategy_stats_source
 
@@ -178,6 +179,8 @@ async def get_application_config():
         }
         return {"success": True, "data": data}
 
+    except ConfigReadError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Error fetching application config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -241,6 +244,8 @@ async def update_application_config(request: AppConfigRequest):
             else config["updated_at"],
         }
         return {"success": True, "data": data}
+    except ConfigReadError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Error updating application config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -262,7 +267,10 @@ async def get_strategy_stats_source():
     if not db_manager or not db_manager.configuration:
         raise HTTPException(status_code=503, detail="Database manager not available")
     strategy_stats_source.reset_cache()
-    config = await db_manager.configuration.get_app_config() or {}
+    try:
+        config = await db_manager.configuration.get_app_config() or {}
+    except ConfigReadError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     return {
         "success": True,
         "data": {
