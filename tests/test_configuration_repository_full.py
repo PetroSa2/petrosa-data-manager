@@ -34,6 +34,7 @@ def mock_mongodb():
     ):
         coll = MagicMock()
         setattr(mongodb.db, name, coll)
+    mongodb.db.strategy_configs.find_one = AsyncMock(return_value=None)
     # Also support db[name] dict-style access for get_audit_trail / rollback.
     mongodb.db.__getitem__.side_effect = lambda name: getattr(mongodb.db, name)
     return mongodb
@@ -126,9 +127,10 @@ class TestUpsertAppConfig:
 
 class TestGetStrategyConfig:
     @pytest.mark.asyncio
-    async def test_returns_none_when_disconnected(self):
+    async def test_raises_when_disconnected(self):
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=None)
-        assert await repo.get_strategy_config("s1") is None
+        with pytest.raises(ConfigReadError):
+            await repo.get_strategy_config("s1")
 
     @pytest.mark.asyncio
     async def test_returns_config_and_strips_id(self, mock_mongodb):
@@ -146,12 +148,22 @@ class TestGetStrategyConfig:
         assert called_with["side"] == "long"
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_exception(self, mock_mongodb):
+    async def test_raises_on_exception(self, mock_mongodb):
         mock_mongodb.db.strategy_configs_global.find_one = AsyncMock(
             side_effect=RuntimeError("x")
         )
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
-        assert await repo.get_strategy_config("s1") is None
+        with pytest.raises(ConfigReadError):
+            await repo.get_strategy_config("s1")
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_side_without_a_symbol(self, mock_mongodb):
+        find_one = AsyncMock(return_value={"strategy_id": "s1", "parameters": {"a": 1}})
+        mock_mongodb.db.strategy_configs_global.find_one = find_one
+        repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
+        with pytest.raises(ValueError, match="side requires symbol"):
+            await repo.get_strategy_config("s1", side="LONG")
+        find_one.assert_not_awaited()
 
 
 class TestUpsertStrategyConfig:
@@ -162,7 +174,7 @@ class TestUpsertStrategyConfig:
 
     @pytest.mark.asyncio
     async def test_create_when_no_existing(self, mock_mongodb):
-        mock_mongodb.db.strategy_configs.find_one = AsyncMock(return_value=None)
+        mock_mongodb.db.strategy_configs_global.find_one = AsyncMock(return_value=None)
         mock_mongodb.db.strategy_configs_global.replace_one = AsyncMock()
         mock_mongodb.db.strategy_config_audit.insert_one = AsyncMock()
 
