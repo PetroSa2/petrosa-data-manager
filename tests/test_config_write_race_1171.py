@@ -264,6 +264,24 @@ async def test_the_switch_never_undoes_an_update(
 
 
 @pytest.mark.asyncio
+async def test_a_write_within_the_same_millisecond_is_not_replaced(
+    http: Any, db: Any, hooks: dict
+) -> None:
+    await _store_application(db)
+    newer = {"version": 8, "parameters": {"enabled_strategies": ["new"]}}
+    hooks["app_config", "replace_one"] = lambda: db.app_config.update_one(
+        {}, {"$set": newer}
+    )
+
+    answer = await http.post(APPLICATION, json=_update("a"))
+
+    assert answer.status_code == 409
+    (stored,) = await _all(db, "app_config")
+    assert {key: stored[key] for key in newer} == newer
+    assert stored["updated_at"] == START.replace(tzinfo=None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", SCOPES)
 async def test_of_two_strategy_writes_one_is_stored(
     scope: str, http: Any, db: Any, hooks: dict
