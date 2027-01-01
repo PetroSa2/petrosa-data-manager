@@ -77,23 +77,6 @@ class AppConfigRequest(BaseModel):
     )
 
 
-class AppConfigResponse(BaseModel):
-    """Application configuration response model."""
-
-    enabled_strategies: list[str]
-    symbols: list[str]
-    candle_periods: list[str]
-    min_confidence: float
-    max_confidence: float
-    max_positions: int
-    position_sizes: list[int]
-    llm_spend_ceiling_usd_per_day: float = 5.0
-    version: int
-    source: str
-    created_at: str
-    updated_at: str
-
-
 class StrategyConfigRequest(BaseModel):
     """Strategy configuration request model."""
 
@@ -105,17 +88,6 @@ class StrategyConfigRequest(BaseModel):
     )
 
 
-class StrategyConfigResponse(BaseModel):
-    """Strategy configuration response model."""
-
-    parameters: dict[str, Any]
-    version: int
-    source: str
-    is_override: bool
-    created_at: str
-    updated_at: str
-
-
 class RollbackRequest(BaseModel):
     """Request model for rolling back configuration."""
 
@@ -124,6 +96,49 @@ class RollbackRequest(BaseModel):
     )
     changed_by: str = Field(..., description="Who is performing the rollback")
     reason: str | None = Field(None, description="Reason for rollback")
+
+
+def _iso(value: Any) -> Any:
+    return value.isoformat() if isinstance(value, datetime) else value
+
+
+def _application_answer(config: dict[str, Any]) -> dict[str, Any]:
+    params = config.get("parameters", {})
+    return {
+        "success": True,
+        "data": {
+            "enabled_strategies": params.get("enabled_strategies", []),
+            "symbols": params.get("symbols", []),
+            "candle_periods": params.get("candle_periods", []),
+            "min_confidence": params.get("min_confidence", 0.6),
+            "max_confidence": params.get("max_confidence", 0.95),
+            "max_positions": params.get("max_positions", 10),
+            "position_sizes": params.get("position_sizes", [100, 200, 500, 1000]),
+            "llm_spend_ceiling_usd_per_day": params.get(
+                "llm_spend_ceiling_usd_per_day", 5.0
+            ),
+            "version": config.get("version", 0),
+            "source": "mongodb",
+            "created_at": _iso(config.get("created_at", "")),
+            "updated_at": _iso(config.get("updated_at", "")),
+        },
+    }
+
+
+def _strategy_answer(
+    config: dict[str, Any], symbol: str | None, side: str | None
+) -> dict[str, Any]:
+    return {
+        "success": True,
+        "data": {
+            "parameters": config.get("parameters", {}),
+            "version": config.get("version", 0),
+            "source": "mongodb",
+            "is_override": bool(symbol or side),
+            "created_at": _iso(config.get("created_at", "")),
+            "updated_at": _iso(config.get("updated_at", "")),
+        },
+    }
 
 
 @router.get("/application", response_model=dict[str, Any])
@@ -156,28 +171,7 @@ async def get_application_config():
                 },
             }
 
-        params = config.get("parameters", {})
-        data = {
-            "enabled_strategies": params.get("enabled_strategies", []),
-            "symbols": params.get("symbols", []),
-            "candle_periods": params.get("candle_periods", []),
-            "min_confidence": params.get("min_confidence", 0.6),
-            "max_confidence": params.get("max_confidence", 0.95),
-            "max_positions": params.get("max_positions", 10),
-            "position_sizes": params.get("position_sizes", [100, 200, 500, 1000]),
-            "llm_spend_ceiling_usd_per_day": params.get(
-                "llm_spend_ceiling_usd_per_day", 5.0
-            ),
-            "version": config.get("version", 0),
-            "source": "mongodb",
-            "created_at": config.get("created_at").isoformat()
-            if isinstance(config.get("created_at"), datetime)
-            else config.get("created_at", ""),
-            "updated_at": config.get("updated_at").isoformat()
-            if isinstance(config.get("updated_at"), datetime)
-            else config.get("updated_at", ""),
-        }
-        return {"success": True, "data": data}
+        return _application_answer(config)
 
     except ConfigReadError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
@@ -318,10 +312,6 @@ async def put_strategy_stats_source(request: StrategyStatsSourceRequest):
     }
 
 
-def _iso(value: Any) -> Any:
-    return value.isoformat() if isinstance(value, datetime) else value
-
-
 @router.get("/strategies/{strategy_id}", response_model=dict[str, Any])
 async def get_strategy_config(
     strategy_id: str,
@@ -351,19 +341,7 @@ async def get_strategy_config(
                 },
             }
 
-        data = {
-            "parameters": config.get("parameters", {}),
-            "version": config.get("version", 0),
-            "source": "mongodb",
-            "is_override": bool(symbol or side),
-            "created_at": config.get("created_at").isoformat()
-            if isinstance(config.get("created_at"), datetime)
-            else config.get("created_at", ""),
-            "updated_at": config.get("updated_at").isoformat()
-            if isinstance(config.get("updated_at"), datetime)
-            else config.get("updated_at", ""),
-        }
-        return {"success": True, "data": data}
+        return _strategy_answer(config, symbol, side)
     except ConfigReadError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
@@ -544,7 +522,7 @@ async def get_strategy_audit_trail(
     )
 
 
-@router.post("/rollback/application", response_model=AppConfigResponse)
+@router.post("/rollback/application", response_model=dict[str, Any])
 async def rollback_app_config(request: RollbackRequest):
     """Rollback application configuration."""
     if not db_manager or not db_manager.configuration:
@@ -560,12 +538,11 @@ async def rollback_app_config(request: RollbackRequest):
     if not success:
         raise HTTPException(status_code=400, detail=error)
 
-    return await get_application_config()
+    # Answer from the saved document: a second read can fail or show a later version.
+    return _application_answer(config)
 
 
-@router.post(
-    "/rollback/strategies/{strategy_id}", response_model=StrategyConfigResponse
-)
+@router.post("/rollback/strategies/{strategy_id}", response_model=dict[str, Any])
 async def rollback_strategy_config(
     strategy_id: str,
     request: RollbackRequest,
@@ -589,7 +566,7 @@ async def rollback_strategy_config(
     if not success:
         raise HTTPException(status_code=400, detail=error)
 
-    return await get_strategy_config(strategy_id, symbol, side)
+    return _strategy_answer(config, symbol, side)
 
 
 # -------------------------------------------------------------------------
