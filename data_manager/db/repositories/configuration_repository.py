@@ -26,7 +26,7 @@ LEGACY_STRATEGY_CONFIG_READS = Counter(
 
 
 class ConfigReadError(RuntimeError):
-    """The stored application config could not be read, so what it holds is unknown."""
+    """A stored config could not be read, so what it holds is unknown."""
 
 
 class ConfigurationRepository(BaseRepository):
@@ -112,13 +112,18 @@ class ConfigurationRepository(BaseRepository):
     async def get_strategy_config(
         self, strategy_id: str, symbol: str | None = None, side: str | None = None
     ) -> dict[str, Any] | None:
-        """Get strategy configuration (global, symbol, or symbol-side)."""
+        """Get strategy configuration (global, symbol, or symbol-side); ``None`` only when none is stored.
+
+        Raises:
+            ConfigReadError: no database connection, or the read failed.
+            ValueError: a side without a symbol.
+        """
+        if side is not None and symbol is None:
+            raise ValueError("side requires symbol")
         if not self.mongodb or not self.mongodb.is_connected:
-            return None
+            raise ConfigReadError("strategy config unreadable: not connected")
 
         try:
-            if side is not None and symbol is None:
-                raise ValueError("side requires symbol")
             if symbol is None:
                 collection = self.mongodb.db.strategy_configs_global
                 query = {"strategy_id": strategy_id}
@@ -147,7 +152,7 @@ class ConfigurationRepository(BaseRepository):
             return config
         except Exception as e:
             logger.error(f"Error fetching strategy config for {strategy_id}: {e}")
-            return None
+            raise ConfigReadError("strategy config unreadable: read failed") from e
 
     async def upsert_strategy_config(
         self,
@@ -159,7 +164,10 @@ class ConfigurationRepository(BaseRepository):
         reason: str | None = None,
         action: str = "UPDATE",
     ) -> dict[str, Any] | None:
-        """Update strategy configuration and create audit record."""
+        """Update strategy configuration and create audit record.
+
+        Returns ``None`` without writing when the stored config cannot be read.
+        """
         if not self.mongodb or not self.mongodb.is_connected:
             return None
 

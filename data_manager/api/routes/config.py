@@ -364,6 +364,8 @@ async def get_strategy_config(
             else config.get("updated_at", ""),
         }
         return {"success": True, "data": data}
+    except ConfigReadError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Error fetching strategy config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
