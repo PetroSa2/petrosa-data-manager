@@ -95,7 +95,7 @@ class RollbackRequest(BaseModel):
     """Request model for rolling back configuration."""
 
     target_version: int | None = Field(
-        None, description="Specific version to rollback to"
+        None, ge=0, lt=2**63, description="Specific version to rollback to"
     )
     changed_by: str = Field(..., description="Who is performing the rollback")
     reason: str | None = Field(None, description="Reason for rollback")
