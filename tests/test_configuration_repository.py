@@ -25,6 +25,7 @@ def mock_mongodb():
     mongodb.db.strategy_configs_global = MagicMock()
     mongodb.db.strategy_configs_symbol = MagicMock()
     mongodb.db.strategy_config_audit = MagicMock()
+    mongodb.db.strategy_configs.find_one = AsyncMock(return_value=None)
 
     return mongodb
 
