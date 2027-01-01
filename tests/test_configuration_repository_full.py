@@ -156,6 +156,15 @@ class TestGetStrategyConfig:
         with pytest.raises(ConfigReadError):
             await repo.get_strategy_config("s1")
 
+    @pytest.mark.asyncio
+    async def test_refuses_a_side_without_a_symbol(self, mock_mongodb):
+        find_one = AsyncMock(return_value={"strategy_id": "s1", "parameters": {"a": 1}})
+        mock_mongodb.db.strategy_configs_global.find_one = find_one
+        repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
+        with pytest.raises(ValueError, match="side requires symbol"):
+            await repo.get_strategy_config("s1", side="LONG")
+        find_one.assert_not_awaited()
+
 
 class TestUpsertStrategyConfig:
     @pytest.mark.asyncio
