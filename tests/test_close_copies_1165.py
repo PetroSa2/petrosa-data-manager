@@ -151,6 +151,7 @@ class _Mysql:
     def __init__(self) -> None:
         self.rows: dict[str, dict] = {}
         self.failures = 0
+        self.rejected: set[str] = set()
         self.replaced: list[tuple] = []
 
     def write(
@@ -159,6 +160,8 @@ class _Mysql:
         if self.failures:
             self.failures -= 1
             raise ConnectionError("mysql is down")
+        if any(row.event_key in self.rejected for row in rows):
+            raise module.MySqlRejectedRows("bad row")
         for row in rows:
             if insert_only:
                 self.rows.setdefault(row.event_key, row.model_dump())
@@ -391,3 +394,56 @@ async def test_two_positions_closed_by_one_order_are_not_mixed(order):
             KEY: (9.9, 0.1),
             "700:9002:position_closed": (4.8, 0.2),
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [1, -1])
+async def test_two_closes_that_name_no_position_are_not_mixed(order):
+    """Nothing tells whether they are one close: the first is stored as it is."""
+    nameless = {"entry_order_id": None, "position_id": None}
+    bodies = [_strategy_copy(5.0, None, **nameless), _row_copy(20.0, 0.7, **nameless)]
+    world = _World()
+    for body in bodies[::order]:
+        await world.send(body)
+    await world.settle()
+    (stored,) = world.mongo.docs.values()
+    assert "close_copies" not in stored
+    assert (stored["pnl"], stored.get("fee")) == [(5.0, None), (19.3, 0.7)][::order][0]
+
+
+async def _merged_close_not_in_mysql_yet(world: _World) -> None:
+    await world.send(_strategy_copy(10.0, None))
+    await world.settle()
+    world.mysql.failures = 1
+    await world.send(_row_copy(10.0, 0.1))
+    await world.settle()
+    assert world.mysql.rows[KEY]["pnl"] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_a_bad_row_in_the_batch_does_not_keep_the_late_fee_out_of_mysql():
+    """MySQL rejects the batch, so the re-copy job writes row by row."""
+    world = _World()
+    await _merged_close_not_in_mysql_yet(world)
+    world.mysql.rejected = {"800:9009:position_closed"}
+    await world.send(_strategy_copy(1.0, 0.1, order_id="800", entry_order_id="9009"))
+    await world.settle()
+    await world.recopy()
+    world.mongo.docs.pop("800:9009:position_closed")
+    world.assert_stored(9.9, 0.1)
+    assert "mysql_copied_at" in world.mongo.docs[KEY]
+
+
+@pytest.mark.asyncio
+async def test_other_events_in_the_batch_of_a_merged_close_stay_insert_only():
+    world = _World()
+    await _merged_close_not_in_mysql_yet(world)
+    other = "800:9009:position_closed"
+    await world.send(_strategy_copy(1.0, 0.1, order_id="800", entry_order_id="9009"))
+    await world.settle()
+    world.mongo.docs[other].pop("mysql_copied_at")
+    world.mysql.rows[other]["pnl"] = 7.0  # a row that is there is never changed
+    await world.recopy()
+    assert world.mysql.rows[other]["pnl"] == 7.0
+    assert world.mysql.rows[KEY]["pnl"] == 9.9
+    assert world.mysql.replaced == [(9.9, 0.1)]
