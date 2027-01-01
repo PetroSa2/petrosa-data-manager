@@ -52,7 +52,7 @@ WRITES = [
         "POST",
         ROLLBACK,
         {"changed_by": "tester", "target_version": 6},
-        400,
+        503,
         id="rollback",
     ),
 ]
