@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 FILL_EVENT_TYPES = frozenset({"filled", "partial_fill"})
+POSITION_CLOSED = "position_closed"
 STREAM_FILL_REASON = "user_data_stream_fill"
 # Float noise allowed when per-trade quantities are summed against the order quantity.
 QTY_TOLERANCE = 1e-9
@@ -137,6 +138,7 @@ def execution_event_id(event: Any) -> str:
     Binance Futures order ids are unique per symbol only, so a fill with an order id and a symbol is scoped by
     symbol: a stream entry fill is ``symbol:order_id:trade_id:event_type`` (one per exchange trade), any other
     fill ``symbol:order_id:event_type`` (OCO and stream exit legs of one order still collapse to one doc).
+    A ``position_closed`` of an order is scoped by its position (see ``scoped_close_id``, #1161).
     Other events keep ``order_id:event_type``. A replay of the same event gives the same id.
     """
     row = {
@@ -146,7 +148,7 @@ def execution_event_id(event: Any) -> str:
         "reason": event.reason,
         "payload": event.payload,
     }
-    scoped = scoped_fill_id(row)
+    scoped = scoped_fill_id(row) or scoped_close_id(row)
     if scoped is not None:
         return scoped
     event_key = event.order_id or event.payload.get("idempotency_key")
@@ -174,21 +176,79 @@ def scoped_fill_id(row: dict[str, Any]) -> str | None:
     return f"{symbol}:{order_id}:{row['event_type']}"
 
 
-def legacy_fill_id(row: dict[str, Any]) -> str | None:
-    """The `_id` a symbol-scoped fill row had before #1034 (``order_id:event_type``); None for other rows."""
-    if scoped_fill_id(row) is None:
+def scoped_close_id(row: dict[str, Any]) -> str | None:
+    """The `_id` of a ``position_closed`` row since #1161; None for a row that keeps its old id.
+
+    ``symbol:order_id:position:trade_id:position_closed``, without the symbol or the trade id when the event has
+    none (tradeengine sends neither today). One exit order can close several positions, so each keeps its event.
+    ``position`` is the ``entry_order_id``, else the ``position_id``; with neither the row keeps its old id. Two
+    tradeengine modules publish each close. After a restart one of them has no ``position_id``, and their
+    ``idempotency_key`` values always differ, but both carry the entry order id of the position.
+    shortcut: several closes of one position by one order share an id while the event has no trade id.
+    """
+    keys = _close_keys(row)
+    if not keys:
+        return None
+    symbol, order_id, trade_id, _, position = keys[0]
+    parts = (symbol, order_id, position, trade_id, POSITION_CLOSED)
+    return ":".join(part for part in parts if part)
+
+
+def _close_keys(row: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
+    """What names the position a ``position_closed`` row closed, best first: two rows sharing one are one close."""
+    if row.get("event_type") != POSITION_CLOSED or not row.get("order_id"):
+        return []
+    symbol, order_id = order_key(row)
+    trade_id = trade_id_of(row)
+    trade = "" if trade_id is None else str(trade_id)
+    return [
+        (symbol, order_id, trade, name, str(value))
+        for name in ("entry_order_id", "position_id")
+        if (value := _field(row, name)) not in (None, "")
+    ]
+
+
+def drop_repeated_closes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep each ``position_closed`` once when it is stored under two ids (#1161).
+
+    That happens when the old id could not be looked up at insert (``payload.legacy_check_failed``), when pods of
+    the old and the new version store the same event during a rollout, or when only one copy of a close has an
+    ``entry_order_id``.
+    """
+    seen: set[tuple[str, str, str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        keys = _close_keys(row)
+        repeated = not seen.isdisjoint(keys)
+        seen.update(keys)
+        if not repeated:
+            out.append(row)
+    return out
+
+
+def legacy_event_id(row: dict[str, Any]) -> str | None:
+    """The `_id` a scoped row had before #1034 (fills) or #1161 (closes): ``order_id:event_type``.
+
+    None for a row whose id did not change.
+    """
+    if scoped_fill_id(row) is None and scoped_close_id(row) is None:
         return None
     return f"{row['order_id']}:{row['event_type']}"
 
 
-def same_legacy_fill(legacy: Any, row: dict[str, Any]) -> bool:
-    """True when ``legacy`` (stored under the pre-#1034 id) is the same fill as ``row``.
+def same_legacy_event(legacy: Any, row: dict[str, Any]) -> bool:
+    """True when ``legacy`` (stored under the old id) is the same event as ``row``.
 
-    Same symbol and same kind; for stream fills also the same trade. A legacy row of another trade, or of the
-    other kind (the old key kept only one of them), is not, so the fill the old key dropped is stored now.
+    A close: the same symbol, trade, and entry order or position; the old id kept only the first position an
+    order closed.
+    A fill: same symbol and same kind; for stream fills also the same trade. A legacy row of another trade, or of
+    the other kind (the old key kept only one of them), is not, so the fill the old key dropped is stored now.
     """
     if not isinstance(legacy, dict):
         return False
+    close_keys = _close_keys(row)
+    if close_keys:
+        return not set(close_keys).isdisjoint(_close_keys(legacy))
     if str(legacy.get("symbol") or "") != str(row.get("symbol") or ""):
         return False
     if is_per_trade_fill(legacy) != is_per_trade_fill(row):

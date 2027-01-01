@@ -41,8 +41,8 @@ from data_manager.observability.thin_data_evidence import (
 )
 from data_manager.services.fill_dedupe import (
     execution_event_id,
-    legacy_fill_id,
-    same_legacy_fill,
+    legacy_event_id,
+    same_legacy_event,
 )
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
@@ -572,8 +572,8 @@ class ExecutionEventsConsumer:
             legacy = await self._stored_under_legacy_id(collection, doc)
             if legacy is None:
                 # The lookup kept failing. The insert-failure path only logs and drops (core NATS, no
-                # redelivery), so store the fill under its trade key with a flag instead of losing it: the
-                # read path keeps one row per (order, trade) and the publisher seeds legacy trade ids (#1034).
+                # redelivery), so store the event under its new id with a flag instead of losing it: the read
+                # path keeps one row per trade or close, and the publisher seeds legacy trade ids (#1034, #1161).
                 execution_messages_failed.add(
                     1, {**_METRIC_ATTRS, "error_type": "legacy_lookup"}
                 )
@@ -584,7 +584,8 @@ class ExecutionEventsConsumer:
                 event.payload["legacy_check_failed"] = True
                 doc.setdefault("payload", {})["legacy_check_failed"] = True
             if legacy:
-                # A fill stored before #1034 and delivered again after the rollout: already stored (and copied).
+                # Stored under its old id (a fill before #1034, a close before #1161) and delivered again after
+                # the rollout: already stored. Its copy to MySQL keeps the old id too.
                 self._last_persist_was_insert = False
                 return True
             try:
@@ -611,14 +612,15 @@ class ExecutionEventsConsumer:
     async def _stored_under_legacy_id(
         collection: Any, doc: dict[str, Any]
     ) -> bool | None:
-        """True when this fill is already stored under its pre-#1034 ``order_id:event_type`` id.
+        """True when this fill or close is already stored under its old ``order_id:event_type`` id.
 
         None when the lookup still fails after the short bounded retries.
 
-        See ``same_legacy_fill`` for what counts as the same fill.
-        shortcut: one extra read per fill; drop this once no pre-#1034 fill can be redelivered.
+        See ``same_legacy_event`` for what counts as the same event.
+        shortcut: one extra read per fill and close; drop this once no event stored under an old id can be
+        redelivered.
         """
-        legacy_id = legacy_fill_id(doc)
+        legacy_id = legacy_event_id(doc)
         if legacy_id is None:
             return False
         legacy: Any = None
@@ -630,11 +632,13 @@ class ExecutionEventsConsumer:
                 break
             except Exception:
                 logger.warning(
-                    "legacy fill lookup failed (attempt %d)", attempt + 1, exc_info=True
+                    "legacy event lookup failed (attempt %d)",
+                    attempt + 1,
+                    exc_info=True,
                 )
         else:
             return None
-        return same_legacy_fill(legacy, doc)
+        return same_legacy_event(legacy, doc)
 
     async def _regime_at_fill(self, symbol: str, when: Any) -> str | None:
         """Stamp the regime without querying Mongo for every fill."""
