@@ -5,10 +5,12 @@ import json
 import logging
 import os
 import time
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from opentelemetry import trace
+from pymongo import ReturnDocument
 from pymongo.errors import PyMongoError
 
 try:
@@ -40,9 +42,13 @@ from data_manager.observability.thin_data_evidence import (
     record_execution_event_validation_error,
 )
 from data_manager.services.fill_dedupe import (
+    POSITION_CLOSED,
+    close_copy,
+    close_values,
     execution_event_id,
     legacy_event_id,
     same_legacy_event,
+    scoped_close_id,
 )
 from data_manager.utils.nats_trace_propagator import NATSTracePropagator
 from data_manager.utils.retry import is_permanent_data_error
@@ -549,6 +555,10 @@ class ExecutionEventsConsumer:
         if adapter is None or getattr(adapter, "db", None) is None:
             return False
         try:
+            copies = close_copy(event) if event.event_type == POSITION_CLOSED else None
+            if copies is not None:
+                pnl, fee = close_values(copies)
+                event = event.model_copy(update={"pnl": pnl, "fee": fee})
             doc = event.model_dump(exclude_none=True)
             if event.event_type in _FILL_EVENT_TYPES and event.symbol:
                 try:
@@ -561,6 +571,8 @@ class ExecutionEventsConsumer:
                 except Exception:
                     logger.warning("Could not stamp regime on fill", exc_info=True)
             doc["_id"] = execution_event_id(event)
+            if copies is not None and scoped_close_id(doc):
+                doc["close_copies"] = copies  # the other copy is added to it (#1165)
             doc = adapter._prepare_for_bson(doc)
             try:
                 from pymongo.errors import DuplicateKeyError
@@ -599,7 +611,12 @@ class ExecutionEventsConsumer:
                     "execution_event_already_persisted",
                     extra={"order_id": event.order_id, "event_type": event.event_type},
                 )
-                self._schedule_mysql_persist(event, doc["_id"])
+                merged = False
+                if "close_copies" in doc:
+                    stored = await self._merge_close_copy(collection, doc)
+                    merged = bool(stored.get("close_merged"))
+                    event = _event_of(stored)
+                self._schedule_mysql_persist(event, doc["_id"], merged)
                 return True
         except Exception as e:
             logger.error(
@@ -607,6 +624,34 @@ class ExecutionEventsConsumer:
                 f"{event.order_id}:{event.event_type}: {e}"
             )
             return False
+
+    @staticmethod
+    async def _merge_close_copy(collection: Any, doc: dict[str, Any]) -> dict[str, Any]:
+        """Add this copy of a close to the stored one and return the stored document (#1165).
+
+        The first event of each copy stays, so the other copy read here cannot change and two consumers write the
+        same values. One update sets the values and drops the MySQL stamp: until the MySQL row is written again,
+        ``ExecutionEventsRecopy`` sees the close as not copied. A close stored without ``close_copies`` (before
+        #1165, or by a pod of the old version) is not changed.
+        """
+        stored = await collection.find_one({"_id": doc["_id"]})
+        if stored is None:
+            raise RuntimeError(f"close {doc['_id']} exists but could not be read")
+        ((name, values),) = doc["close_copies"].items()
+        if not stored.get("close_copies"):
+            return dict(stored)
+        pnl, fee = close_values({**stored["close_copies"], name: values})
+        known = {k: v for k, v in (("pnl", pnl), ("fee", fee)) if v is not None}
+        final = await collection.find_one_and_update(
+            {"_id": doc["_id"], f"close_copies.{name}": {"$exists": False}},
+            {
+                "$set": {f"close_copies.{name}": values, "close_merged": True, **known},
+                "$unset": {"mysql_copied_at": ""},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        # None: an event of this copy is stored already, so its values are the ones that count.
+        return dict(final or await collection.find_one({"_id": doc["_id"]}) or stored)
 
     @staticmethod
     async def _stored_under_legacy_id(
@@ -679,7 +724,10 @@ class ExecutionEventsConsumer:
             await asyncio.sleep(900)
 
     def _schedule_mysql_persist(
-        self, event: ExecutionEvent, event_key: str | None = None
+        self,
+        event: ExecutionEvent,
+        event_key: str | None = None,
+        merged: bool = False,
     ) -> None:
         if (
             os.environ.get(
@@ -687,15 +735,19 @@ class ExecutionEventsConsumer:
             ).lower()
             == "true"
         ):
-            task = asyncio.create_task(self._dual_write_mysql(event, event_key))
+            task = asyncio.create_task(self._dual_write_mysql(event, event_key, merged))
             self._mysql_persist_tasks.add(task)
             task.add_done_callback(self._mysql_persist_tasks.discard)
 
     async def _dual_write_mysql(
-        self, event: ExecutionEvent, event_key: str | None = None
+        self,
+        event: ExecutionEvent,
+        event_key: str | None = None,
+        merged: bool = False,
     ) -> None:
         """Copy one event to MySQL insert-only on `event_key` (the Mongo `_id`), then stamp it.
 
+        A `merged` close replaces its row, see `copy_events_to_mysql`.
         A failure leaves the document unstamped; `ExecutionEventsRecopy` retries it (#914).
         """
         if (
@@ -705,7 +757,9 @@ class ExecutionEventsConsumer:
             return
         key = event_key or f"{event.order_id}:{event.event_type}"
         try:
-            await copy_events_to_mysql(self.db_manager, [(key, event)])
+            await copy_events_to_mysql(
+                self.db_manager, [(key, event)], merged={key} if merged else ()
+            )
         except Exception:
             metrics.MYSQL_PERSIST_FAILURES.labels(
                 collection=EXECUTION_EVENTS_COLLECTION
@@ -716,6 +770,13 @@ class ExecutionEventsConsumer:
                 event.event_type,
                 exc_info=True,
             )
+
+
+def _event_of(document: dict[str, Any]) -> ExecutionEvent:
+    """The event a stored document holds."""
+    return ExecutionEvent(
+        **{k: v for k, v in document.items() if k in ExecutionEvent.model_fields}
+    )
 
 
 class MySqlRejectedRows(RuntimeError):
@@ -743,14 +804,24 @@ async def copy_events_to_mysql(
     db_manager: Any,
     keyed_events: list[tuple[str, ExecutionEvent]],
     recopy: bool = False,
+    merged: Collection[str] = (),
 ) -> int:
     """Insert-only MySQL write on `event_key`, then stamp `mysql_copied_at` in Mongo.
 
-    An existing MySQL row is never changed. The stamp is set only after the MySQL write
-    returns without failures; it is kept if already present, so two pods can run this.
+    An existing MySQL row is never changed, with one exception: a close named in `merged` holds the final values
+    of its two copies (`close_merged`, #1165) and replaces its row. A write of the values from before the merge is
+    insert-only, so it cannot undo that, and it does not stamp a document that was merged meanwhile.
+    The stamp is set only after the MySQL write returns without failures; it is kept if already present, so two
+    pods can run this.
     Raises when MySQL fails: nothing is stamped then. `recopy=True` (the re-copy job only) keeps
     row-data errors out of the shared MySQL circuit breaker, which the live writers also use.
     """
+    final = [item for item in keyed_events if item[0] in merged]
+    if final and len(final) < len(keyed_events):
+        first = [item for item in keyed_events if item[0] not in merged]
+        return await copy_events_to_mysql(
+            db_manager, first, recopy
+        ) + await copy_events_to_mysql(db_manager, final, recopy, merged)
     rows = [
         KeyedExecutionEvent(**event.model_dump(), event_key=key)
         for key, event in keyed_events
@@ -759,7 +830,7 @@ async def copy_events_to_mysql(
         db_manager.mysql_adapter.write,
         rows,
         EXECUTION_EVENTS_COLLECTION,
-        insert_only=True,
+        insert_only=not final,
         natural_key="event_key",
         **({"data_errors_spare_breaker": True} if recopy else {}),
     )
@@ -771,6 +842,7 @@ async def copy_events_to_mysql(
             {
                 "_id": {"$in": [key for key, _ in keyed_events]},
                 "mysql_copied_at": {"$exists": False},
+                **({} if final else {"close_merged": {"$exists": False}}),
             },
             {"$set": {"mysql_copied_at": datetime.now(UTC)}},
         )
@@ -814,9 +886,9 @@ async def ensure_recopy_index(db_manager: Any) -> None:
 class ExecutionEventsRecopy:
     """Leader-only: copies Mongo `execution_events` without `mysql_copied_at` to MySQL (#914).
 
-    MySQL is the permanent lake: rows are only inserted, never updated or deleted. A run reads at
-    most `RECOPY_BATCH` documents older than the grace period (so the live dual-write is not raced),
-    oldest `received_at` first, through the `RECOPY_INDEX_NAME` index, with no lower age limit.
+    MySQL is the permanent lake: rows are only inserted, never deleted, and only a merged close (#1165) is
+    written again. A run reads at most `RECOPY_BATCH` documents older than the grace period (so the live
+    dual-write is not raced), oldest `received_at` first, through the `RECOPY_INDEX_NAME` index, with no lower age limit.
     A document MySQL permanently rejects (a data error on that row) is logged once at ERROR, counted, and
     passed by a keyset cursor, however many there are; the Mongo document is not changed. A transient
     MySQL error aborts the run without marking any row.
@@ -838,6 +910,7 @@ class ExecutionEventsRecopy:
         self._pending_poison: list[tuple[str, Any, str, Exception]] = []
         self._received_at: dict[str, Any] = {}
         self._last_read = 0
+        self._merged: set[str] = set()  # the merged closes of this run
 
     def _is_leader(self) -> bool:
         if not self.leader_election:
@@ -877,7 +950,9 @@ class ExecutionEventsRecopy:
         (see `is_permanent_row_error`) makes it poison.
         """
         try:
-            return await copy_events_to_mysql(self.db_manager, keyed, recopy=True)
+            return await copy_events_to_mysql(
+                self.db_manager, keyed, recopy=True, merged=self._merged
+            )
         except Exception as batch_exc:
             if not is_permanent_row_error(batch_exc):
                 raise
@@ -885,7 +960,7 @@ class ExecutionEventsRecopy:
             for item in keyed:
                 try:
                     copied += await copy_events_to_mysql(
-                        self.db_manager, [item], recopy=True
+                        self.db_manager, [item], recopy=True, merged=self._merged
                     )
                 except Exception as row_exc:
                     if not is_permanent_row_error(row_exc):
@@ -939,17 +1014,13 @@ class ExecutionEventsRecopy:
             )
         self._last_read = len(documents)
         self._received_at = {str(d["_id"]): d.get("received_at") for d in documents}
+        self._merged = {str(d["_id"]) for d in documents if d.get("close_merged")}
         keyed: list[tuple[str, ExecutionEvent]] = []
         invalid: list[tuple[str, Exception]] = []
         for document in documents:
             key = str(document["_id"])
             try:
-                fields = {
-                    k: v
-                    for k, v in document.items()
-                    if k in ExecutionEvent.model_fields
-                }
-                keyed.append((key, ExecutionEvent(**fields)))
+                keyed.append((key, _event_of(document)))
             except Exception as exc:
                 invalid.append((key, exc))
         copied = await self._copy(keyed) if keyed else 0
