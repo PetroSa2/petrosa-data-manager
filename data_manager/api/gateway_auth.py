@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
 import time
 from collections import OrderedDict
@@ -75,7 +76,7 @@ def _audit_unverified(service: str, path: str, request: Request) -> None:
     """
     now = time.monotonic()
     key = (service, path)
-    if now - _AUDIT_LOGGED.get(key, 0) >= 300:
+    if now - _AUDIT_LOGGED.get(key, -math.inf) >= 300:
         logger.info(
             "gateway_auth_unverified service=%r path=%r client_ip=%s user_agent=%r",
             service[:CLIENT_VALUE_LOG_MAX],

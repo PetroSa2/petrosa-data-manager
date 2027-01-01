@@ -8,6 +8,7 @@ dedup logic, and edge cases (out-of-order events, timezone handling).
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
@@ -198,6 +199,33 @@ class TestStreamingGapDetector:
         self, detector, mock_backfill_orchestrator
     ):
         """A gap larger than tolerance intervals should trigger backfill."""
+        # First candle: 10 minutes ago
+        first_ts = int(
+            (
+                datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC) - timedelta(minutes=10)
+            ).timestamp()
+            * 1000
+        )
+        msg1 = self._make_kline_msg("BTCUSDT", "1m", first_ts)
+        await self._process_kline(detector, msg1)
+
+        # Second candle: 10 minutes after first (10 minute gap for 1m candles)
+        now_ts = int(datetime(2026, 1, 1, 12, 10, 0, tzinfo=UTC).timestamp() * 1000)
+        msg2 = self._make_kline_msg("BTCUSDT", "1m", now_ts)
+        await self._process_kline(detector, msg2)
+
+        # Backfill should be triggered (gap > tolerance * interval)
+        assert mock_backfill_orchestrator.create_backfill_job.called
+
+    @pytest.mark.asyncio
+    async def test_first_gap_is_submitted_right_after_a_boot(
+        self, detector, mock_backfill_orchestrator, monkeypatch
+    ):
+        """The monotonic clock starts near zero on a fresh machine."""
+        monkeypatch.setattr(
+            "data_manager.auditor.streaming_gap_detector.time",
+            SimpleNamespace(monotonic=lambda: 1.0),
+        )
         # First candle: 10 minutes ago
         first_ts = int(
             (
