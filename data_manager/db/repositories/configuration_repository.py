@@ -322,13 +322,13 @@ class ConfigurationRepository(BaseRepository):
             )
             collection = self.mongodb.db[collection_name]
 
-            query = {}
-            if strategy_id:
-                query["strategy_id"] = strategy_id
-            if symbol:
-                query["symbol"] = symbol
-            if side:
-                query["side"] = side
+            query: dict[str, Any] = {}
+            if config_type != "application":
+                # null also matches a record without the field
+                query = {"strategy_id": strategy_id, "symbol": symbol, "side": side}
+                if symbol is not None:
+                    # Older symbol records lack the field: their side is unknown
+                    query["side"] = {"$eq": side, "$exists": True}
 
             if target_version:
                 query["version"] = target_version
