@@ -69,7 +69,7 @@ class _Cursor:
 
 
 class _Stores:
-    """Mongo keyed by ``_id`` and MySQL insert-only on ``event_key``."""
+    """Mongo keyed by ``_id`` and MySQL keyed by ``event_key``: insert-only, except for a merged close (#1165)."""
 
     def __init__(self) -> None:
         self.mongo: dict[str, dict] = {}
@@ -100,15 +100,33 @@ class _Stores:
                     "mysql_copied_at", update["$set"]["mysql_copied_at"]
                 )
 
+    async def find_one_and_update(
+        self, query: dict, update: dict, return_document: bool
+    ) -> dict:
+        doc = self.mongo[query["_id"]]
+        for path, value in update["$set"].items():
+            *parents, leaf = path.split(".")
+            target = doc
+            for part in parents:
+                target = target[part]
+            target[leaf] = value
+        for path in update["$unset"]:
+            doc.pop(path, None)
+        return doc
+
     def find(self, query: dict, **_kw: Any) -> _Cursor:
         if query["received_at"] is None:
             return _Cursor([])
         return _Cursor([d for d in self.mongo.values() if "mysql_copied_at" not in d])
 
     def _write(self, rows: list[Any], _collection: str, **kw: Any) -> Any:
-        assert kw["insert_only"] is True and kw["natural_key"] == "event_key"
+        assert kw["natural_key"] == "event_key"
         for row in rows:
-            self.mysql.setdefault(row.event_key, row.model_dump())
+            if kw["insert_only"]:
+                self.mysql.setdefault(row.event_key, row.model_dump())
+            else:
+                assert self.mongo[row.event_key]["close_merged"] is True
+                self.mysql[row.event_key] = row.model_dump()
         return SimpleNamespace(failed=0)
 
     def store_old(self, body: dict, **extra: Any) -> dict:
