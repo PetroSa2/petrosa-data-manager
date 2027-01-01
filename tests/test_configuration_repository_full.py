@@ -80,9 +80,10 @@ class TestGetAppConfig:
 
 class TestUpsertAppConfig:
     @pytest.mark.asyncio
-    async def test_returns_none_when_disconnected(self):
+    async def test_raises_when_disconnected(self):
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=None)
-        assert await repo.upsert_app_config({}, "user") is None
+        with pytest.raises(ConfigReadError):
+            await repo.upsert_app_config({}, "user")
 
     @pytest.mark.asyncio
     async def test_create_action_when_no_existing(self, mock_mongodb):
@@ -119,8 +120,18 @@ class TestUpsertAppConfig:
         assert audit_arg["action"] == "UPDATE"
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_exception(self, mock_mongodb):
+    async def test_raises_when_the_read_fails(self, mock_mongodb):
         mock_mongodb.db.app_config.find_one = AsyncMock(side_effect=RuntimeError("x"))
+        repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
+        with pytest.raises(ConfigReadError):
+            await repo.upsert_app_config({"k": "v"}, "user")
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_the_write_fails(self, mock_mongodb):
+        mock_mongodb.db.app_config.find_one = AsyncMock(return_value=None)
+        mock_mongodb.db.app_config.replace_one = AsyncMock(
+            side_effect=RuntimeError("x")
+        )
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
         assert await repo.upsert_app_config({"k": "v"}, "user") is None
 
@@ -168,9 +179,10 @@ class TestGetStrategyConfig:
 
 class TestUpsertStrategyConfig:
     @pytest.mark.asyncio
-    async def test_returns_none_when_disconnected(self):
+    async def test_raises_when_disconnected(self):
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=None)
-        assert await repo.upsert_strategy_config("s1", {}, "user") is None
+        with pytest.raises(ConfigReadError):
+            await repo.upsert_strategy_config("s1", {}, "user")
 
     @pytest.mark.asyncio
     async def test_create_when_no_existing(self, mock_mongodb):
@@ -213,12 +225,13 @@ class TestUpsertStrategyConfig:
         assert audit_arg["action"] == "ROLLBACK"
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_exception(self, mock_mongodb):
+    async def test_raises_when_the_read_fails(self, mock_mongodb):
         mock_mongodb.db.strategy_configs_global.find_one = AsyncMock(
             side_effect=RuntimeError("x")
         )
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
-        assert await repo.upsert_strategy_config("s1", {"a": 1}, "user") is None
+        with pytest.raises(ConfigReadError):
+            await repo.upsert_strategy_config("s1", {"a": 1}, "user")
 
 
 class TestGetAuditTrail:
@@ -277,12 +290,10 @@ class TestGetAuditTrail:
 
 class TestRollback:
     @pytest.mark.asyncio
-    async def test_returns_failure_when_disconnected(self):
+    async def test_raises_when_disconnected(self):
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=None)
-        ok, msg, result = await repo.rollback("application", "user")
-        assert ok is False
-        assert "not connected" in (msg or "").lower()
-        assert result is None
+        with pytest.raises(ConfigReadError, match="not connected"):
+            await repo.rollback("application", "user")
 
     @pytest.mark.asyncio
     async def test_rollback_to_specific_version(self, mock_mongodb):
@@ -378,12 +389,11 @@ class TestRollback:
         assert result is not None
 
     @pytest.mark.asyncio
-    async def test_rollback_returns_false_on_exception(self, mock_mongodb):
+    async def test_rollback_raises_when_the_audit_read_fails(self, mock_mongodb):
         mock_mongodb.db.app_config_audit.find_one = AsyncMock(
             side_effect=RuntimeError("boom")
         )
         repo = ConfigurationRepository(mysql_adapter=None, mongodb_adapter=mock_mongodb)
-        ok, msg, result = await repo.rollback("application", "user", target_version=1)
-        assert ok is False
-        assert msg is not None
-        assert "boom" in msg
+        with pytest.raises(ConfigReadError) as raised:
+            await repo.rollback("application", "user", target_version=1)
+        assert "boom" not in str(raised.value)
