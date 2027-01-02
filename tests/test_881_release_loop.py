@@ -14,6 +14,9 @@ from data_manager.db.repositories.trading_state_repository import (
     TradingStateRepository,
 )
 
+# Read before any test runs: what a new process starts with.
+_AT_START = dict(module._release_state)
+
 
 class _MySQL:
     def __init__(self):
@@ -159,3 +162,19 @@ async def test_a_position_without_created_at_takes_its_entry_time(
 
     assert mysql.rows["old"]["created_at"] == "2026-09-26T19:12:52+00:00"
     assert mysql.rows["new"]["created_at"] == "2026-11-01T00:00:01+00:00"
+
+
+@pytest.mark.asyncio
+async def test_first_release_does_not_wait_right_after_a_boot(loop_env, monkeypatch):
+    """The loop's clock starts near zero on a fresh machine."""
+    repo, _, _ = loop_env
+    monkeypatch.setattr(module, "_release_state", dict(_AT_START))
+    loop = SimpleNamespace(time=lambda: 1.0)
+    monkeypatch.setattr(
+        module, "asyncio", SimpleNamespace(get_running_loop=lambda: loop)
+    )
+    await _quarantined_positions(repo, 3)
+
+    await module._release_quarantines(repo)
+
+    assert await repo.quarantined_count("positions") == 1
