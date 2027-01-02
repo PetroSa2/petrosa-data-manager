@@ -22,19 +22,19 @@ from data_manager.db.repositories.configuration_repository import (
 pytestmark = pytest.mark.asyncio
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
-STRATEGY_SCOPES = {
+STRATEGY_SCOPES: dict[str, dict[str, Any]] = {
     "global": {"strategy_id": "rsi"},
     "symbol": {"strategy_id": "rsi", "symbol": "BTCUSDT"},
     "side": {"strategy_id": "rsi", "symbol": "BTCUSDT", "side": "LONG"},
 }
-SCOPES = {"application": {}, **STRATEGY_SCOPES}
+SCOPES: dict[str, dict[str, Any]] = {"application": {}, **STRATEGY_SCOPES}
 
 
 class Store:
     """One scope of the config store; every save is an hour after the one before."""
 
     def __init__(self, scope: str):
-        self.db = AsyncMongoMockClient().d1182
+        self.db: Any = AsyncMongoMockClient().d1182
         self.repository = ConfigurationRepository(
             mysql_adapter=None, mongodb_adapter=MagicMock(is_connected=True, db=self.db)
         )
@@ -108,7 +108,8 @@ class Store:
             return error
         assert config is not None and config["parameters"] == stored["parameters"]
         await self._age(await self._newest(config["version"]))
-        return stored["parameters"]["p"]
+        value: str = stored["parameters"]["p"]
+        return value
 
 
 @pytest.fixture(params=SCOPES)
