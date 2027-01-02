@@ -324,10 +324,9 @@ class TestRollback:
 
     @pytest.mark.asyncio
     async def test_rollback_to_previous_version(self, mock_mongodb):
-        # No target_version -> use previous (skip current).
+        # No target_version -> use previous.
         cursor = MagicMock()
         cursor.sort.return_value = cursor
-        cursor.skip.return_value = cursor
         cursor.limit.return_value = cursor
         cursor.to_list = AsyncMock(
             return_value=[{"version": 2, "new_parameters": {"k": "old"}}]
@@ -349,7 +348,6 @@ class TestRollback:
         mock_mongodb.db.app_config.find_one = AsyncMock(return_value={"version": 1})
         cursor = MagicMock()
         cursor.sort.return_value = cursor
-        cursor.skip.return_value = cursor
         cursor.limit.return_value = cursor
         cursor.to_list = AsyncMock(return_value=[])
         mock_mongodb.db.app_config_audit.find = MagicMock(return_value=cursor)

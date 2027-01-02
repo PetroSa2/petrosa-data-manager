@@ -59,7 +59,7 @@ def _set_target(mongodb, record=None, error=None):
     for name in AUDITS:
         audit = getattr(mongodb.db, name)
         audit.find_one = AsyncMock(return_value=record, side_effect=error)
-        cursor = audit.find.return_value.sort.return_value.skip.return_value
+        cursor = audit.find.return_value.sort.return_value
         cursor.limit.return_value.to_list = AsyncMock(
             return_value=[record] if record else [], side_effect=error
         )

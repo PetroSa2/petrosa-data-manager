@@ -59,7 +59,7 @@ def mongo():
         audit = getattr(mongodb.db, audit_name)
         record = {"version": 6, "new_parameters": OLD[kind]}
         audit.find_one = AsyncMock(return_value=record)
-        cursor = audit.find.return_value.sort.return_value.skip.return_value
+        cursor = audit.find.return_value.sort.return_value
         cursor.limit.return_value.to_list = AsyncMock(return_value=[record])
         audit.insert_one = AsyncMock()
     return mongodb
@@ -174,7 +174,7 @@ def test_a_rollback_without_an_earlier_version_answers_400_and_writes_nothing(
 ):
     audit = _audit(mongo, kind)
     audit.find_one.return_value = None
-    cursor = audit.find.return_value.sort.return_value.skip.return_value
+    cursor = audit.find.return_value.sort.return_value
     cursor.limit.return_value.to_list.return_value = []
 
     response = _rollback(http, path, query, target)
