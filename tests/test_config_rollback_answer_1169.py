@@ -77,6 +77,7 @@ def _add_store(collection, parameters):
     async def replace(_query, document, upsert):
         stored.clear()
         stored.update(document)
+        return MagicMock(matched_count=1)
 
     collection.find_one = AsyncMock(side_effect=lambda *_: dict(stored))
     collection.replace_one = AsyncMock(side_effect=replace)
@@ -157,7 +158,7 @@ def test_what_happens_after_the_save_does_not_change_the_answer(
         if later == "read-fails"
         else {"parameters": CURRENT[kind], "version": 9, "created_at": NOW}
     )
-    store.find_one = AsyncMock(side_effect=[before, after])
+    store.find_one = AsyncMock(side_effect=[before, before, after])
 
     response = _rollback(http, path, query)
 

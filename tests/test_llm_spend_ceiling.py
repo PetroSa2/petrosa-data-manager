@@ -144,7 +144,7 @@ def test_update_application_config_persists_ceiling_field(config_api_client):
 
     captured: dict = {}
 
-    async def _fake_upsert(*, parameters, changed_by, reason):
+    async def _fake_upsert(*, parameters, changed_by, reason, expected_version):
         captured["parameters"] = parameters
         captured["changed_by"] = changed_by
         captured["reason"] = reason
