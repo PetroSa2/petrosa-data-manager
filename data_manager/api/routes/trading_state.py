@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import time
@@ -186,7 +187,7 @@ _RELEASE_INTERVAL_SECONDS = float(
     os.getenv("TRADING_STATE_QUARANTINE_RELEASE_INTERVAL_SECONDS", "60")
 )
 _release_state: dict[str, Any] = {
-    "last_release_at": 0.0,
+    "last_release_at": -math.inf,
     "quarantined_at_release": None,
     "paused_until": 0.0,
 }

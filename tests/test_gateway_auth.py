@@ -76,6 +76,23 @@ def test_cors_is_disabled_by_default(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_first_unverified_request_is_logged_right_after_a_boot(
+    monkeypatch, caplog
+):
+    """The monotonic clock starts near zero on a fresh machine."""
+    monkeypatch.setenv("DM_AUTH_MODE", "audit")
+    monkeypatch.setattr(gateway_auth, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    with caplog.at_level("INFO", logger="data_manager.api.gateway_auth"):
+        for _ in range(2):
+            await gateway_auth.require_service(_request("/orders/1", "/orders/{id}"))
+
+    assert (
+        sum("gateway_auth_unverified" in record.message for record in caplog.records)
+        == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_unverified_requests_dedupe_by_route_template(monkeypatch, caplog):
     monkeypatch.setenv("DM_AUTH_MODE", "audit")
     with caplog.at_level("DEBUG", logger="data_manager.api.gateway_auth"):

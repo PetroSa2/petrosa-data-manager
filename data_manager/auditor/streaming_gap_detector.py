@@ -14,6 +14,7 @@ typically fires within 1-2 candle intervals after the gap begins.
 import asyncio
 import json
 import logging
+import math
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -275,7 +276,7 @@ class StreamingGapDetector:
                             candle_open_time.isoformat(),
                         )
                         now = time.monotonic()
-                        if now - self._reported_gaps.get(gap_id, 0) >= 30:
+                        if now - self._reported_gaps.get(gap_id, -math.inf) >= 30:
                             gap_detection_latency.labels(
                                 symbol=symbol, timeframe=timeframe
                             ).observe(gap_duration)
